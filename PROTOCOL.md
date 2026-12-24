@@ -1,5 +1,7 @@
 # deepseek-voice-mode — Wire Protocol & Component Specs (FROZEN v1)
 
+> **Fork note (2026-12-24).** Section 2 and the provider-specific settings/credential names below describe the frozen upstream ElevenLabs baseline. The local Gemini fork keeps the browser, tunnel, terminal, queue, captions, and barge-in contracts, but replaces §2 with Gemini Live STT + REST TTS. The implemented wire format is documented in [`voice-link/README.md`](./voice-link/README.md) and [`voice-link/DEVIATIONS.md`](./voice-link/DEVIATIONS.md).
+
 Verified runtime facts live in RESEARCH.md. This file is the contract every implementer codes
 against. Changes require updating this file first (protocol version bump), then implementations.
 

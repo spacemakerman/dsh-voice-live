@@ -1,0 +1,6 @@
+# Local Gemini voice-mode bundle for DeepSeek Harness.
+# One dual-face package: the Loader starts the host half from package main,
+# while the Web client composes ./client from the same row.
+- insert:
+    - id: deepseek-voice-mode
+      name: deepseek-voice-mode

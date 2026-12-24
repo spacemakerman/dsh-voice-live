@@ -1,218 +1,174 @@
-# voice-link — the deepseek-voice-mode helper process
+# voice-link — Gemini voice helper
 
-Standalone, **zero-dependency** Node ≥ 22 process that owns **all WebSocket work**
-for the voice feature: the browser-leg RFC6455 connection (host plugin code has
-no crypto/WS builtins) and the outbound ElevenLabs Scribe-v2-realtime STT +
-stream-input TTS sockets. Key handling happens only here; the key never leaves
-the host side and is never logged or persisted.
+Dependency-free Node ≥ 22 subprocess that owns all WebSocket/REST work for the
+local Gemini fork of `deepseek-voice-mode`. It exposes the same stdio tunnel
+and browser-leg WebSocket protocol as the upstream helper, so the orchestrator,
+speak queue, captions, and browser playback/barge-in logic stay unchanged.
 
 ```
-Browser page                     Host plugin                      voice-link (this dir)
-┌──────────────┐  WebSocket ───────────────────────┐  stdio NDJSON + byte-tunnel  ┌───────────────┐
-│  mic PCM16   │◄─────────────────────────────────►│ voice.transport ─────────────►│  entry.js     │──► Scribe STT (WSS)
-│  playback    │  ws://127.0.0.1:<port>/__dsh-voice/ws  (raw bytes piped)   │  tunnel/wsio │──► stream-input TTS (WSS)
-└──────────────┘                                   └───────────────────────┘  bridge/stt/tts│
-                                                                          └───────────────┘
+Browser page                  Host orchestrator                  voice-link (this dir)
+┌────────────┐  WS  ┌───────────────────────────┐  stdio NDJSON+bytes  ┌──────────────────┐
+│ mic PCM16  │◄────►│ /__dsh-voice/ws           │◄────────────────────►│ entry/tunnel/wsio│
+│ WAV player │      │ queue / router / captions │                      │ bridge/stt/tts   │──► Gemini Live STT
+└────────────┘      └───────────────────────────┘                      └──────────────────┘──► Gemini REST TTS
 ```
 
-Protocol contract: [`PROTOCOL.md`](../PROTOCOL.md) (§1 browser WS, §2 ElevenLabs,
-§3 host⇄helper stdio). Verified API facts: [`RESEARCH.md`](../RESEARCH.md).
-Any intentional divergence: [`DEVIATIONS.md`](./DEVIATIONS.md).
+`PROTOCOL.md` is the upstream frozen wire contract; current Gemini-specific
+choices are documented below and in [`DEVIATIONS.md`](./DEVIATIONS.md).
 
----
+## Running it
 
-## 1. Running it
-
-The host spawns the helper with pipes, exactly like:
+The host spawns the helper with pipes:
 
 ```sh
-ELEVENLABS_API_KEY=... ELEVENLABS_VOICE_ID=... node entry.js
+GEMINI_API_KEY=... GEMINI_VOICE_NAME=Kore node entry.js
 ```
 
-* `stdin` — host → helper: control JSON lines + byte-tunnel records (below).
-* `stdout` — helper → host: control JSON lines + byte-tunnel records (below).
-* `stderr` — free-form human diagnostics (`[voice-link] level: msg`).
-* Exit code 0 after a clean `stop`, 1 on fatal startup failure.
+- `stdin`: host → helper JSON control lines + 4-byte magic byte-tunnel records.
+- `stdout`: helper → host JSON control lines + byte-tunnel records.
+- `stderr`: `[voice-link] level: message` diagnostics.
+- Exit code 0 after clean `stop`, 1 on fatal startup failure.
 
-### Boot sequence
+Boot sequence: first stdin line `{"type":"init","proto":1,"logLevel":"info"}` →
+`{"type":"ready","proto":1,"pid":...}` → serve attach/detach and tunnel bytes
+until `{"type":"stop"}` or stdin EOF → `{"type":"stopped"}`.
 
-1. Helper reads the **first** stdin line — must be
-   `{"type":"init","proto":1,"logLevel":"info"}` (proto `1`, else it refuses to
-   start). `logLevel` ∈ `debug|info|warn|error` (default `info`).
-2. Helper answers `{"type":"ready","proto":1,"pid":<pid>}`.
-3. Helper serves `socket.attach`/`socket.detach`/byte records until
-   `{"type":"stop"}` or stdin EOF, then writes `{"type":"stopped"}` and exits.
-
-## 2. stdio framing (PROTOCOL.md §3 + orchestrator INTEGRATION.md §4)
-
-One pipe pair carries two record kinds, told apart by the first byte:
-
-* **JSON control lines** — begin with `{`, UTF-8, newline-delimited.
-* **Binary byte-tunnel records** — begin with the 4-byte BE magic
-  `0x0D51_0001`: `magic(u32 BE) | connIdx(u8) | len(u32 BE) | payload(len)`.
-
-**connIdx (W2 convention):** the v1 single connection `c1` rides **connIdx 1**
-(`socket.attach` carries `connId:'c1'`). The helper adopts whatever connIdx the
-host uses on the first inbound record for its single connection (defaults to 1)
-and echoes it on every outbound record — the host drops records whose connIdx
-does not match its attached conn.
-
-**Record payload semantics (INTEGRATION §4.3–§4.5):**
-
-* Host → helper records: the reconstructed HTTP upgrade request first, then
-  browser socket bytes (masked WS frames) **verbatim**, and host-injected
-  browser-style messages (`listen.start`, `listen.stop`, `tts.speak`,
-  `tts.cancel`) as **bare JSON text** (starts with `'{'`). The helper treats
-  `'{'`-initial records as if they arrived from the browser as WS text frames
-  (on a trusted channel: no masking, no hello gate).
-* Helper → host records: browser-bound **text messages are emitted as bare
-  JSON** (starts `'{'`) — the host wraps them into WS text frames for the
-  browser and peeks them for `stt.*`/`tts.*`/`session.state` to drive its FSM.
-  Raw framed WS messages (the `101` handshake response, close/pong control
-  frames) are emitted as complete WS frame bytes and relayed verbatim.
-
-`socket.attach` must precede any bytes for that conn; the helper answers the
-handshake itself (SHA-1 accept via `node:crypto`).
-
-### Host → helper (stdin)
-
-```jsonc
-{"type":"init","proto":1,"logLevel":"info"}               // first line, always
-{"type":"socket.attach","connId":"c1","url":"/__dsh-voice/ws?t=<token>"} // bytes follow via tunnel
-{"type":"socket.detach","connId":"c1"}
-{"type":"stop"}
-```
-
-### Helper → host (stdout control lines)
-
-```jsonc
-{"type":"ready","proto":1,"pid":1234}
-{"type":"socket.open","connId":"c1"}                      // upgrade accepted (101)
-{"type":"socket.close","connId":"c1","code":1006,"reason":""}
-{"type":"log","level":"info","msg":"..."}                 // warn/error only
-{"type":"error","code":"busy","connId":"c1","message":"..."} // added: refused 2nd attach
-{"type":"stopped"}
-```
-
-`log` control lines are emitted for `warn`/`error` only; `debug`/`info` go to
-stderr (respecting the init `logLevel`).
-
-## 3. Browser ⇄ helper WebSocket (PROTOCOL.md §1)
-
-The helper parses the HTTP upgrade request itself (accept key via `node:crypto`
-SHA-1), answers `101`, then speaks RFC6455. All browser-leg messages:
-
-| Direction | Message |
-|---|---|
-| S→C | `{type:'ready', proto:1}`, `{type:'session.state', state}`, `{type:'stt.partial'\|'stt.committed'\|'stt.error', …}`, `{type:'tts.start'\|'tts.audio'\|'tts.canceled', …}`, `{type:'tts.error', id, code, message}` (additive: host queue terminal), `{type:'pong', ts}`, `{type:'error', code, message, fatal?}` |
-| C→S | `{type:'hello', token, proto:1}`, `{type:'listen.start', commit:'vad'\|'manual', language?}`, `{type:'listen.stop'}`, `{type:'tts.speak', id, text}`, `{type:'tts.cancel', id?}`, `{type:'ping', ts}` |
-| C→S bin | raw 16 kHz mono s16le PCM mic audio |
-
-Security/robustness rules implemented here:
-
-- **hello gate**: the token from the attach URL (`?t=…`) must be echoed in
-  `hello`; browser-originated messages (and mic audio) are not processed before
-  a valid hello. Wrong token/proto or a re-hello ⇒
-  `error{code:'auth', fatal:true}` + close. Host-injected controls (the trusted
-  tunnel channel) bypass this gate (see DEVIATIONS D14).
-- **exact-once terminals**: for every accepted `tts.speak`, exactly ONE of
-  `tts.audio{id, done:true}` / `tts.canceled{id}` / `tts.error{id, …}` is
-  emitted for that id — never twice, never audio after cancel (host SpeakQueue
-  advance, INTEGRATION §4.6).
-- **heartbeat**: `ping` → `pong` echo; a peer silent for **>30 s** is closed
-  (heartbeat frame sent, socket torn down); checks run every 5 s.
-- **barge-in**: `tts.cancel` (with or without id) aborts the socket send side of
-  the target utterance and stops emitting audio for it; `tts.canceled` is sent.
-
-## 4. Environment
+### Environment
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `ELEVENLABS_API_KEY` | yes* | — | ElevenLabs key. Missing ⇒ immediate `stt_auth`/`tts_auth` errors, never a network attempt. Never logged. |
-| `ELEVENLABS_VOICE_ID` | yes* | — | TTS voice id (the frozen protocol defines no channel for it — see DEVIATIONS). |
-| `ELEVENLABS_TTS_MODEL` | no | `eleven_flash_v2_5` | stream-input model. |
-| `ELEVENLABS_STT_MODEL` | no | `scribe_v2_realtime` | Scribe realtime model. |
+| `GEMINI_API_KEY` | yes for STT/TTS | — | Gemini API key, sent as `x-goog-api-key` and never logged/persisted. Missing ⇒ immediate `stt_auth`/`tts_auth`, no network attempt. |
+| `GEMINI_VOICE_NAME` | no | `Kore` | Gemini prebuilt voice: `Kore`, `Puck`, `Charon`, `Fenrir`, `Aoede`, or `Zephyr`. |
+| `GEMINI_STT_MODEL` | no | `gemini-transcribe-live-1` | Gemini Live transcription model. |
+| `GEMINI_TTS_MODEL` | no | `gemini-2.5-flash-preview-tts` | Gemini REST TTS model. |
 
-\* The helper still boots without them and reaches `ready`; only STT/TTS work
-fails with the matching auth error.
+The DSH host resolves `GEMINI_API_KEY` through the credentials service (stored
+`refs` or its launch-environment fallback) and passes it in `spec.env`.
+Non-default voice/model settings are also forwarded as the matching
+`GEMINI_*` variables; default settings let a value exported before `dsh web`
+pass through the subprocess scrubbed environment.
 
-## 5. ElevenLabs integration (PROTOCOL.md §2)
+## Browser ⇄ helper WebSocket
 
-**STT** — `Scribe v2 Realtime`:
-`wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=…&audio_format=pcm_16000&sample_rate=16000&commit_strategy=vad|manual[&language_code=…]`,
-auth via `xi-api-key` header, audio as `{"message_type":"input_audio_chunk",
-"audio_base_64":…,"commit":false,"sample_rate":16000}`.
-Per listen session; **manual or VAD commit**; **force-commit when >20 s
-(640 KB) of audio streams without a commit** (the model force-commits ~36 s;
-we stay ahead). `listen.stop` flushes a final commit then closes the socket.
-**Reconnect with backoff** `[0.5s,1s,2s,4s,8s]` on unplanned close; audio fed
-while down is buffered (≤4 MB) and replayed idempotently on reconnect (PCM).
-Auth failures never retry.
+The helper implements the RFC 6455 server side over the byte tunnel; the host
+relays the 101 response and frames. Browser-bound text is emitted by the helper
+as bare JSON tunnel records.
 
-**TTS** — stream-input WS per utterance:
-`wss://api.elevenlabs.io/v1/text-to-speech/<voiceId>/stream-input?model_id=<model>`.
-First frame carries `voice_settings` + `generation_config` with
-`chunk_length_schedule:[120,160,250,290]` + the key (both `xi_api_key` and
-`xi-api-key` spellings — see DEVIATIONS). Text is chunked at **sentence
-boundaries ≤200 chars** (CJK-aware); each `{audio}` response streams as
-`tts.audio`; `isFinal` fires `tts.audio{done:true}`; an empty-string frame ends
-input. `tts.cancel` aborts without flushing.
-
-### Error codes (exact, per PROTOCOL §2)
-
-| Code | Meaning | Triggered by |
-|---|---|---|
-| `stt_auth` | bad/missing key, auth_error, 4001/4002/4003 closes | Scribe `auth_error`/`unaccepted_terms`, close 4001–4004/4401–4404, missing env key |
-| `stt_net` | socket died (1006/timeout), connect failure | unrecoverable-transport closes |
-| `stt_proto` | 1002, bad JSON, other server errors (quota, rate_limited, input_error, …) | Scribe error family |
-| `tts_auth` | bad/missing key, 4001/4002/4003 closes | stream-input close codes |
-| `tts_net` | socket died (1006/timeout) | transport failures |
-| `tts_proto` | 1002, non-JSON message, no voiceId configured | protocol violations |
-
-STT failures surface on the browser socket as `{type:'stt.error', code:'stt_*', message}`;
-TTS failures surface as `{type:'tts.error', id, code:'tts_*', message}` — an
-additive S→C type that doubles as the host SpeakQueue terminal (INTEGRATION §4.6).
-
-## 6. Files
-
-| File | Contents |
+| Direction | Messages |
 |---|---|
-| `entry.js` | boot sequence, stdio glue, tunnel↔bridge wiring, log levels, lifecycle |
-| `tunnel.js` | byte-tunnel encode/decode + NDJSON multiplex (pure) |
-| `wsio.js` | RFC6455 server handshake, frame parse/encode, header-capable outbound WS client |
-| `bridge.js` | connId ↔ sessions, hello validation, heartbeat, message routing |
-| `stt.js` | Scribe v2 Realtime client (reconnect/backoff, commit, force-commit, error mapping) |
-| `tts.js` | stream-input TTS per utterance (chunker, init/auth frame, cancel, error mapping) |
-| `test/` | `node --test` suite — fully offline (fake WebSocket + fake streams) |
+| S→C | `ready`, `session.state`, `stt.partial`, `stt.committed`, `stt.error`, `tts.start`, `tts.audio{id,b64,done}`, `tts.canceled`, `tts.error{id,code,message}`, `pong`, `error` |
+| C→S | `hello`, `listen.start`, `listen.stop`, `tts.speak`, `tts.cancel`, `ping`, and raw 16 kHz mono signed-16-bit little-endian PCM binary frames |
 
-## 7. Testing
+The one-time token from `socket.attach`'s URL must echo in `hello`. Host-injected
+controls (bare JSON records from the trusted tunnel) bypass the browser hello
+gate, as required by the original integration contract.
+
+Every `tts.speak` has exactly one terminal outcome: `tts.audio{done:true}`,
+`tts.canceled`, or `tts.error{id,...}`. Heartbeat/ping, one-connection v1,
+exact framing, and teardown behavior are unchanged.
+
+## Gemini STT (Live API)
+
+- URL:
+  `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
+- Auth: outbound WebSocket upgrade header `x-goog-api-key: <GEMINI_API_KEY>`.
+- First frame (sent on socket open):
+  ```json
+  {
+    "setup": {
+      "model": "models/gemini-transcribe-live-1",
+      "generationConfig": { "responseModalities": ["TEXT"] },
+      "inputAudioTranscription": {}
+    }
+  }
+  ```
+  A non-empty `language` hint from `listen.start` becomes
+  `inputAudioTranscription.languageCodes: [language]`.
+- Audio is sent only after `setupComplete`: each chunk is
+  ```json
+  {
+    "realtimeInput": {
+      "mediaChunks": [
+        { "data": "<base64 PCM16>", "mimeType": "audio/pcm;rate=16000" }
+      ]
+    }
+  }
+  ```
+  One blob per message; `audioChunkMessage()` is the single place to switch to
+  the newer `realtimeInput.audio` spelling if desired.
+- Server events:
+  - `serverContent.interimInputTranscription.text` → `onPartial` → `stt.partial`
+  - `serverContent.inputTranscription.text` → `onCommitted` → `stt.committed`
+- `listen.stop` sends `{"realtimeInput":{"audioStreamEnd":true}}`, reports
+  idle immediately, and keeps the socket for a 1.5 s grace window so the final
+  transcript can arrive. It then closes with no reconnect.
+- Unplanned close emits one `stt_net` per outage and reconnects with backoff
+  `[0.5, 1, 2, 4, 8]` seconds. Audio arriving during connecting/setup/reconnect
+  is buffered up to 4 MiB and replayed in order after `setupComplete`.
+- Auth/protocol failures map to `stt_auth` / `stt_proto` and stop without retry.
+
+`inputTranscription` is the finalized transcript field. The upstream helper
+had one transcript channel for both partial and committed; Gemini's dedicated
+transcription model exposes both `interimInputTranscription` and
+`inputTranscription`, so both are consumed to keep live captions/barge-in and
+the existing commit-driven router intact.
+
+## Gemini TTS (REST)
+
+- `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`
+- Headers: `x-goog-api-key`, `content-type: application/json`.
+- Body generated by `buildTtsRequest()`:
+  ```json
+  {
+    "contents": [
+      { "parts": [{ "text": "Озвучь следующий текст естественно, без лишних комментариев: <TEXT>" }] }
+    ],
+    "generationConfig": {
+      "responseModalities": ["AUDIO"],
+      "speechConfig": {
+        "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": "Kore" } }
+      }
+    }
+  }
+  ```
+- The default model returns base64 raw `audio/L16;codec=pcm;rate=24000`
+  (24 kHz, mono, signed 16-bit little-endian) in
+  `candidates[].content.parts[].inlineData.data`.
+- `pcmToWav()` prepends a 44-byte RIFF/WAVE header (`fmt ` PCM, mono, 16-bit,
+  sample rate read from `mimeType`, 24 kHz fallback). An already-WAV response is
+  passed through untouched.
+- One utterance produces `onStart`, one complete WAV through
+  `onAudio(b64,false)`, then `onAudio('',true)`. The browser's existing
+  `decodeAudioData()` pipeline plays the WAV directly.
+- `tts.cancel` aborts the active HTTP request with `AbortController`; a late
+  response is suppressed. Errors map to the existing
+  `tts_auth` / `tts_net` / `tts_proto` codes.
+
+## Files
+
+| File | Role |
+|---|---|
+| `entry.js` | boot, stdio framing, env defaults, helper wiring |
+| `tunnel.js` | byte-tunnel + NDJSON framing |
+| `wsio.js` | dependency-free RFC 6455 WebSocket client/server primitives used for browser leg and Gemini Live |
+| `bridge.js` | BrowserSession/Bridge lifecycle and message routing |
+| `stt.js` | Gemini Live transcription session |
+| `tts.js` | Gemini REST TTS utterance + PCM→WAV conversion |
+| `test/` | offline tests (`node --test`, no key/network) |
+| `m0-driver.js` | live browser-less drill (`GEMINI_API_KEY=... node m0-driver.js <pcm.raw>`) |
+
+## Testing
 
 ```sh
-node --test            # from voice-link/ — auto-discovers test/; no API key, no network
-node --test "test/*.test.js"   # explicit glob (same suite)
+cd voice-link
+node --test                       # 98 offline tests, ~2 s
 ```
 
-> Note: on Node ≥ 21 positional args to `--test` are glob patterns, so a bare
-> `node --test test/` is treated as a file path and fails with
-> `MODULE_NOT_FOUND`. Use the no-arg or glob forms above.
+The suite injects fake WebSockets and fetch, covering framing, handshake,
+heartbeat, setup ordering/replay, interim/final transcript mapping, reconnect,
+stop grace, TTS request/WAV construction, cancellation, error classification,
+and the full entry lifecycle.
 
-Coverage: tunnel framing round-trips (incl. interleaved JSON+records, split
-feeds), RFC6455 accept-key vector, frame round-trips (masking, fragmentation,
-close codes), STT event mapping/force-commit/reconnect, TTS chunker/cancel, and
-the full entry lifecycle (boot → ready → attach → handshake → hello →
-mocked auth failure → stop).
-
-## 8. Operational notes
-
-- **One connection at a time (v1).** A second `socket.attach` is refused with
-  `{"type":"error","code":"busy",…}`; multi-tab is M3. The v1 conn is `c1` on
-  tunnel **connIdx 1**.
-- **Clean shutdown:** `stop` / stdin EOF / SIGTERM / SIGINT tear down every
-  socket, timer, and session before exiting 0. No dangling intervals.
-- **Latency:** TTS starts synthesizing as soon as the first sentence chunk is
-  buffered at ElevenLabs (`chunk_length_schedule` drives TTFB); STT partials
-  stream straight through.
-- **Host FSM requirements (INTEGRATION §4):** `ready` is always the first
-  stdout line after `init`; browser-bound text messages go out as bare JSON so
-  the host can peek `stt.*`/`tts.*`/`session.state`; every `tts.speak` yields
-  exactly one terminal.
+Operational constraints: one browser connection at a time; helper is
+outbound-only; the API key never enters the browser or logs; the optional
+`dailyCreditCap` is not enforced by this migration.

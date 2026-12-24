@@ -12,6 +12,44 @@ const { FakeWebSocket, makeMaskedFrame, TEXT, BINARY, PING, resetFakes } = requi
 
 const RFC_KEY = 'dGhlIHNhbXBsZSBub25jZQ==';
 const TOKEN = 'tok-123';
+const PCM = Buffer.from([1, 0, 2, 0]);
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function jsonResponse(body, status = 200) {
+  const raw = typeof body === 'string' ? body : JSON.stringify(body);
+  return { ok: status >= 200 && status < 300, status, text: async () => raw, json: async () => JSON.parse(raw) };
+}
+
+function ttsResponse() {
+  return jsonResponse({
+    candidates: [{ content: { parts: [{ inlineData: {
+      mimeType: 'audio/L16;codec=pcm;rate=24000',
+      data: PCM.toString('base64'),
+    } }] } }],
+  });
+}
+
+function successfulTtsFetch(requests = []) {
+  return async (url, init) => {
+    requests.push({ url, init });
+    return ttsResponse();
+  };
+}
+
+function pendingAbortFetch(requests = []) {
+  return (url, init) => new Promise((_resolve, reject) => {
+    requests.push({ url, init });
+    const abort = () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    if (init.signal) {
+      if (init.signal.aborted) abort();
+      else init.signal.addEventListener('abort', abort);
+    }
+  });
+}
 
 /**
  * Decode outbound helper→host records (INTEGRATION.md §4.3/§4.5):
@@ -44,9 +82,9 @@ function makeSession(overrides = {}) {
     connId: 'c1',
     url: `/__dsh-voice/ws?t=${TOKEN}`,
     apiKey: overrides.apiKey !== undefined ? overrides.apiKey : 'k',
-    voiceConfig: overrides.voiceConfig || { voiceId: 'v1' },
+    voiceConfig: overrides.voiceConfig || { voiceName: 'Kore' },
     connectStt: overrides.connectStt || (() => new FakeWebSocket('stt-url')),
-    connectTts: overrides.connectTts || (() => new FakeWebSocket('tts-url')),
+    fetchTts: overrides.fetchTts || pendingAbortFetch(),
     log: (l, m) => logs.push([l, m]),
     emitControl: (o) => controls.push(o),
     emitBytes: (b) => bytesOut.push(Buffer.from(b)),
@@ -171,7 +209,7 @@ test('heartbeat is reset by incoming traffic', async (t) => {
   }
 });
 
-test('listen.start routes browser audio to the STT session (vad commit)', () => {
+test('listen.start routes browser audio to Gemini Live after setupComplete', () => {
   let sttWs = null;
   const { sess } = makeSession({
     connectStt: (url, opts) => {
@@ -185,27 +223,32 @@ test('listen.start routes browser audio to the STT session (vad commit)', () => 
   assert.ok(sess.stt, 'STT session created');
   sttWs._open();
   assert.equal(sess.listening, true);
-  // Binary audio frames flow to Scribe as input_audio_chunk.
+  sttWs._messageText(JSON.stringify({ setupComplete: {} }));
+  // Binary audio frames flow to Gemini Live as base64 PCM16 at 16 kHz.
   const pcm = Buffer.alloc(64, 0xab);
   sess.feedBytes(makeMaskedFrame(BINARY, pcm));
   const sent = sttWs.sent.map((s) => JSON.parse(s));
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].message_type, 'input_audio_chunk');
-  assert.equal(sent[0].audio_base_64, pcm.toString('base64'));
-  // The connect factory saw the xi-api-key header.
-  assert.equal(sttWs.opts.headers['xi-api-key'], 'k');
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].setup.model, 'models/gemini-transcribe-live-1');
+  assert.deepEqual(sent[0].setup.generationConfig.responseModalities, ['TEXT']);
+  assert.deepEqual(sent[1], {
+    realtimeInput: { mediaChunks: [{ data: pcm.toString('base64'), mimeType: 'audio/pcm;rate=16000' }] },
+  });
+  // The connect factory saw the x-goog-api-key header.
+  assert.equal(sttWs.opts.headers['x-goog-api-key'], 'k');
 });
 
-test('listen.stop flushes + commits and returns to idle', () => {
+test('listen.stop sends audioStreamEnd and returns to idle', () => {
   const sttWs = new FakeWebSocket('stt');
   const { sess, bytesOut } = makeSession({ connectStt: () => sttWs });
   doHandshake(sess);
   sayHello(sess);
   sess.feedBytes(makeMaskedFrame(TEXT, JSON.stringify({ type: 'listen.start', commit: 'manual' })));
   sttWs._open();
+  sttWs._messageText(JSON.stringify({ setupComplete: {} }));
   sess.feedBytes(makeMaskedFrame(TEXT, JSON.stringify({ type: 'listen.stop' })));
   const msgs = sttWs.sent.map((s) => JSON.parse(s));
-  assert.equal(msgs[msgs.length - 1].commit, true);
+  assert.deepEqual(msgs[msgs.length - 1], { realtimeInput: { audioStreamEnd: true } });
   const stateMsgs = outboundFrames(bytesOut).filter((m) => m && m.type === 'session.state');
   assert.equal(stateMsgs.at(-1).state, 'idle');
 });
@@ -217,51 +260,49 @@ test('STT auth failure surfaces as stt.error with stt_auth code', () => {
   sayHello(sess);
   sess.feedBytes(makeMaskedFrame(TEXT, JSON.stringify({ type: 'listen.start', commit: 'vad' })));
   sttWs._open();
-  sttWs._messageText(JSON.stringify({ message_type: 'auth_error', error: 'bad key' }));
+  sttWs._messageText(JSON.stringify({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'bad key' } }));
   const errs = outboundFrames(bytesOut).filter((m) => m && typeof m === 'object' && m.type === 'stt.error');
   assert.equal(errs.length, 1);
   assert.equal(errs[0].code, 'stt_auth');
   assert.equal(sess.listening, false);
 });
 
-test('tts.speak → tts.start/audio/done + speaking/idle states', () => {
-  const ttsWs = new FakeWebSocket('tts');
-  const { sess, bytesOut } = makeSession({ connectTts: () => ttsWs });
+test('tts.speak → Gemini REST → tts.start/audio/done + speaking/idle states', async () => {
+  const requests = [];
+  const { sess, bytesOut } = makeSession({ fetchTts: successfulTtsFetch(requests) });
   doHandshake(sess);
   sayHello(sess);
   sess.feedBytes(
     makeMaskedFrame(TEXT, JSON.stringify({ type: 'tts.speak', id: 'u1', text: 'Hello there.' }))
   );
-  ttsWs._open();
+  await flush();
   const msgs = outboundFrames(bytesOut).filter((m) => m && typeof m === 'object' && m.type);
   assert.ok(msgs.some((m) => m.type === 'tts.start' && m.id === 'u1'));
   assert.ok(msgs.some((m) => m.type === 'session.state' && m.state === 'speaking'));
-  ttsWs._messageText(JSON.stringify({ audio: 'QUJD' }));
-  ttsWs._messageText(JSON.stringify({ isFinal: true }));
   const audio = outboundFrames(bytesOut).filter((m) => m && m.type === 'tts.audio' && m.id === 'u1');
-  assert.deepEqual(audio, [
-    { type: 'tts.audio', id: 'u1', b64: 'QUJD', done: false },
-    { type: 'tts.audio', id: 'u1', b64: '', done: true },
-  ]);
+  assert.equal(audio.length, 2);
+  assert.equal(audio[0].done, false);
+  assert.equal(Buffer.from(audio[0].b64, 'base64').subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.deepEqual(audio[1], { type: 'tts.audio', id: 'u1', b64: '', done: true });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].init.headers['x-goog-api-key'], 'k');
+  assert.equal(JSON.parse(requests[0].init.body).generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Kore');
   const states = outboundFrames(bytesOut).filter((m) => m && m.type === 'session.state');
   assert.equal(states.at(-1).state, 'idle');
 });
 
 test('tts.cancel without id cancels the current utterance', () => {
-  const ttsWs = new FakeWebSocket('tts');
-  const { sess, bytesOut } = makeSession({ connectTts: () => ttsWs });
+  const { sess, bytesOut } = makeSession({ fetchTts: pendingAbortFetch() });
   doHandshake(sess);
   sayHello(sess);
   sess.feedBytes(makeMaskedFrame(TEXT, JSON.stringify({ type: 'tts.speak', id: 'u1', text: 'hello' })));
-  ttsWs._open();
   sess.feedBytes(makeMaskedFrame(TEXT, JSON.stringify({ type: 'tts.cancel' })));
   const canceled = outboundFrames(bytesOut).filter((m) => m && m.type === 'tts.canceled');
   assert.deepEqual(canceled, [{ type: 'tts.canceled', id: 'u1' }]);
 });
 
 test('tts.cancel with a specific id only cancels that utterance', () => {
-  let n = 0;
-  const { sess, bytesOut } = makeSession({ connectTts: () => new FakeWebSocket(`tts-${++n}`) });
+  const { sess, bytesOut } = makeSession({ fetchTts: pendingAbortFetch() });
   doHandshake(sess);
   sayHello(sess);
   sess.feedBytes(makeMaskedFrame(TEXT, JSON.stringify({ type: 'tts.speak', id: 'a', text: 'one' })));
@@ -282,10 +323,9 @@ test('unexpected re-hello is refused', () => {
 
 test('detach tears down the STT/tts sessions silently', () => {
   const sttWs = new FakeWebSocket('stt');
-  const ttsWs = new FakeWebSocket('tts');
   const { sess, closedEvents } = makeSession({
     connectStt: () => sttWs,
-    connectTts: () => ttsWs,
+    fetchTts: pendingAbortFetch(),
   });
   doHandshake(sess);
   sayHello(sess);
@@ -305,9 +345,9 @@ function makeBridge() {
   const outBytes = [];
   const bridge = new Bridge({
     apiKey: 'k',
-    voiceConfig: { voiceId: 'v1' },
+    voiceConfig: { voiceName: 'Kore' },
     connectStt: () => new FakeWebSocket('stt'),
-    connectTts: () => new FakeWebSocket('tts'),
+    fetchTts: pendingAbortFetch(),
     log: () => {},
   });
   bridge.onControl = (o) => controls.push(o);
@@ -345,34 +385,32 @@ test('Bridge: a record with a second distinct connIdx is dropped after adoption'
   assert.equal(bridge.connIndex('c1'), 1, 'adopted connIdx stays 1');
 });
 
-test('host-injected tts.speak: bare JSON record works with no browser handshake/hello', () => {
-  const ttsWs = new FakeWebSocket('tts');
-  const { sess, bytesOut } = makeSession({ connectTts: () => ttsWs });
+test('host-injected tts.speak: bare JSON record works with no browser handshake/hello', async () => {
+  const { sess, bytesOut } = makeSession({ fetchTts: successfulTtsFetch() });
   // No handshake, no hello — the trusted host channel opens a TTS session.
   sess.injectJson(JSON.stringify({ type: 'tts.speak', id: 'q1', text: 'Hello there.', priority: 1 }));
   assert.ok(sess.ttsActive.has('q1'), 'injected tts.speak accepted pre-hello');
-  ttsWs._open();
+  await flush();
   const msgs = outboundFrames(bytesOut);
   assert.ok(msgs.some((m) => m.type === 'tts.start' && m.id === 'q1'));
-  ttsWs._messageText(JSON.stringify({ audio: 'QUJD' }));
-  ttsWs._messageText(JSON.stringify({ isFinal: true }));
   const terminals = outboundFrames(bytesOut).filter((m) => m.type === 'tts.audio' && m.id === 'q1');
-  assert.deepEqual(terminals, [
-    { type: 'tts.audio', id: 'q1', b64: 'QUJD', done: false },
-    { type: 'tts.audio', id: 'q1', b64: '', done: true },
-  ]);
+  assert.equal(terminals.length, 2);
+  assert.equal(terminals[0].done, false);
+  assert.equal(Buffer.from(terminals[0].b64, 'base64').subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.deepEqual(terminals[1], { type: 'tts.audio', id: 'q1', b64: '', done: true });
   assert.equal(sess.ttsActive.has('q1'), false);
 });
 
-test('TTS failure emits tts.error{id} — the host queue terminal (INTEGRATION §4.6)', () => {
-  const ttsWs = new FakeWebSocket('tts');
-  const { sess, bytesOut } = makeSession({ connectTts: () => ttsWs });
+test('TTS failure emits tts.error{id} — the host queue terminal (INTEGRATION §4.6)', async () => {
+  const fetchTts = async () => jsonResponse({ error: { status: 'PERMISSION_DENIED', message: 'unauthorized' } }, 403);
+  const { sess, bytesOut } = makeSession({ fetchTts });
   sess.injectJson(JSON.stringify({ type: 'tts.speak', id: 'q7', text: 'boom' }));
-  ttsWs._open();
-  ttsWs._closeServer(4001, 'unauthorized');
+  await flush();
   const errs = outboundFrames(bytesOut).filter((m) => m && m.type === 'tts.error');
   assert.equal(errs.length, 1);
-  assert.deepEqual(errs[0], { type: 'tts.error', id: 'q7', code: 'tts_auth', message: 'TTS socket closed with auth code 4001' });
+  assert.equal(errs[0].id, 'q7');
+  assert.equal(errs[0].code, 'tts_auth');
+  assert.match(errs[0].message, /Gemini TTS HTTP 403/);
   assert.equal(sess.ttsActive.has('q7'), false);
   // Exactly one terminal: no tts.canceled, no tts.audio done after the error.
   const terminals = outboundFrames(bytesOut).filter(

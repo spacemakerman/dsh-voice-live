@@ -10,11 +10,11 @@
  *   4. clean shutdown on {"type":"stop"} or stdin close: emit {"type":"stopped"}
  *
  * Environment:
- *   ELEVENLABS_API_KEY   — required for STT/TTS; missing ⇒ immediate
- *                          stt_auth / tts_auth errors (never reaches network)
- *   ELEVENLABS_VOICE_ID  — TTS voice id (the protocol defines no channel for it)
- *   ELEVENLABS_TTS_MODEL — default eleven_flash_v2_5
- *   ELEVENLABS_STT_MODEL — default scribe_v2_realtime
+ *   GEMINI_API_KEY      — required for STT/TTS; missing ⇒ immediate
+ *                         stt_auth / tts_auth errors (never reaches network)
+ *   GEMINI_VOICE_NAME   — Gemini prebuilt voice (default Kore)
+ *   GEMINI_TTS_MODEL    — default gemini-2.5-flash-preview-tts
+ *   GEMINI_STT_MODEL    — default gemini-transcribe-live-1
  *
  * stdout carries control JSON lines + byte-tunnel records (tunnel.js).
  * stderr carries free-form diagnostics. The API key is never logged or
@@ -29,6 +29,7 @@
 const { TunnelParser, TunnelWriter, TunnelError } = require('./tunnel.js');
 const { Bridge } = require('./bridge.js');
 const { connectOutbound } = require('./wsio.js');
+const { DEFAULT_VOICE_NAME } = require('./tts.js');
 
 const LOG_LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
 
@@ -39,17 +40,17 @@ function defaultConnectStt(url, opts) {
   return connectOutbound({ url, headers: opts?.headers || {}, timeoutMs: 10000 });
 }
 
-/** Real outbound WS factory for TTS (auth travels in the first message). */
-function defaultConnectTts(url, opts = {}) {
-  return connectOutbound({ url, timeoutMs: 10000, ...opts });
+/** Standard fetch-compatible REST client for Gemini TTS. */
+function defaultFetchTts(url, init) {
+  return globalThis.fetch(url, init);
 }
 
 function defaultEnv(env) {
   return {
-    apiKey: env.ELEVENLABS_API_KEY || '',
-    voiceId: env.ELEVENLABS_VOICE_ID || '',
-    ttsModel: env.ELEVENLABS_TTS_MODEL || undefined,
-    sttModel: env.ELEVENLABS_STT_MODEL || undefined,
+    apiKey: env.GEMINI_API_KEY || '',
+    voiceName: env.GEMINI_VOICE_NAME || DEFAULT_VOICE_NAME,
+    ttsModel: env.GEMINI_TTS_MODEL || undefined,
+    sttModel: env.GEMINI_STT_MODEL || undefined,
   };
 }
 
@@ -64,7 +65,7 @@ function defaultEnv(env) {
  * @param {WritableLike} [io.stdout]              .write(buf[, cb])
  * @param {WritableLike} [io.stderr]              diagnostics
  * @param {Function} [io.connectStt]              (url, opts) => WebSocketLike
- * @param {Function} [io.connectTts]              (url, opts) => WebSocketLike
+ * @param {Function} [io.fetchTts]                fetch-compatible REST factory
  * @param {object} [io.env]                       env vars (default process.env)
  * @param {Function} [io.exit]                    (code) => void; default flushes
  *                                                stdout then process.exit
@@ -75,7 +76,7 @@ async function run({
   stdout = process.stdout,
   stderr,
   connectStt = defaultConnectStt,
-  connectTts = defaultConnectTts,
+  fetchTts = defaultFetchTts,
   env = process.env,
   exit,
 } = {}) {
@@ -114,12 +115,12 @@ async function run({
   const bridge = new Bridge({
     apiKey: cfg.apiKey,
     voiceConfig: {
-      voiceId: cfg.voiceId,
+      voiceName: cfg.voiceName,
       ttsModel: cfg.ttsModel,
       sttModel: cfg.sttModel,
     },
     connectStt,
-    connectTts,
+    fetchTts,
     log: logFn,
   });
 
@@ -265,4 +266,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { run, defaultConnectStt, defaultConnectTts, defaultEnv };
+module.exports = { run, defaultConnectStt, defaultFetchTts, defaultEnv };

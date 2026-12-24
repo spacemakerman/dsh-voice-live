@@ -10,7 +10,7 @@
  *   - FrameDecoder             : incremental unmask/fragment/reassemble inbound frames
  *   - encodeFrame / encodeText / encodeBinary / encodePing / encodePong / encodeClose
  *
- * Client side (helper ⇄ ElevenLabs / generic outbound WSS):
+ * Client side (helper ⇄ Gemini Live / generic outbound WSS):
  *   Node's global WebSocket (undici) cannot set request headers, and
  *   PROTOCOL.md §2 requires the `xi-api-key` header for STT. connectOutbound()
  *   opens a node:https upgrade request, validates the 101 + accept, and returns
@@ -374,7 +374,7 @@ class FrameDecoder {
 /**
  * Connect an outbound WebSocket with full header control (e.g. xi-api-key).
  *
- *   const ws = connectOutbound({ url, headers: { 'xi-api-key': KEY } });
+ *   const ws = connectOutbound({ url, headers: { 'x-goog-api-key': KEY } });
  *   ws.binaryType = 'arraybuffer';
  *   ws.onopen  = () => ...
  *   ws.onmessage = (ev) => ...   // ev.data: string | ArrayBuffer

@@ -1,5 +1,7 @@
 # deepseek-voice-mode — Peer Review Package
 
+> **Historical upstream review.** Live ElevenLabs verification, install symlinks, and cost notes below describe the original build. For the Gemini fork use the root [`README.md`](./README.md); its automated tests and live smoke results are reported separately there.
+
 Status: **verified end-to-end from the browser against live ElevenLabs (2026-08-23).**
 Date: 2026-08-23 · Author: ox-alpha (autonomous agent session) + follow-up debugging session · License: TBD
 

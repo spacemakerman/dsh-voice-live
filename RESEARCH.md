@@ -1,5 +1,7 @@
 # deepseek-voice-mode — Verified Research Log
 
+> **Historical upstream log.** The ElevenLabs findings below are retained for design history and are not the active provider. The fork's current Gemini request formats and verification are in the root [`README.md`](./README.md) and [`voice-link/DEVIATIONS.md`](./voice-link/DEVIATIONS.md).
+
 Facts below were verified against live sources on 2026-02-14 (ElevenLabs docs fetched directly,
 DSH capabilities read from the running runtime's Inspect providers). Do not code against memory —
 re-verify anything marked UNVERIFIED before relying on it.

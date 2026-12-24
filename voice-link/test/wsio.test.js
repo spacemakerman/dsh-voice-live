@@ -81,15 +81,15 @@ test('buildUpgradeResponse has the RFC accept value and CRLF framing', () => {
 
 test('client request builder + response validator round-trip the RFC vector', () => {
   const req = buildClientRequest({
-    url: 'wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=x',
+    url: 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
     key: RFC_KEY,
-    headers: { 'xi-api-key': 'sekret' },
+    headers: { 'x-goog-api-key': 'sekret' },
   }).toString('ascii');
-  assert.ok(req.startsWith('GET /v1/speech-to-text/realtime?model_id=x HTTP/1.1\r\n'));
+  assert.ok(req.startsWith('GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent HTTP/1.1\r\n'));
   assert.ok(req.includes('Upgrade: websocket\r\n'));
   assert.ok(req.includes('Connection: Upgrade\r\n'));
   assert.ok(req.includes(`Sec-WebSocket-Key: ${RFC_KEY}\r\n`));
-  assert.ok(req.includes('xi-api-key: sekret\r\n'));
+  assert.ok(req.includes('x-goog-api-key: sekret\r\n'));
 
   const resp = buildUpgradeResponse(RFC_KEY);
   const parsed = parseHandshakeResponse(resp, RFC_KEY);

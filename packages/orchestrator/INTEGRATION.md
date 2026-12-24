@@ -1,5 +1,7 @@
 # deepseek-voice-mode — orchestrator HOST half: assembly checklist
 
+> **Fork note:** most of this is the upstream integration checklist. The active provider key is `GEMINI_API_KEY`, the voice setting is `voiceName` (default `Kore`), and the helper defaults are `gemini-transcribe-live-1` / `gemini-2.5-flash-preview-tts`. See the root [`README.md`](../../README.md) and [`voice-link/DEVIATIONS.md`](../../voice-link/DEVIATIONS.md).
+
 Companion to `host.js` (the complete `code.host` function body for
 `cordis_define`) and the frozen specs (`PROTOCOL.md` §3–§4, `RESEARCH.md`).
 
@@ -58,8 +60,8 @@ body that must `return { inject, apply }`).
    - Expected activation-time behavior: logs
      `[voice.orchestrator] activated (voice plugin host half)`; spawns the
      voice-link helper (node `<voice-link>/entry.js`, cwd = its directory,
-     stdin/stdout/stderr piped, `graceMs:3000`, env `ELEVENLABS_API_KEY` from
-     the credentials ref `elevenlabs.api_key` when set); writes the `init`
+     stdin/stdout/stderr piped, `graceMs:3000`, env `GEMINI_API_KEY` from
+     the credentials ref `GEMINI_API_KEY` when set); writes the `init`
      NDJSON line; waits ≤5 s for the helper's `ready` line.
    - If helperPath is wrong or `node` is not on the provider PATH, the helper
      `done` promise rejects and the plugin logs it; the plugin stays active,
@@ -114,7 +116,7 @@ deliverable are recorded as "verified from …"). Order follows the file:
 | V9 | `agentDefaultModel.currentSelection()` → {provider,model} | `Service.listService agentDefaultModel` + dsh-agent model-selection types | verified |
 | V10 | SessionEvent `user/message` + `assistant/message` text blocks | dsh-session types (defensive leaf reads only) | verified shape; fold is defensive |
 | V11 | `subprocess.spawn(spec)` + handle streams | `Service.listService subprocess` + dsh-subprocess types | verified: SubprocessSpawnSpec {argv,cwd,stdio,graceMs,env?}; handle {pid,stdin,stdout,stderr,done,terminate} |
-| V12 | `credentials.resolve(ref)` → {value,source} | `Service.listService credentials` + dsh-credentials types | verified; ref string 'elevenlabs.api_key' |
+| V12 | `credentials.resolve(ref)` → {value,source} | `Service.listService credentials` + dsh-credentials types | verified; ref string 'GEMINI_API_KEY' |
 | V13 | W1 tunnel payload convention: complete wire bytes vs bare frame payloads | M0 trial 5.b + code review with W1 | open — host stays compatible via heuristic (§C.1): '{'-leading payloads are wrapped into WS text frames, everything else relayed raw |
 | V14 | `webServer.registerUpgrade` route shape | `Service.listService webServer` + dsh-host-webserver types | verified: {path, handler(req,socket,head)}; exact-path only, duplicate throws |
 | V15 | helper parses reconstructed upstream request bytes and answers 101 through the tunnel | M0 trial 5.b against real helper | open — host currently sends request-line + raw headers + trailing `head` bytes as the first tunnel record |

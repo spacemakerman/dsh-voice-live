@@ -1,141 +1,199 @@
-# deepseek-voice-mode
+# deepseek-voice-mode — local Gemini fork
 
-Always-on voice layer for the DeepSeek Harness (DSH): speech in/out via
-**ElevenLabs**, dispatching to **real harness threads** — never a parallel
-agent brain. Talk to your agent, start/summarize/interrupt threads by voice,
-and have threads report back aloud.
-
-> **Status: beta (v0.1.0-beta.1).** Working end-to-end and covered by 100
-> offline tests, but still a manual-install, single-user build. See
-> [Known limitations](#known-limitations) before relying on it.
+Voice layer for DeepSeek Harness (DSH), forked from
+[yankihue/deepseek-harness-voice-mode](https://github.com/yankihue/deepseek-harness-voice-mode)
+at `07f5d45652d5f9ca84c06c79833ae529785208df` and migrated from ElevenLabs to
+**Google Gemini**. The dialog orchestrator, thread control, speak queue,
+captions, and browser barge-in behavior are unchanged; only the external voice
+I/O and its configuration/credential plumbing were replaced.
 
 ## What it does
 
-- **Browser UI** (static client module): mic → AudioWorklet → 16 kHz mono PCM
-  over a WebSocket; spoken announcements stream back as MP3.
-- **Host orchestrator** (static Cordis composition plugin):
+- **Browser UI** (bundled client module): mic → AudioWorklet → 16 kHz mono PCM
+  over a WebSocket; spoken replies return as base64 RIFF/WAV and are decoded
+  with the browser's `AudioContext.decodeAudioData()`.
+- **Host orchestrator** (static Cordis plugin, source in
+  `packages/orchestrator/host.js`, shipped wrapper in `plugin.cjs`):
   - HTTP JSON RPC `POST /__dsh-voice/rpc/<method>` (control plane)
   - WS route `/__dsh-voice/ws?t=<one-time-token>` (data plane)
-  - Intent router — deterministic lifecycle commands first, then one bounded
-    low-reasoning `llm.stream` call → strict JSON verb
-  - Thread manager — create / message / interrupt / summarize / watch real
-    harness sessions (`agents`/`subagents`/`sessionQuery`)
-  - Speak queue — priority preemption, coalescing, drop caps, caption mirror
+  - Intent router, thread manager, speak queue with priority preemption and
+    coalescing, captions, barge-in and interrupt handling
 - **`voice-link` helper** (dependency-free Node ≥ 22 subprocess):
-  ElevenLabs Scribe v2 realtime STT (VAD commit), stream-input TTS
-  (`eleven_flash_v2_5`), and a self-contained RFC 6455 implementation.
+  - **STT:** Gemini Live API WebSocket
+    (`BidiGenerateContent`, model `gemini-transcribe-live-1`) with streaming
+    input transcription. Browser PCM stays 16 kHz/mono/s16le.
+  - **TTS:** Gemini REST `generateContent` (model
+    `gemini-2.5-flash-preview-tts`) with prebuilt voice `Kore`. Raw 24 kHz
+    mono signed 16-bit little-endian PCM is wrapped in a standard 44-byte
+    RIFF/WAV header before it is returned to the browser.
 
-ElevenLabs sockets are outbound-only from the helper; the API key resolves
-from the harness credentials service at spawn and **never reaches the
+Gemini requests are outbound-only from the helper. The key is sent to Google
+in the `x-goog-api-key` header (never in a URL or log) and **never reaches the
 browser**.
-
-## Repository layout
-
-```
-deepseek-voice-mode/
-  README.md                     ← you are here
-  PLAN.md PROTOCOL.md RESEARCH.md STATUS.md REVIEW.md   (design + round docs)
-  voice-link/                   helper subprocess (entry/wsio/bridge/stt/tts)
-    test/                       offline unit/integration tests (node --test)
-    m0-driver.js                dev tool: live E2E drill (needs a real key)
-  packages/orchestrator/        host plugin: host.js (source) → plugin.cjs
-                                (generated static wrapper) + INTEGRATION.md
-  packages/client/              browser UI: lib/client.js (deployed bundle),
-                                lib/index.js, package.json, UI-NOTES.md
-```
 
 ## Requirements
 
-- Node.js **≥ 22** (the helper is dependency-free — no `npm install` needed)
-- A DeepSeek Harness deployment exposing `webServer`, `credentials`,
-  `subprocess`, `settings`, `commands` (and, for voice-driven threads,
-  `agents`/`subagents`/`sessionQuery`/`llm`)
-- An **ElevenLabs API key** (STT+TTS usage consumes ElevenLabs credits)
+- Node.js **≥ 22** (the helper is dependency-free)
+- DeepSeek Harness exposing `webServer`, `credentials`, `subprocess`,
+  `settings`, and `commands` (plus `agents`/`subagents`/`sessionQuery`/`llm`
+  for voice-driven threads). The bundle install was verified with the
+  `0.1.0-rc.7` CLI, and runtime activation was verified with the current
+  Desktop-bundled `0.3.0-rc.5` runtime.
+- **`GEMINI_API_KEY`** with access to Gemini Live transcription and Gemini TTS
+- `GEMINI_VOICE_NAME` (optional): `Kore` (default), `Puck`, `Charon`,
+  `Fenrir`, `Aoede`, or `Zephyr`
+- `GEMINI_STT_MODEL` / `GEMINI_TTS_MODEL` (optional): override the default
+  model ids when a newer Gemini model becomes available
 
-## Install
+## Install (profile `web`)
 
-The full install recipe lives in `REVIEW.md` §6. Short version:
+The repository root is a DSH bundle that exposes both halves of the plugin
+from one package.
 
-1. Clone this repo anywhere and note its **absolute path** (`<ABS>`).
-2. Append to `~/.dsh/profiles/web/cordis.patch.yml`:
-   ```yaml
-   - insert:
-     - id: deepseek-voice-mode
-       name: <ABS>/packages/orchestrator/plugin.cjs
-     - id: deepseek-voice-mode-ui
-       name: deepseek-voice-mode-ui
-   ```
-3. Symlink the client package into the profile:
+1. Clone the fork and note its absolute path (`<ABS>`).
+2. Install it with the DSH CLI (pnpm must be on `PATH`; DSH bundles its own):
    ```sh
-   mkdir -p ~/.dsh/profiles/web/node_modules && \
-   ln -s <ABS>/packages/client ~/.dsh/profiles/web/node_modules/deepseek-voice-mode-ui
+   dsh plugin --profile web add <ABS>
    ```
-4. Put your key in `~/.dsh/.credentials.yaml`:
+   For this machine:
+   ```powershell
+   dsh plugin --profile web add C:\Users\andry\projects\dsh-voice-gemini
+   ```
+3. Provide the key. Either add it to the credentials store (recommended):
    ```yaml
-   refs: { ELEVENLABS_API_KEY: sk_... }
+   # ~/.dsh/.credentials.yaml
+   version: 1
+   refs:
+     GEMINI_API_KEY: <your-key>
    ```
-5. Restart the profile; watch for `[voice.orchestrator] activated`.
+   or launch DSH with `GEMINI_API_KEY=<your-key>` in its environment. DSH's
+   credential service resolves stored references first and its launch
+   environment as the fallback. The helper also reads the variable directly
+   when run standalone.
+4. Restart the `web` profile and watch the log for
+   `[voice.orchestrator] activated`.
 
-**Rollback:** remove the insert block + symlink and restart.
+Use a DSH CLI that can read the current version-1 credentials document. In
+this environment the global `dsh` on `PATH` is `0.1.0-rc.7`, which expects the
+older flat credentials format and exits before loading plugins; the Desktop's
+bundled `0.3.0-rc.5` runtime boots the `web` profile correctly. Updating the
+global CLI (`npm install -g @deepseek-ai/dsh@latest`) or running the bundled
+CLI are both valid ways to launch the profile after that mismatch is resolved.
+
+Optional voice/model selection through settings (`voice.voiceName`,
+`voice.ttsModel`, `voice.sttModel`) or environment variables
+`GEMINI_VOICE_NAME`, `GEMINI_TTS_MODEL`, `GEMINI_STT_MODEL` is supported.
+Non-default settings are passed explicitly to the helper; otherwise the
+launch environment's value is used, then the defaults (`Kore`,
+`gemini-transcribe-live-1`, `gemini-2.5-flash-preview-tts`).
+
+DSH 0.3 replaced the legacy `ctx.settings.register/get/update` namespace API
+with Config-derived forms. The plugin still boots on 0.3: `voice.config.get/set`
+use session-local overrides (including the UI power toggle), while
+`GEMINI_VOICE_NAME` / `GEMINI_TTS_MODEL` / `GEMINI_STT_MODEL` exported before
+starting the web profile are the persistent way to select a voice/model there.
+The legacy voice settings form remains available on DSH releases that expose
+the old namespace API.
+
+**Rollback:** `dsh plugin --profile web remove deepseek-voice-mode` and
+restart the profile.
 
 ## Usage
 
-Full user manual: `REVIEW.md` §5. The essentials:
-
 - **Sidebar bottom-left mic button** = power. Off means no helper process and
-  zero ElevenLabs usage.
-- **Bottom-right pill** = status; click to open the panel (threads with
-  interrupt, captions history, ambient-listening toggle, power row).
-- **Push-to-talk**: press the composer 🎙 (or your configured hotkey) once to
-  start listening; speak; pause → the transcript commits.
-- **`/voice on|off|status|say <text>`** text command always works.
-- Spoken verbs: *"start a thread that …"*, *"what's running?"*, *"stop
-  <thread>"*, *"summarize <thread>"*; anything else falls through to your
-  current thread as a normal message. Watched threads report back aloud.
-- Explicit create/status/stop commands route locally without a model call.
-  Ambiguous requests use the selected Harness model with low reasoning and an
-  8-second deadline. Captions and `voice.diag.ping` expose the chosen verb and
-  `timeout`, `invalid_json`, `model_error`, or `model_unavailable` fallbacks.
+  no Gemini usage.
+- **Bottom-right pill** = status/panel with threads, captions history,
+  ambient-listening toggle, and power row.
+- **Push-to-talk:** press the composer 🎙 (or the configured hotkey) once to
+  start listening; speak; pause/release → the transcript is committed.
+- **`/voice on|off|status|say <text>`** works in text.
+- Spoken verbs (*"start a thread that …"*, *"what's running?"*, *"stop
+  <thread>"*, *"summarize <thread>"*) and spoken thread replies continue to
+  use the existing orchestrator logic.
 
-## Configuration
+## Voice I/O details
 
-Settings namespace `voice` (Settings → Voice): enabled, push-to-talk mode,
-ElevenLabs voice/model ids, STT language, VAD sensitivity, optional daily
-credit cap, auto-speak reports, and hotkey. The helper is resolved from the
-installed plugin directory; no machine-specific path setting is required.
+### STT (Gemini Live)
 
-## Development
+- WebSocket:
+  `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
+- Setup: `generationConfig.responseModalities = ["TEXT"]` and
+  `inputAudioTranscription = {}` (or a language hint when supplied).
+- After `setupComplete`, each browser PCM chunk is sent as
+  `realtimeInput.mediaChunks: [{ data: <base64>, mimeType: "audio/pcm;rate=16000" }]`.
+- `serverContent.interimInputTranscription.text` continues to drive
+  `stt.partial` (live captions/barge-in); finalized
+  `serverContent.inputTranscription.text` drives `stt.committed`.
+- `listen.stop` sends `realtimeInput.audioStreamEnd = true` and keeps a short
+  grace window for the final transcript before closing. Audio arriving while
+  connecting/reconnecting is buffered and replayed in order.
+
+### TTS (Gemini REST)
+
+`POST https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent`
+with `x-goog-api-key`, the natural Russian narration prompt, and:
+
+```json
+{
+  "contents": [{ "parts": [{ "text": "Озвучь следующий текст естественно, без лишних комментариев: <ТЕКСТ>" }] }],
+  "generationConfig": {
+    "responseModalities": ["AUDIO"],
+    "speechConfig": {
+      "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": "Kore" } }
+    }
+  }
+}
+```
+
+The response's base64 `inlineData` is combined into one PCM buffer, wrapped as
+RIFF/WAV (24 kHz, mono, 16-bit PCM), and emitted to the browser with the
+existing `tts.audio` messages (`done:false` then `done:true`). `tts.cancel`
+aborts the in-flight `fetch` via `AbortController` and still emits exactly one
+terminal event.
+
+## Development and verification
 
 ```sh
 cd voice-link
-node --test          # 100 offline tests, ~2 s, no network needed
+node --test                          # 98 offline tests, ~2 s, no key/network needed
+cd ..
+node --test test/*.test.js           # host/router/release contract tests
+node --check packages/orchestrator/host.js
+node --check voice-link/stt.js
+node --check voice-link/tts.js
 ```
 
-`node voice-link/m0-driver.js <pcm16-16k-mono.raw> "expected transcript"`
-runs a live browser-less E2E drill against real ElevenLabs (needs
-`ELEVENLABS_API_KEY` in env; writes `/tmp/m0-out.mp3`).
+The helper tests inject fake WebSocket/fetch objects; they cover setup and
+ordering, interim/final transcript mapping, reconnect/backoff, stop grace,
+WAV header construction, cancellation, and error classification.
 
-## Known limitations (beta)
+For a live drill (uses a real key and consumes quota):
 
-- **One browser connection at a time** (v1 design, PROTOCOL §3).
-- **Requires an ElevenLabs API key**; STT/TTS usage spends ElevenLabs credits
-  (no hard cost gate yet — `dailyCreditCap` is optional).
-- **Manual install** into a DSH profile (patch + symlink + restart); not yet
-  published to npm.
-- One-time WS tokens use deterministic entropy (H3 in `REVIEW.md`); settings
-  schema upgrades are fragile (H5). See the hack register in `REVIEW.md` for
-  the full H1–H12 list.
+```sh
+cd voice-link
+GEMINI_API_KEY=... GEMINI_VOICE_NAME=Kore node m0-driver.js <pcm16-16k-mono.raw> "expected transcript"
+```
 
-## Documentation
+The live driver writes its synthesized audio to `<tmp>/m0-out.wav`.
 
-| Doc | Content |
-|---|---|
-| `PROTOCOL.md` | Frozen v1 wire protocol (tunnel, WS, RPC) |
-| `PLAN.md` / `RESEARCH.md` / `STATUS.md` | Design + round-by-round state |
-| `REVIEW.md` | Peer review, install recipe, caveats, hack register |
-| `voice-link/DEVIATIONS.md` / `README.md` | Helper deviations + details |
-| `packages/client/UI-NOTES.md` | Client component/state notes |
-| `packages/orchestrator/INTEGRATION.md` | Host service integration + VERIFY registry |
+## Notes and limitations
+
+- `gemini-2.5-flash-preview-tts` is a preview TTS model and returns headerless
+  raw PCM; the wrapper always converts it for the browser. Newer Gemini TTS
+  models may return WAV directly or use a different API surface — override
+  `GEMINI_TTS_MODEL` only after checking their response format. The default
+  combination is verified against the Gemini API.
+- The Live API currently marks the plural `realtimeInput.mediaChunks` field as
+  legacy in favor of `realtimeInput.audio`; this fork uses a one-item
+  `mediaChunks` message because that is the requested protocol and it is
+  accepted by the configured Live model. Moving to `realtimeInput.audio` is a
+  one-line change in `audioChunkMessage()`.
+- `PROTOCOL.md`, `PLAN.md`, `RESEARCH.md`, `REVIEW.md`, and `STATUS.md` are
+  upstream design/round documents describing the original ElevenLabs fork and
+  its historical implementation details. `voice-link/README.md` and
+  `voice-link/DEVIATIONS.md` contain the current Gemini helper notes.
+- One browser connection at a time (v1 design); no hard cost cap (the optional
+  `dailyCreditCap` setting is unchanged and not enforced by this migration).
 
 ## License
 

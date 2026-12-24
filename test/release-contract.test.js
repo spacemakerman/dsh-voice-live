@@ -46,7 +46,7 @@ test('browser bundle loads and exports the Cordis client face', () => {
     const filename = path.join(root, 'packages/client/lib/client.js');
     delete require.cache[filename];
     require(filename);
-    assert.equal(registration.id, 'deepseek-voice-mode-ui');
+    assert.equal(registration.id, 'deepseek-voice-mode');
     const exported = registration.factory((name) => {
       if (name === 'react') return {};
       throw new Error(`unexpected client dependency: ${name}`);
@@ -92,4 +92,24 @@ test('persisted voice-off state prevents helper startup on cold boot', () => {
     const initialRead = code.indexOf('state.voice = readVoice(state);', code.indexOf('var batchDisposers = []'));
     assert.ok(register < initialRead, `${file}: settings must register before initial voice read`);
   }
+});
+
+test('Gemini provider defaults and credential name are identical in source and shipped wrapper', () => {
+  for (const file of ['packages/orchestrator/host.js', 'packages/orchestrator/plugin.cjs']) {
+    const code = read(file);
+    assert.match(code, /var REF_KEY = 'GEMINI_API_KEY';/);
+    assert.match(code, /voiceName: 'Kore'/);
+    assert.match(code, /ttsModel: 'gemini-2\.5-flash-preview-tts'/);
+    assert.match(code, /sttModel: 'gemini-transcribe-live-1'/);
+    assert.match(code, /helperEnv\.GEMINI_VOICE_NAME/);
+    assert.match(code, /helperEnv\.GEMINI_TTS_MODEL/);
+    assert.match(code, /helperEnv\.GEMINI_STT_MODEL/);
+    assert.doesNotMatch(code, /ELEVENLABS|ElevenLabs|REF_KEY = 'elevenlabs/);
+  }
+  const pkg = JSON.parse(read('package.json'));
+  assert.equal(pkg.name, 'deepseek-voice-mode');
+  assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
+  assert.equal(pkg.dsh.client.platform, 'web');
+  assert.equal(pkg.exports['.'], './packages/orchestrator/plugin.cjs');
+  assert.equal(pkg.exports['./client'], './packages/client/lib/client.js');
 });

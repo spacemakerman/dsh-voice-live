@@ -1,5 +1,7 @@
 # deepseek-voice-mode — Production Plan
 
+> **Historical upstream document.** This plan describes the original ElevenLabs implementation. The current local fork uses Google Gemini; see the root [`README.md`](./README.md) and [`voice-link/README.md`](./voice-link/README.md) for active setup and provider details.
+
 An always-on voice layer for the DeepSeek Harness: you talk, it dispatches work to real harness
 threads (agents/subagents/workflows), threads report back, and the harness speaks to you.
 Codex-desktop-style voice mode, but harness-native — voice is an input modality + announcer over

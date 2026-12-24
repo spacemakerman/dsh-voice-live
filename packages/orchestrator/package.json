@@ -1,7 +1,7 @@
 {
   "name": "deepseek-voice-mode-orchestrator",
-  "description": "deepseek-voice-mode host orchestrator: static Cordis composition plugin (plugin.cjs generated from host.js)",
-  "version": "0.1.0",
+  "description": "deepseek-voice-mode Gemini host orchestrator: static Cordis composition plugin (plugin.cjs generated from host.js)",
+  "version": "0.1.0-gemini.1",
   "private": true,
   "main": "plugin.cjs",
   "engines": {

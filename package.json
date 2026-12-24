@@ -1,0 +1,23 @@
+{
+  "name": "deepseek-voice-mode",
+  "version": "0.1.0-gemini.1",
+  "private": true,
+  "description": "Local Gemini fork of DeepSeek Harness voice mode: Gemini Live STT and Gemini REST TTS",
+  "main": "./packages/orchestrator/plugin.cjs",
+  "exports": {
+    ".": "./packages/orchestrator/plugin.cjs",
+    "./client": "./packages/client/lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

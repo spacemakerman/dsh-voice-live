@@ -1,5 +1,7 @@
 # deepseek-voice-mode — ORCHESTRATOR STATE (update every round)
 
+> **Historical upstream status.** ElevenLabs endpoints, key names, and manual symlink steps below are superseded by the Gemini fork. Current setup and behavior are documented in the root [`README.md`](./README.md) and [`voice-link/README.md`](./voice-link/README.md).
+
 Last updated: round 8 — STATIC PROMOTION. Owner: main agent (ox-alpha).
 Goal: goal-de0954ea-4860-4e99-b775-0686637f9acf (armed, max 12 rounds).
 

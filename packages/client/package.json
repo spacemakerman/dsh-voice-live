@@ -1,7 +1,7 @@
 {
-  "name": "deepseek-voice-mode-ui",
+  "name": "deepseek-voice-mode-client",
   "description": "deepseek-voice-mode browser surface: power toggle, live pill with captions and thread cards, push-to-talk",
-  "version": "0.1.0",
+  "version": "0.1.0-gemini.1",
   "private": true,
   "type": "module",
   "main": "lib/index.js",

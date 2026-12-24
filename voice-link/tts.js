@@ -1,55 +1,44 @@
 'use strict';
 
 /**
- * tts.js — ElevenLabs stream-input TTS (one WS per utterance).
+ * tts.js — Google Gemini REST TTS (one generateContent request per utterance).
  *
- * Wire format verified against the AsyncAPI reference
- * (/v1/text-to-speech/{voice_id}/stream-input) and the realtime-TTS guide:
+ * Request:
+ *   POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent
+ *   Header: x-goog-api-key: <GEMINI_API_KEY>
+ *   Body:   contents + generationConfig.responseModalities=["AUDIO"] +
+ *           speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName
  *
- *   URL:  wss://api.elevenlabs.io/v1/text-to-speech/<voiceId>/stream-input?model_id=<model>
- *   Init: {"text":" ","voice_settings":{...},"generation_config":
- *         {"chunk_length_schedule":[120,160,250,290]},"xi_api_key":KEY}
- *   Text: {"text":"<chunk>"}      (sentence-bounded, ≤ MAX_CHUNK chars)
- *   End:  {"text":""}
- *   Resp: {"audio":"<base64 mp3>"}   → each tts.audio chunk
- *         {"isFinal":true}           → tts.audio{done:true}, then close
+ * Response:
+ *   candidates[].content.parts[].inlineData = { mimeType, data }
+ *   data is base64 raw signed 16-bit little-endian PCM (normally mono 24 kHz for
+ *   gemini-2.5-flash-preview-tts). The browser receives one complete RIFF/WAV
+ *   file per utterance, then a done terminal, so decodeAudioData() accepts it.
  *
- * Per PROTOCOL.md §2 the auth goes in the first frame; we send the key under
- * BOTH "xi_api_key" (live docs guide) and "xi-api-key" (AsyncAPI schema) for
- * forward/backward compatibility. Never logged.
+ * The host's utterance/queue protocol is unchanged:
+ *   onStart() -> onAudio(wavBase64, false) -> onAudio('', true)
+ *   or exactly one of onCanceled() / onError(code, message).
  *
- * Chunking: split at sentence boundaries (incl. CJK punctuation), pack
- * sentences greedily up to MAX_CHUNK chars, hard-split oversized sentences
- * at the last whitespace within the window (else raw cut).
- *
- * Zero npm dependencies. Node >= 22.
+ * Zero npm dependencies. Node >= 22 (global fetch + AbortController).
  */
 
-const DEFAULT_MODEL = 'eleven_flash_v2_5';
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const DEFAULT_MODEL = 'gemini-2.5-flash-preview-tts';
+const DEFAULT_VOICE_NAME = 'Kore';
+const SUPPORTED_VOICES = Object.freeze(['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Zephyr']);
+const DEFAULT_SAMPLE_RATE = 24000;
 const MAX_CHUNK = 200;
-const CHUNK_LENGTH_SCHEDULE = [120, 160, 250, 290];
 
-const DEFAULT_VOICE_SETTINGS = Object.freeze({
-  stability: 0.5,
-  similarity_boost: 0.75,
-  use_speaker_boost: true,
-});
-
-const AUTH_CLOSE_CODES = new Set([4001, 4002, 4003, 4401, 4403, 4004, 4404]);
-
+// Kept as a pure text utility for callers that prepare short TTS segments.
 // Sentence break: ASCII terminal punctuation followed by whitespace (so
 // "e.g." / "3.14" stay intact), or CJK terminal punctuation which always ends
-// a sentence. Newlines collapse to a single space for synthesis.
+// a sentence. Newlines collapse to a single space.
 const SENTENCE_BREAK = /(?<=[.!?…])(?=\s)|(?<=[。！？])/;
 
 /**
  * Split text into sentence-bounded chunks of at most maxChars characters.
- * Pure and testable. Spacing between sentences is normalized to a single
- * space; oversized sentences are hard-split at the last word boundary within
- * the window (else raw cut).
- *
- *   chunkText("Hello world. How are you? Fine.") → ["Hello world. How are you?", "Fine."]
- *   chunkText("你好世界。这是第二句。")            → ["你好世界。 这是第二句。"]
+ * The Gemini request can synthesize the whole utterance, but this helper is
+ * retained for compatibility with integrations that supply shorter segments.
  */
 function chunkText(text, { maxChars = MAX_CHUNK } = {}) {
   if (!text) return [];
@@ -91,50 +80,171 @@ function chunkText(text, { maxChars = MAX_CHUNK } = {}) {
   return chunks;
 }
 
-/** Build the stream-input TTS WS URL (pure, testable). */
-function buildTtsUrl({ voiceId, modelId = DEFAULT_MODEL }) {
-  return (
-    `wss://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}` +
-    `/stream-input?model_id=${encodeURIComponent(modelId)}&output_format=mp3_44100_128`
-  );
+/** Strip an optional models/ prefix; encodeURIComponent in the URL handles slashes. */
+function normalizeModelId(modelId) {
+  let id = String(modelId || DEFAULT_MODEL).trim();
+  if (id.startsWith('models/')) id = id.slice('models/'.length);
+  return id || DEFAULT_MODEL;
 }
 
-function initMessage(apiKey, voiceSettings) {
-  const msg = {
-    text: ' ',
-    voice_settings: { ...DEFAULT_VOICE_SETTINGS, ...voiceSettings },
-    generation_config: { chunk_length_schedule: CHUNK_LENGTH_SCHEDULE },
+/** Build the Gemini generateContent URL (the API key is sent in a header, never the URL). */
+function buildTtsUrl({ modelId = DEFAULT_MODEL } = {}) {
+  return `${GEMINI_API_BASE}/models/${encodeURIComponent(normalizeModelId(modelId))}:generateContent`;
+}
+
+/** Build the REST request body required by the local Gemini fork. */
+function buildTtsRequest({ text, voiceName = DEFAULT_VOICE_NAME }) {
+  return {
+    contents: [
+      {
+        parts: [
+          {
+            text: `Озвучь следующий текст естественно, без лишних комментариев: ${String(text)}`,
+          },
+        ],
+      },
+    ],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName },
+        },
+      },
+    },
   };
-  // Auth in the first frame: both spellings seen in ElevenLabs docs.
-  msg.xi_api_key = apiKey;
-  msg['xi-api-key'] = apiKey;
-  return JSON.stringify(msg);
 }
 
 /**
- * One utterance = one TTS socket.
+ * Wrap raw PCM in a standard 44-byte RIFF/WAV header.
+ * Default output: PCM signed 16-bit little-endian, mono, 24 kHz.
+ */
+function pcmToWav(pcmBytes, { sampleRate = DEFAULT_SAMPLE_RATE, channels = 1, bitsPerSample = 16 } = {}) {
+  const input = Buffer.isBuffer(pcmBytes) ? pcmBytes : Buffer.from(pcmBytes);
+  const bytesPerSample = bitsPerSample / 8;
+  const blockAlign = channels * bytesPerSample;
+  const dataSize = input.length - (input.length % blockAlign);
+  const out = Buffer.allocUnsafe(44 + dataSize);
+
+  out.write('RIFF', 0, 'ascii');
+  out.writeUInt32LE(36 + dataSize, 4);
+  out.write('WAVE', 8, 'ascii');
+  out.write('fmt ', 12, 'ascii');
+  out.writeUInt32LE(16, 16); // PCM fmt chunk size
+  out.writeUInt16LE(1, 20); // audio format: PCM
+  out.writeUInt16LE(channels, 22);
+  out.writeUInt32LE(sampleRate, 24);
+  out.writeUInt32LE(sampleRate * blockAlign, 28); // byte rate
+  out.writeUInt16LE(blockAlign, 32);
+  out.writeUInt16LE(bitsPerSample, 34);
+  out.write('data', 36, 'ascii');
+  out.writeUInt32LE(dataSize, 40);
+  input.copy(out, 44, 0, dataSize);
+  return out;
+}
+
+function parseSampleRate(mimeType) {
+  const m = /(?:rate|sample_rate)\s*=\s*(\d+)/i.exec(String(mimeType || ''));
+  const rate = m ? Number(m[1]) : DEFAULT_SAMPLE_RATE;
+  return Number.isFinite(rate) && rate > 0 ? rate : DEFAULT_SAMPLE_RATE;
+}
+
+/** Extract and concatenate all inline audio parts from a generateContent response. */
+function extractAudioPayload(payload) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Gemini TTS returned an empty response');
+  }
+  const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
+  const buffers = [];
+  let mimeType = '';
+  for (const candidate of candidates) {
+    const parts = candidate && candidate.content && Array.isArray(candidate.content.parts)
+      ? candidate.content.parts
+      : [];
+    for (const part of parts) {
+      const inline = part && (part.inlineData || part.inline_data);
+      if (inline && typeof inline.data === 'string' && inline.data.length > 0) {
+        buffers.push(Buffer.from(inline.data, 'base64'));
+        if (!mimeType) mimeType = inline.mimeType || inline.mime_type || '';
+      }
+    }
+  }
+  if (buffers.length === 0) {
+    const detail = payload.error && payload.error.message
+      ? payload.error.message
+      : payload.promptFeedback && payload.promptFeedback.blockReason
+        ? `prompt blocked: ${payload.promptFeedback.blockReason}`
+        : 'Gemini TTS response contained no audio';
+    throw new Error(detail);
+  }
+  return { pcm: Buffer.concat(buffers), mimeType };
+}
+
+/** Return a browser-decodable WAV. A model that already returns WAV is passed through. */
+function audioToWav(bytes, { mimeType = '' } = {}) {
+  const input = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  if (input.length >= 4 && input.subarray(0, 4).toString('ascii') === 'RIFF') return input;
+  return pcmToWav(input, { sampleRate: parseSampleRate(mimeType) });
+}
+
+function isAuthFailure(status, message) {
+  const s = String(status || '').toUpperCase();
+  return (
+    status === 401 ||
+    status === 403 ||
+    s === 'UNAUTHENTICATED' ||
+    s === 'PERMISSION_DENIED' ||
+    s === 'API_KEY_INVALID' ||
+    /api[ _-]?key.*(?:not valid|invalid|expired)|invalid.*api[ _-]?key|unauthenticated|permission[_ -]?denied|unauthori[sz]ed/i.test(
+      String(message || '')
+    )
+  );
+}
+
+function httpErrorCode(status, message) {
+  if (isAuthFailure(status, message)) return 'tts_auth';
+  if (status === 429) return 'tts_proto';
+  if (status === 0 || status >= 500 || status === 408) return 'tts_net';
+  return 'tts_proto';
+}
+
+function responseErrorMessage(status, rawBody) {
+  let detail = '';
+  try {
+    const parsed = JSON.parse(rawBody);
+    if (parsed && parsed.error) {
+      detail = [parsed.error.status, parsed.error.message].filter(Boolean).join(': ');
+    }
+  } catch (_) {
+    detail = String(rawBody || '').slice(0, 500);
+  }
+  return `Gemini TTS HTTP ${status}${detail ? `: ${detail}` : ''}`;
+}
+
+/**
+ * One utterance = one REST request.
  *
  * handlers (all optional):
- *   onStart()             socket open, init+text sent
- *   onAudio(b64, done)    one mp3 chunk; done=true terminates the utterance
+ *   onStart()             request is starting (drives the existing FSM)
+ *   onAudio(b64, done)    one complete WAV chunk, then done=true terminal
  *   onCanceled()          utterance aborted by tts.cancel
  *   onError(code, msg)    tts_auth | tts_net | tts_proto (exact codes)
  *   log(level, msg)
  *
- * opts: voiceId, modelId, voiceSettings.
+ * opts: voiceName, modelId, fetch (injectable fetch for tests).
  */
 class TtsUtterance {
-  constructor({ id, apiKey, text, connect, handlers = {}, opts = {} }) {
+  constructor({ id, apiKey, text, fetch: fetchFn, handlers = {}, opts = {} }) {
     this.id = id;
     this.apiKey = apiKey;
     this.text = text;
-    this.connect = connect;
+    this.fetchFn = opts.fetch || fetchFn || globalThis.fetch;
     this.h = handlers;
     this.o = opts;
-    this.ws = null;
-    this.state = 'idle'; // idle|connecting|open|done|canceled|failed
+    this.state = 'idle'; // idle|connecting|done|canceled|failed
     this.canceled = false;
     this.finalized = false;
+    this._abort = null;
     this._log = (level, msg) => {
       try {
         this.h.log?.(level, msg);
@@ -148,7 +258,7 @@ class TtsUtterance {
     try {
       this.h[event]?.(...args);
     } catch (_) {
-      /* ignore */
+      /* handler failures must not break terminal delivery */
     }
   }
 
@@ -157,124 +267,109 @@ class TtsUtterance {
     this.state = 'failed';
     this._log('error', `TTS '${code}': ${message}`);
     this._emit('onError', code, message);
-    this._teardown();
-  }
-
-  _teardown() {
-    if (this.ws) {
-      try {
-        this.ws.abort?.();
-      } catch (_) {
-        /* ignore */
-      }
-      this.ws = null;
-    }
   }
 
   /** Start synthesis for this utterance. */
   speak() {
     if (!this.apiKey) {
-      this._emitError('tts_auth', 'ELEVENLABS_API_KEY is not set');
+      this._emitError('tts_auth', 'GEMINI_API_KEY is not set');
       return;
     }
-    if (!this.o.voiceId) {
-      this._emitError('tts_proto', 'no voiceId configured (ELEVENLABS_VOICE_ID)');
+    const voiceName = String(this.o.voiceName || DEFAULT_VOICE_NAME).trim() || DEFAULT_VOICE_NAME;
+    if (!SUPPORTED_VOICES.includes(voiceName)) {
+      this._emitError(
+        'tts_proto',
+        `unsupported Gemini voice '${voiceName}' (expected one of ${SUPPORTED_VOICES.join(', ')})`
+      );
       return;
     }
-    const url = buildTtsUrl({ voiceId: this.o.voiceId, modelId: this.o.modelId || DEFAULT_MODEL });
-    this._log('debug', `TTS connect url=${url} hasKey=${!!this.apiKey} keyLen=${(this.apiKey||'').length}`);
-    let ws;
-    try {
-      // Auth MUST be present at upgrade time (the gateway 403s otherwise);
-      // the init-frame key field alone is not sufficient.
-      ws = this.connect(url, { headers: { 'xi-api-key': this.apiKey } });
-    } catch (err) {
-      this._emitError('tts_net', `TTS connect threw synchronously: ${err.message}`);
+    if (typeof this.fetchFn !== 'function') {
+      this._emitError('tts_net', 'fetch is not available in this runtime');
       return;
     }
-    this.ws = ws;
-    this.state = 'connecting';
-    ws.binaryType = 'arraybuffer';
-    ws.onopen = () => this._onOpen(url);
-    ws.onmessage = (ev) => this._onMessage(ev.data);
-    ws.onclose = (ev) => this._onClose(ev);
-    ws.onerror = () => this._log('debug', 'TTS socket error event');
-  }
-
-  _onOpen(url) {
-    if (this.canceled) {
-      // Canceled while connecting: go straight to teardown.
-      this.state = 'canceled';
-      this.finalized = true;
-      try {
-        this.ws.abort?.();
-        this.ws.close?.(1000, 'canceled');
-      } catch (_) {
-        /* ignore */
-      }
-      this.ws = null;
-      this._emit('onCanceled');
-      return;
-    }
-    this.state = 'open';
-    try {
-      this.ws.send(initMessage(this.apiKey, this.o.voiceSettings));
-      const chunks = chunkText(this.text, { maxChars: this.o.maxChars || MAX_CHUNK });
-      if (chunks.length === 0) {
-        this.ws.send(JSON.stringify({ text: '' }));
-      } else {
-        for (const chunk of chunks) this.ws.send(JSON.stringify({ text: chunk }));
-        this.ws.send(JSON.stringify({ text: '' }));
-      }
-      this._log('debug', `TTS ${this.id}: sent ${chunks.length} chunk(s)`);
-    } catch (err) {
-      this._emitError('tts_proto', `failed to send TTS input: ${err.message}`);
-      return;
-    }
-    this._emit('onStart');
-  }
-
-  _onMessage(data) {
-    if (this.canceled || this.finalized) return;
-    if (typeof data !== 'string') return; // TTS server sends text frames only
-    let msg;
-    try {
-      msg = JSON.parse(data);
-    } catch (err) {
-      this._emitError('tts_proto', `non-JSON TTS message: ${err.message}`);
-      return;
-    }
-    if (msg && typeof msg.audio === 'string' && msg.audio.length) {
-      this._emit('onAudio', msg.audio, false);
-    }
-    if (msg && msg.isFinal === true) {
-      this.finalized = true;
+    if (!this.text || !String(this.text).trim()) {
       this.state = 'done';
+      this.finalized = true;
+      this._emit('onStart');
       this._emit('onAudio', '', true);
-      try {
-        this.ws.close(1000, 'done');
-      } catch (_) {
-        /* ignore */
-      }
+      return;
     }
-    // normalizedAlignment / alignment / generated_text messages: ignored.
+
+    const modelId = this.o.modelId || DEFAULT_MODEL;
+    const url = buildTtsUrl({ modelId });
+    const request = buildTtsRequest({ text: String(this.text), voiceName });
+    this.state = 'connecting';
+    this._abort = typeof AbortController === 'function' ? new AbortController() : null;
+    this._log('debug', `TTS ${this.id}: POST model=${normalizeModelId(modelId)} voice=${voiceName} hasKey=${!!this.apiKey}`);
+    this._emit('onStart');
+    if (this.canceled) return;
+    this._send(url, request).catch((err) => {
+      if (this.canceled) return;
+      this._emitError('tts_net', `Gemini TTS request failed: ${err && err.message ? err.message : String(err)}`);
+    });
   }
 
-  _onClose(ev = {}) {
-    const wasIntentional = this.canceled || this.finalized || this.state === 'done';
-    if (wasIntentional) return;
-    const code = typeof ev.code === 'number' ? ev.code : 1006;
-    const reason = String(ev.reason || '');
-    this.ws = null;
-    if (AUTH_CLOSE_CODES.has(code)) {
-      this._emitError('tts_auth', `TTS socket closed with auth code ${code}`);
+  async _send(url, request) {
+    const init = {
+      method: 'POST',
+      headers: {
+        'x-goog-api-key': this.apiKey,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(request),
+    };
+    if (this._abort) init.signal = this._abort.signal;
+    let res;
+    try {
+      res = await this.fetchFn(url, init);
+    } catch (err) {
+      if (this.canceled) return;
+      this._emitError('tts_net', `Gemini TTS request failed: ${err && err.message ? err.message : String(err)}`);
       return;
     }
-    if (code === 1002 || /protocol|invalid/i.test(reason)) {
-      this._emitError('tts_proto', `TTS protocol close (${code}): ${reason}`);
+    if (this.canceled) return;
+
+    let rawBody;
+    try {
+      rawBody = typeof res.text === 'function' ? await res.text() : JSON.stringify(await res.json());
+    } catch (err) {
+      if (this.canceled) return;
+      this._emitError('tts_net', `Gemini TTS response read failed: ${err && err.message ? err.message : String(err)}`);
       return;
     }
-    this._emitError('tts_net', `TTS socket closed unexpectedly (${code}${reason ? `: ${reason}` : ''})`);
+    if (this.canceled) return;
+
+    if (!res.ok) {
+      const message = responseErrorMessage(res.status, rawBody);
+      this._emitError(httpErrorCode(res.status, rawBody), message);
+      return;
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch (err) {
+      this._emitError('tts_proto', `Gemini TTS returned non-JSON data: ${err.message}`);
+      return;
+    }
+    if (this.canceled) return;
+
+    let wav;
+    try {
+      const { pcm, mimeType } = extractAudioPayload(payload);
+      if (pcm.length === 0) throw new Error('Gemini TTS returned empty PCM audio');
+      wav = audioToWav(pcm, { mimeType });
+    } catch (err) {
+      this._emitError('tts_proto', err && err.message ? err.message : String(err));
+      return;
+    }
+    if (this.canceled) return;
+
+    this.state = 'done';
+    this.finalized = true;
+    this._log('debug', `TTS ${this.id}: synthesised ${wav.length} WAV bytes`);
+    this._emit('onAudio', wav.toString('base64'), false);
+    this._emit('onAudio', '', true);
   }
 
   /** Abort this utterance (tts.cancel). Emits onCanceled exactly once. */
@@ -285,46 +380,42 @@ class TtsUtterance {
     this.canceled = true;
     this.state = 'canceled';
     this._log('debug', `TTS ${this.id} canceled`);
-    if (this.ws) {
-      try {
-        this.ws.close(1000, 'canceled');
-      } catch (_) {
-        /* ignore */
-      }
-      try {
-        this.ws.abort?.();
-      } catch (_) {
-        /* ignore */
-      }
-      this.ws = null;
+    try {
+      this._abort?.abort();
+    } catch (_) {
+      /* ignore */
     }
     this._emit('onCanceled');
   }
 
-  /** Silent teardown for socket-level end (browser closed / helper stop). */
+  /** Silent teardown for browser closed / helper stop. */
   abort() {
     this.canceled = true;
     this.finalized = true;
     this.state = 'done';
-    if (this.ws) {
-      try {
-        this.ws.abort?.();
-      } catch (_) {
-        /* ignore */
-      }
-      this.ws = null;
+    try {
+      this._abort?.abort();
+    } catch (_) {
+      /* ignore */
     }
   }
 }
 
 module.exports = {
+  GEMINI_API_BASE,
   DEFAULT_MODEL,
+  DEFAULT_VOICE_NAME,
+  SUPPORTED_VOICES,
+  DEFAULT_SAMPLE_RATE,
   MAX_CHUNK,
-  CHUNK_LENGTH_SCHEDULE,
-  DEFAULT_VOICE_SETTINGS,
-  AUTH_CLOSE_CODES,
   chunkText,
+  normalizeModelId,
   buildTtsUrl,
-  initMessage,
+  buildTtsRequest,
+  pcmToWav,
+  extractAudioPayload,
+  audioToWav,
+  isAuthFailure,
+  httpErrorCode,
   TtsUtterance,
 };

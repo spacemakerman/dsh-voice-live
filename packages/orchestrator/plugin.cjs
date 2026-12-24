@@ -56,7 +56,7 @@ return {
     var REPLY_WATCH_MAX_MS = 20 * 60 * 1000; // absolute lifetime of one reply watch
     var REPLY_MAX_CHARS = 1100;              // spoken reply length cap (TTS)
     // CredentialRef is a branded POSIX env-var NAME (verified dsh-credentials types).
-    var REF_KEY = 'ELEVENLABS_API_KEY';
+    var REF_KEY = 'GEMINI_API_KEY';
     var UPGRADE_PATH = '/__dsh-voice/ws';
     var VERBS = ['create_thread', 'message_thread', 'status', 'interrupt',
       'summarize', 'speak_only', 'route_current'];
@@ -767,7 +767,8 @@ return {
       'Conversational chatter, questions or replies to the assistant => route_current. ' +
       'Anything uncertain => route_current (text = the raw request).';
     // // VERIFY(llm.stream GenerateOptions) — verified dsh-llm types: {provider,model,
-    // //   messages, system?, temperature?, maxTokens?, stop?, signal?}; chunks are
+    // //   purpose?, reasoningEffort?, messages, system?, temperature?, maxTokens?,
+    // //   stop?, signal?}; chunks are
     // //   text-delta / finish. A timeout abandons reading; no AbortSignal exists in
     // //   the sandbox, so the 8s budget is enforced by racing ctx.timeout(8000).
     // //   Inspect: Service.listService llm + agentDefaultModel.currentSelection.
@@ -857,9 +858,13 @@ return {
     /* ROUTER_CORE_END */
     function recordRoute(state, source, verb, reason, startedAt, model) {
       var diag = {
-        ts: Date.now(), source: source, verb: verb, reason: reason || null,
+        ts: Date.now(),
+        source: source,
+        verb: verb,
+        reason: reason || null,
         elapsedMs: Math.max(0, Date.now() - startedAt),
-        provider: model && model.provider || null, model: model && model.model || null,
+        provider: model && model.provider || null,
+        model: model && model.model || null,
         reasoningEffort: model && model.provider ? ROUTER_REASONING_EFFORT : null,
       };
       state.routeDiag = diag;
@@ -882,6 +887,8 @@ return {
       }
       var llm = st.svc.llm;
       var model = currentModel(st.svc);
+      // Degraded mode is explicit in captions/diagnostics; the target method
+      // supplies its own single acknowledgement, avoiding "Working" + "Got it".
       if (!llm || !model.provider) {
         recordRoute(st, 'fallback', 'route_current', 'model_unavailable', startedAt, model);
         return this.execute(transcript, { verb: 'route_current', text: transcript });
@@ -896,8 +903,13 @@ return {
         temperature: 0,
         maxTokens: 160,
       };
-      var modelResult = Promise.resolve().then(function () { return collectStream(llm.stream(options)); })
-        .then(function (raw) { return { kind: 'model', raw: raw }; }, function () { return { kind: 'error' }; });
+      var modelResult = Promise.resolve().then(function () {
+        return collectStream(llm.stream(options));
+      }).then(function (raw) {
+        return { kind: 'model', raw: raw };
+      }, function () {
+        return { kind: 'error' };
+      });
       var deadline = ctx.timeout(ROUTER_TIMEOUT_MS).then(function () { return { kind: 'timeout' }; });
       return Promise.race([modelResult, deadline]).then(function (result) {
         if (result.kind === 'error') {
@@ -1096,15 +1108,24 @@ return {
           graceMs: 3000,
         };
         var keyValue = resolved && isNonEmptyString(resolved.value) ? resolved.value : undefined;
-        if (keyValue) {
-          spec.env = { ELEVENLABS_API_KEY: keyValue };
-          // Voice/model selection flows to the helper via env (PROTOCOL has no
-          // channel for them once attached); empty strings are omitted.
-          if (isNonEmptyString(state.voice.voiceId)) spec.env.ELEVENLABS_VOICE_ID = state.voice.voiceId;
-          if (isNonEmptyString(state.voice.ttsModel)) spec.env.ELEVENLABS_TTS_MODEL = state.voice.ttsModel;
+        // Voice/model selection flows to the helper via env (PROTOCOL has no
+        // channel for them once attached). Only non-default settings override
+        // the scrubbed parent environment, so GEMINI_VOICE_NAME / model env vars
+        // exported before `dsh web` still work while explicit settings win.
+        var helperEnv = {};
+        if (keyValue) helperEnv.GEMINI_API_KEY = keyValue;
+        if (isNonEmptyString(state.voice.voiceName) && state.voice.voiceName !== VOICE_DEFAULTS.voiceName) {
+          helperEnv.GEMINI_VOICE_NAME = state.voice.voiceName;
         }
+        if (isNonEmptyString(state.voice.ttsModel) && state.voice.ttsModel !== VOICE_DEFAULTS.ttsModel) {
+          helperEnv.GEMINI_TTS_MODEL = state.voice.ttsModel;
+        }
+        if (isNonEmptyString(state.voice.sttModel) && state.voice.sttModel !== VOICE_DEFAULTS.sttModel) {
+          helperEnv.GEMINI_STT_MODEL = state.voice.sttModel;
+        }
+        if (Object.keys(helperEnv).length > 0) spec.env = helperEnv;
         // // VERIFY(credentials.resolve(ref) -> {value,source}) — verified
-        // //   dsh-credentials types; CredentialRef = env-var name 'ELEVENLABS_API_KEY'
+        // //   dsh-credentials types; CredentialRef = env-var name 'GEMINI_API_KEY'
         var handle;
         try {
           handle = sub.spawn(spec);
@@ -1171,7 +1192,7 @@ return {
     }
     // Hard power semantics for the Codex-style toggle:
     //   disabled => close any browser session AND terminate the helper process
-    //   (no sockets, no ElevenLabs connectivity, zero possible usage).
+    //   (no sockets, no Gemini connectivity, zero possible usage).
     //   enabled  => (re)spawn the helper; FSM returns to ready when it reports.
     function applyPowerState(state) {
       state.voice = readVoice(state);
@@ -1486,9 +1507,9 @@ return {
     var VOICE_DEFAULTS = {
       enabled: true,
       mode: 'ptt',
-      voiceId: '21m00Tcm4TlvDq8ikWAM',
-      ttsModel: 'eleven_flash_v2_5',
-      sttModel: 'scribe_v2_realtime',
+      voiceName: 'Kore',
+      ttsModel: 'gemini-2.5-flash-preview-tts',
+      sttModel: 'gemini-transcribe-live-1',
       sttLanguage: undefined,
       vadSensitivity: 0.5,
       dailyCreditCap: undefined,
@@ -1498,9 +1519,9 @@ return {
     var VOICE_TYPES = {
       enabled: { type: 'boolean', description: 'Master switch for the voice layer' },
       mode: { type: 'string', description: 'push-to-talk or always-on (v1: ptt)' },
-      voiceId: { type: 'string', description: 'ElevenLabs voice id' },
-      ttsModel: { type: 'string', description: 'ElevenLabs TTS model' },
-      sttModel: { type: 'string', description: 'ElevenLabs STT model' },
+      voiceName: { type: 'string', description: 'Gemini voice: Kore, Puck, Charon, Fenrir, Aoede or Zephyr' },
+      ttsModel: { type: 'string', description: 'Gemini REST TTS model' },
+      sttModel: { type: 'string', description: 'Gemini Live transcription model' },
       sttLanguage: { type: 'string', description: 'Optional STT language hint' },
       vadSensitivity: { type: 'number', description: 'Voice activity detection sensitivity 0..1' },
       dailyCreditCap: { type: 'number', description: 'Optional daily credit cap in credits' },
@@ -1520,10 +1541,21 @@ return {
       var svc = state.svc.settings;
       var base = {};
       for (var key of Object.keys(VOICE_DEFAULTS)) base[key] = VOICE_DEFAULTS[key];
-      if (!svc) return base;
       var v = null;
-      try { v = svc.get('voice'); } catch (e) { return base; }
-      if (!v || typeof v !== 'object') return base;
+      if (svc) {
+        try { v = svc.get('voice'); } catch (e) { v = null; }
+      }
+      // DSH 0.3+ exposes schema-backed plugin forms instead of the legacy
+      // namespace register/get API. Keep the client's voice.config RPC usable
+      // there with session-local overrides; GEMINI_* env remains the persistent
+      // provider-selection path until the plugin adopts a modern Config schema.
+      if (!v || typeof v !== 'object') {
+        if (state.voiceOverrides && Object.keys(state.voiceOverrides).length > 0) {
+          v = Object.assign({}, base, state.voiceOverrides);
+        } else {
+          return base;
+        }
+      }
       var out = {};
       for (var k of Object.keys(VOICE_DEFAULTS)) {
         var raw = v[k];
@@ -1537,6 +1569,13 @@ return {
     function registerSettings(state) {
       var svc = state.svc.settings;
       if (!svc) { console.log('[voice.orchestrator] settings service absent'); return; }
+      if (typeof svc.register !== 'function') {
+        // DSH 0.3 removed this legacy namespace API in favor of Config-derived
+        // forms. Do not fail activation; provider settings still reach the
+        // helper through the environment and voice.config.* remains usable.
+        state.settingsRegistered = false;
+        return;
+      }
       try {
         svc.register('voice', makeSettingsSchema(VOICE_TYPES), { base: copyJson(VOICE_DEFAULTS) });
         state.settingsRegistered = true;
@@ -1607,14 +1646,17 @@ return {
           return { ok: true, captions: state.captions.recent(n), partial: state.lastPartial || '' };
         },
         'voice.config.get': function () {
-          if (!state.settingsRegistered) return { ok: false, error: { code: 'settings_unavailable', message: 'voice settings not registered' } };
           return { ok: true, config: readVoice(state) };
         },
         'voice.config.set': function (args) {
           var svc = state.svc.settings;
-          if (!state.settingsRegistered || !svc) return { ok: false, error: { code: 'settings_unavailable', message: 'voice settings not registered' } };
           if (!args || typeof args.patch !== 'object' || args.patch === null) {
             return { ok: false, error: { code: 'bad_args', message: 'patch expected' } };
+          }
+          if (!state.settingsRegistered || !svc || typeof svc.update !== 'function') {
+            state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, args.patch);
+            applyPowerState(state);
+            return Promise.resolve({ ok: true, config: readVoice(state) });
           }
           return svc.update('voice', args.patch).then(function () {
             applyPowerState(state);
@@ -1996,6 +2038,7 @@ return {
         sandboxPolicy: ctx.get('sandboxPolicy'),
       },
       voice: {},
+      voiceOverrides: {},
       settingsRegistered: false,
       tokens: new Map(),
       fsm: new Fsm(),
@@ -2051,4 +2094,5 @@ return {
     console.log('[voice.orchestrator] activated (voice plugin host half)');
   },
 };
+
 })();

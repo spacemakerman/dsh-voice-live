@@ -2,20 +2,21 @@
 /**
  * m0-driver.js — LIVE end-to-end drill of the voice stack, no browser, no plugin.
  * Plays the HOST role over stdio (PROTOCOL §3) and the BROWSER role inside the
- * tunnel (PROTOCOL §1), against the real ElevenLabs cloud.
+ * tunnel (PROTOCOL §1), against Google Gemini Live transcription + REST TTS.
  *
  * Usage:
- *   ELEVENLABS_API_KEY=sk_... [ELEVENLABS_VOICE_ID=...] node m0-driver.js <pcm16-16k-mono.raw> "transcript expectation"
+ *   GEMINI_API_KEY=... [GEMINI_VOICE_NAME=Kore] node m0-driver.js <pcm16-16k-mono.raw> "transcript expectation"
  *
  * Steps: spawn entry.js → init → ready → socket.attach → WS upgrade bytes as first record →
  * expect 101 → masked text {hello}+{listen.start} → masked binary PCM chunks → expect
- * stt.committed → injected bare-JSON tts.speak → collect tts.audio b64 → write /tmp/m0-out.mp3
+ * stt.committed → injected bare-JSON tts.speak → collect tts.audio b64 → write <tmp>/m0-out.wav
  * → stop. Prints per-event wall-clock deltas.
  */
 'use strict';
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('path');
+const os = require('node:os');
 const crypto = require('node:crypto');
 const { makeMaskedFrame, TEXT, BINARY, CLOSE } = require('./test/helpers.js');
 
@@ -126,7 +127,7 @@ class Driver {
 (async () => {
   const pcmPath = process.argv[2];
   const expected = process.argv[3] || '';
-  if (!process.env.ELEVENLABS_API_KEY) { console.error('ELEVENLABS_API_KEY required'); process.exit(2); }
+  if (!process.env.GEMINI_API_KEY) { console.error('GEMINI_API_KEY required'); process.exit(2); }
   const pcm = fs.readFileSync(pcmPath);
   console.log(`pcm ${(pcm.length / 1024).toFixed(0)}KiB (~${(pcm.length / 32000).toFixed(1)}s audio)`);
 
@@ -174,7 +175,9 @@ class Driver {
   // (PROTOCOL §3 / INTEGRATION.md §4), not as stdin control lines.
   d.send(record(JSON.stringify({ type: 'tts.speak', id: 'q1', text: 'Thread started. I will report back when it finishes.' })));
   await d.waitFor((e) => (e.type === 'tts.audio' && e.done) || e.type === 'tts.error', 60000, 'tts terminal');
-  fs.writeFileSync('/tmp/m0-out.mp3', Buffer.concat(d.audio));
+  const outPath = path.join(os.tmpdir(), 'm0-out.wav');
+  fs.writeFileSync(outPath, Buffer.concat(d.audio));
+  console.log(`WAV written to ${outPath}`);
 
   d.send(JSON.stringify({ type: 'stop' }));
   await d.waitFor((e) => e.type === 'stopped', 5000, 'stopped');

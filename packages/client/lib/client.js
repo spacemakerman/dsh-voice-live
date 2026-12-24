@@ -1,6 +1,6 @@
 /* deepseek-voice-mode UI — deployed client bundle (edited directly; see UI-NOTES.md). */
 window.__ModuleLoader__.load({
-  id: "deepseek-voice-mode-ui",
+  id: "deepseek-voice-mode",
   factory: function (require) {
     var module = { exports: {} };
     var exports = module.exports;

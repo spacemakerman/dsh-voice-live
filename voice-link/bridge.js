@@ -58,10 +58,10 @@ function parseTokenFromQuery(query) {
  * @param {object} deps
  * @param {string} deps.connId
  * @param {string} deps.url              attach URL (path + ?t=<token>)
- * @param {string} deps.apiKey           ELEVENLABS_API_KEY (may be empty)
- * @param {object} deps.voiceConfig      voiceId/ttsModel/sttModel/...
+ * @param {string} deps.apiKey           GEMINI_API_KEY (may be empty)
+ * @param {object} deps.voiceConfig      voiceName/ttsModel/sttModel/...
  * @param {Function} deps.connectStt      (url, {headers}) => WebSocketLike
- * @param {Function} deps.connectTts      (url) => WebSocketLike
+ * @param {Function} deps.fetchTts        standard fetch-compatible REST client
  * @param {Function} deps.log             (level, msg)
  * @param {Function} deps.emitControl     (obj) — socket.open/close/log/error
  * @param {Function} deps.emitBytes       (Buffer) — WS frame bytes back down the socket
@@ -74,7 +74,7 @@ class BrowserSession {
     this.apiKey = deps.apiKey;
     this.cfg = deps.voiceConfig || {};
     this.connectStt = deps.connectStt;
-    this.connectTts = deps.connectTts;
+    this.fetchTts = deps.fetchTts;
     this.log = deps.log || (() => {});
     this.emitControl = deps.emitControl;
     this.emitBytes = deps.emitBytes;
@@ -370,7 +370,7 @@ class BrowserSession {
       id: obj.id,
       apiKey: this.apiKey,
       text: obj.text,
-      connect: this.connectTts,
+      fetch: this.fetchTts,
       handlers: {
         onStart: () => {
           this.sendText({ type: 'tts.start', id: obj.id });
@@ -399,7 +399,7 @@ class BrowserSession {
         log: (level, msg) => this.log(level, `[tts:${obj.id}] ${msg}`),
       },
       opts: {
-        voiceId: this.cfg.voiceId,
+        voiceName: this.cfg.voiceName,
         modelId: this.cfg.ttsModel,
         voiceSettings: this.cfg.voiceSettings,
         maxChars: this.cfg.ttsMaxChars,
@@ -542,11 +542,11 @@ class BrowserSession {
  *   ... feedRecord(connIdx, payload) / detach / stop
  */
 class Bridge {
-  constructor({ apiKey, voiceConfig = {}, connectStt, connectTts, log = () => {} }) {
+  constructor({ apiKey, voiceConfig = {}, connectStt, fetchTts, log = () => {} }) {
     this.apiKey = apiKey;
     this.voiceConfig = voiceConfig;
     this.connectStt = connectStt;
-    this.connectTts = connectTts;
+    this.fetchTts = fetchTts;
     this.log = log;
     this.conns = new Map(); // connId → BrowserSession
     this.connOrder = []; // connId insertion order
@@ -609,7 +609,7 @@ class Bridge {
       apiKey: this.apiKey,
       voiceConfig: this.voiceConfig,
       connectStt: this.connectStt,
-      connectTts: this.connectTts,
+      fetchTts: this.fetchTts,
       log: (level, msg) => this.log(level, `[conn ${connId}] ${msg}`),
       emitControl: (obj) => this._control(obj),
       emitBytes: (bytes) => {
