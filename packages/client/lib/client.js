@@ -68,6 +68,8 @@ window.__ModuleLoader__.load({
       var callTimerDisposer = null;
       var waveBarsRef = [];      // DOM refs for smooth rAF waveform bars (no React churn)
       var miniWaveBarsRef = [];  // DOM refs for compact button mini-waveform
+      var glowTargetRef = null;  // LiveVoiceDock wrapper for audio-reactive aurora glow
+      var cardRef = null;        // DSH composer card for ambient lit border
       var animRaf = 0;
       var speakSync = { active: false, ctxStart: 0, duration: 0, text: '' };
       var wavePhase = 0;
@@ -835,6 +837,29 @@ window.__ModuleLoader__.load({
             mn.style.height = Math.max(4, Math.min(16, mh)) + 'px';
           }
 
+          var avgEnergy = 0;
+          if (bins) {
+            var eSum = 0;
+            var eCount = Math.min(bins.length, 12);
+            for (var eb = 0; eb < eCount; eb++) eSum += bins[eb];
+            avgEnergy = eCount > 0 ? Math.min(1, (eSum / eCount) / 140) : 0;
+          } else if (st.phase === 'listening' && !st.userMuted) {
+            avgEnergy = Math.min(1, st.level * 1.1);
+          } else if (st.phase === 'thinking' || st.phase === 'connecting') {
+            avgEnergy = 0.28 + 0.16 * (Math.sin(wavePhase * 1.1) * 0.5 + 0.5);
+          } else if (st.phase === 'speaking') {
+            avgEnergy = 0.48 + 0.22 * (Math.sin(wavePhase * 1.4) * 0.5 + 0.5);
+          }
+          var glowVal = (st.userMuted && st.phase !== 'speaking') ? 0.18 : (0.38 + avgEnergy * 0.62);
+          if (glowTargetRef && glowTargetRef.style) {
+            glowTargetRef.style.setProperty('--dsvm-glow', glowVal.toFixed(3));
+            glowTargetRef.style.setProperty('--dsvm-energy', avgEnergy.toFixed(3));
+          }
+          if (cardRef && cardRef.style) {
+            cardRef.style.setProperty('--dsvm-glow', glowVal.toFixed(3));
+            cardRef.style.setProperty('--dsvm-energy', avgEnergy.toFixed(3));
+          }
+
           // Update word-by-word highlight progress (~20Hz) synced to AudioContext.
           if (st.phase === 'speaking' && speakSync.active && speakSync.duration > 0 && play.ctxP && ts - lastWordTick > 50) {
             lastWordTick = ts;
@@ -1019,6 +1044,7 @@ window.__ModuleLoader__.load({
 
         var pk = phaseKeyOf(s);
         var label = phaseLabelOf(s);
+        var glowPhase = pk;
 
         var bars = [];
         for (var i = 0; i < WAVE_COUNT; i++) {
@@ -1031,7 +1057,7 @@ window.__ModuleLoader__.load({
           })(i);
         }
 
-        // Caption line under the waveform strip
+        // Caption block — prominent Antigravity-style typography
         var captionNode = null;
         if (s.phase === 'speaking') {
           captionNode = el(SpokenCaption, { text: s.speakingText, progress: s.speakProgress });
@@ -1041,7 +1067,7 @@ window.__ModuleLoader__.load({
             el('span', { className: 'dsvm-shimmer' }, 'Формулирую ответ…')
           );
         } else if (s.liveActive && s.userMuted) {
-          captionNode = el('div', { className: 'dsvm-caption dsvm-caption-muted' }, 'Микрофон на паузе — нажмите на иконку, чтобы продолжить.');
+          captionNode = el('div', { className: 'dsvm-caption dsvm-caption-muted' }, 'Микрофон на паузе — нажмите на иконку микрофона, чтобы продолжить.');
         } else if (s.phase === 'connecting') {
           captionNode = el('div', { className: 'dsvm-caption dsvm-caption-muted' }, 'Подключаю Gemini Live и микрофон…');
         } else if (s.liveActive) {
@@ -1050,7 +1076,7 @@ window.__ModuleLoader__.load({
                 s.partial,
                 el('span', { className: 'dsvm-caret' }))
             : el('div', { className: 'dsvm-caption dsvm-caption-muted' },
-                s.lastCommitted ? el('span', { className: 'dsvm-last-dim' }, 'Вы: ' + s.lastCommitted + ' · ') : null,
+                s.lastCommitted ? el('span', { className: 'dsvm-last-dim' }, s.lastCommitted + ' · ') : null,
                 'Говорите — я слушаю…');
         }
 
@@ -1118,11 +1144,21 @@ window.__ModuleLoader__.load({
           );
         }
 
-        return el('div', { className: 'dsvm-dock-wrap', ref: wrapRef, 'data-dsvm-phase': pk },
+        return el('div', {
+          className: 'dsvm-dock-wrap',
+          ref: function (n) { wrapRef.current = n; glowTargetRef = n; },
+          'data-dsvm-phase': glowPhase,
+        },
           el('div', { className: 'dsvm-dock-panel' },
+            el('div', { className: 'dsvm-aurora', 'aria-hidden': 'true' }),
+            el('div', { className: 'dsvm-aurora-2', 'aria-hidden': 'true' }),
             el('div', { className: 'dsvm-dock-head' },
               el('div', { className: 'dsvm-status-group' },
-                el('span', { className: 'dsvm-orb dsvm-orb-' + pk }),
+                el('span', { className: 'dsvm-dots dsvm-dots-' + pk, 'aria-hidden': 'true' },
+                  el('span', { key: 'a', className: 'dsvm-dot-p' }),
+                  el('span', { key: 'b', className: 'dsvm-dot-p' }),
+                  el('span', { key: 'c', className: 'dsvm-dot-p' })
+                ),
                 el('span', { className: 'dsvm-status-label' }, label),
                 s.liveActive ? el('span', { className: 'dsvm-timer' }, formatDuration(s.callElapsedSec)) : null
               ),
@@ -1145,21 +1181,22 @@ window.__ModuleLoader__.load({
                 el('button', {
                   type: 'button',
                   className: 'dsvm-icon-btn' + (s.drawerOpen ? ' dsvm-icon-btn-active' : ''),
-                  title: 'История и треды',
-                  'aria-label': 'История и треды',
+                  title: 'История, модели и треды',
+                  'aria-label': 'История, модели и треды',
                   onClick: function () {
                     var next = !store.get().drawerOpen;
                     store.set({ drawerOpen: next });
                     if (next) refreshThreads();
                   },
                 }, IconHistory(14)),
+                s.liveActive ? el('span', { className: 'dsvm-vsep', 'aria-hidden': 'true' }) : null,
                 s.liveActive ? el('button', {
                   type: 'button',
-                  className: 'dsvm-icon-btn dsvm-btn-end',
+                  className: 'dsvm-end-pill',
                   title: 'Завершить лайв-чат',
                   'aria-label': 'Завершить лайв-чат',
                   onClick: stopLive,
-                }, IconClose(14)) : el('button', {
+                }, IconClose(12), el('span', null, 'Стоп')) : el('button', {
                   type: 'button',
                   className: 'dsvm-icon-btn',
                   title: 'Скрыть панель',
@@ -1198,30 +1235,48 @@ window.__ModuleLoader__.load({
         }, [sessionId, s.liveActive]);
 
         // Attach to DSH InputBar trailing toolbar so our button occupies the
-        // exact right-hand Send button slot when the draft is empty and hides
+        // exact far-right Send button slot when the draft is empty and hides
         // automatically while typing (or when Stop/Sending is active).
+        // Also marks the enclosing composer card for Antigravity ambient glow.
         React.useEffect(function () {
           var btn = btnRef.current;
           if (!btn || typeof MutationObserver !== 'function') return;
-          // Walk up to standardControls (contains right + model) and trailing (also contains Send/Stop).
+
+          function isSendOrStopButton(el) {
+            if (!el || el.tagName !== 'BUTTON' || el === btn || el.classList.contains('dsvm-call-btn')) return false;
+            if (el.hasAttribute('aria-busy') || el.hasAttribute('data-sending')) return true;
+            var al = (el.getAttribute('aria-label') || '').toLowerCase();
+            if (/отправ|останов|продолж|send|stop|continue/.test(al)) return true;
+            return false;
+          }
+          function findSendBtn(container) {
+            var kids = container.children;
+            for (var i = 0; i < kids.length; i++) {
+              if (isSendOrStopButton(kids[i])) return kids[i];
+            }
+            return null;
+          }
+
+          // Walk up until parent is the real InputBar `.trailing` containing Send/Stop.
+          // NOTE: Do NOT match the model picker button inside `standardControls`.
           var slotItem = btn;
           var std = btn.parentElement;
           while (std && std.parentElement) {
-            var next = std.parentElement;
-            if (next.querySelector && next.querySelector(':scope > button:not(.dsvm-call-btn)')) {
-              break;
-            }
+            if (findSendBtn(std.parentElement)) break;
             slotItem = std;
-            std = next;
+            std = std.parentElement;
           }
           var trailing = std && std.parentElement;
-          if (!trailing || !std) return;
+          if (!trailing || !std || !findSendBtn(trailing)) return;
+
+          // Locate the enclosing InputBar card (row parent -> card).
+          var card = trailing.parentElement && trailing.parentElement.parentElement;
+          if (card) { cardRef = card; }
 
           std.setAttribute('data-dsvm-std', '1');
           slotItem.setAttribute('data-dsvm-slot-item', '1');
           trailing.setAttribute('data-dsvm-trailing', '1');
 
-          // Mark non-voice siblings inside standardControls (the model picker) so they stay left.
           var markSiblings = function () {
             var kids = std.children;
             for (var i = 0; i < kids.length; i++) {
@@ -1233,19 +1288,29 @@ window.__ModuleLoader__.load({
 
           var sync = function () {
             markSiblings();
-            var directBtns = trailing.querySelectorAll(':scope > button:not(.dsvm-call-btn)');
             var hasEnabledAction = false;
             var hasDisabledSend = false;
-            for (var i = 0; i < directBtns.length; i++) {
-              var b = directBtns[i];
+            var kids = trailing.children;
+            for (var i = 0; i < kids.length; i++) {
+              var b = kids[i];
+              if (!isSendOrStopButton(b)) continue;
               var isSending = b.hasAttribute('data-sending');
               if (!b.disabled || isSending) hasEnabledAction = true;
               else hasDisabledSend = true;
             }
-            // Also check if user typed anything inside the nearest composer card editor.
             var emptyDraft = hasDisabledSend && !hasEnabledAction;
+            var st = store.get();
             trailing.setAttribute('data-dsvm-empty', emptyDraft ? '1' : '0');
-            trailing.setAttribute('data-dsvm-live', store.get().liveActive ? '1' : '0');
+            trailing.setAttribute('data-dsvm-live', st.liveActive ? '1' : '0');
+            if (card) {
+              if (st.liveActive || st.phase === 'speaking' || st.phase === 'connecting') {
+                card.setAttribute('data-dsvm-card-live', phaseKeyOf(st));
+              } else {
+                card.removeAttribute('data-dsvm-card-live');
+                card.style.removeProperty('--dsvm-glow');
+                card.style.removeProperty('--dsvm-energy');
+              }
+            }
           };
 
           sync();
@@ -1254,7 +1319,7 @@ window.__ModuleLoader__.load({
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ['disabled', 'data-sending', 'hidden'],
+            attributeFilter: ['disabled', 'data-sending', 'aria-busy', 'aria-label', 'hidden'],
           });
           var unsub = subscribe(sync);
           return function () {
@@ -1265,6 +1330,12 @@ window.__ModuleLoader__.load({
             trailing.removeAttribute('data-dsvm-live');
             std.removeAttribute('data-dsvm-std');
             slotItem.removeAttribute('data-dsvm-slot-item');
+            if (card) {
+              card.removeAttribute('data-dsvm-card-live');
+              card.style.removeProperty('--dsvm-glow');
+              card.style.removeProperty('--dsvm-energy');
+              if (cardRef === card) cardRef = null;
+            }
           };
         }, []);
 
@@ -1401,91 +1472,126 @@ window.__ModuleLoader__.load({
         /* Shared typography & reset */
         '.dsvm-dock-wrap,.dsvm-call-btn,.dsvm-sidebar-btn,.dsvm-float-pill{font-family:var(--dsw-font-family,inherit);box-sizing:border-box;}',
 
-        /* Composer Live Call Button (32x32 matches DSH InputBar .add / .primary) */
-        '.dsvm-call-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px;padding:0;border:0;border-radius:999px;corner-shape:round;background:transparent;color:var(--dsw-alias-label-secondary,#81858c);cursor:pointer;transition:background-color .14s ease,color .14s ease,box-shadow .18s ease,transform .12s ease;}',
+        /* Composer Live Call Button (colored accent, far-right edge replacing Send when empty) */
+        '.dsvm-call-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px;padding:0;border:0;border-radius:999px;corner-shape:round;background:linear-gradient(135deg,var(--dsw-alias-button-info-fill,#4d6bfe),#6b85ff);color:var(--dsw-alias-label-on-color,#fff);box-shadow:0 2px 10px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 35%,transparent);cursor:pointer;transition:background-color .16s ease,color .16s ease,box-shadow .2s ease,transform .12s ease;}',
         '.dsvm-call-btn svg{width:16px;height:16px;flex:none;display:block;}',
-        '.dsvm-call-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,currentColor);}',
-        '.dsvm-call-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:1px;}',
-        '.dsvm-call-active{background:var(--dsw-alias-button-info-fill,#4d6bfe);color:var(--dsw-alias-label-on-color,#fff);}',
-        '.dsvm-call-active:hover{background:var(--dsw-alias-button-info-hover,#3b5af0);color:var(--dsw-alias-label-on-color,#fff);}',
-        '.dsvm-call-connecting{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.16));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
-        '.dsvm-call-connecting:hover{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.24));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
-        '.dsvm-call-listening{background:var(--dsw-alias-state-success-primary,#18a957);color:var(--dsw-alias-label-on-color,#fff);box-shadow:0 0 0 0 color-mix(in srgb,var(--dsw-alias-state-success-primary,#18a957) 42%,transparent);animation:dsvmCallRipple 1.8s ease-out infinite;}',
-        '.dsvm-call-listening:hover{background:var(--dsw-alias-state-success-secondary,#22c55e);color:var(--dsw-alias-label-on-color,#fff);}',
-        '.dsvm-call-thinking{background:var(--dsw-alias-state-warn-primary,#f59e0b);color:var(--dsw-alias-label-on-color,#fff);}',
-        '.dsvm-call-thinking:hover{background:var(--dsw-alias-state-warn-secondary,#fbbf24);color:var(--dsw-alias-label-on-color,#fff);}',
-        '.dsvm-call-muted{background:var(--dsw-specific-selector,rgba(128,128,128,.2));color:var(--dsw-alias-label-secondary,#81858c);}',
-        '.dsvm-call-muted:hover{background:var(--dsw-alias-interactive-bg-hover-solid,rgba(128,128,128,.28));}',
-        '@keyframes dsvmCallRipple{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--dsw-alias-state-success-primary,#18a957) 45%,transparent)}70%{box-shadow:0 0 0 7px transparent}100%{box-shadow:0 0 0 0 transparent}}',
+        '.dsvm-call-btn:hover{background:linear-gradient(135deg,var(--dsw-alias-button-info-hover,#5d78ff),#7c94ff);box-shadow:0 3px 14px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 50%,transparent);transform:translateY(-0.5px);}',
+        '.dsvm-call-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px;}',
+        '.dsvm-call-active{background:linear-gradient(135deg,var(--dsw-alias-button-info-fill,#4d6bfe),#38bdf8);color:var(--dsw-alias-label-on-color,#fff);box-shadow:0 0 16px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 52%,transparent);}',
+        '.dsvm-call-active:hover{background:linear-gradient(135deg,var(--dsw-alias-button-info-hover,#5d78ff),#60a5fa);color:var(--dsw-alias-label-on-color,#fff);}',
+        '.dsvm-call-connecting{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.18));color:var(--dsw-alias-state-business-primary,#4d6bfe);box-shadow:none;}',
+        '.dsvm-call-connecting:hover{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.26));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-call-listening{background:linear-gradient(135deg,#18a957,#eab308);color:#fff;box-shadow:0 0 0 0 color-mix(in srgb,#22c55e 48%,transparent);animation:dsvmCallRipple 1.8s ease-out infinite;}',
+        '.dsvm-call-listening:hover{background:linear-gradient(135deg,#22c55e,#facc15);color:#fff;}',
+        '.dsvm-call-thinking{background:linear-gradient(135deg,#f59e0b,#6366f1);color:#fff;box-shadow:0 0 14px rgba(245,158,11,.38);}',
+        '.dsvm-call-thinking:hover{background:linear-gradient(135deg,#fbbf24,#818cf8);color:#fff;}',
+        '.dsvm-call-muted{background:var(--dsw-specific-selector,rgba(128,128,128,.22));color:var(--dsw-alias-label-secondary,#81858c);box-shadow:none;}',
+        '.dsvm-call-muted:hover{background:var(--dsw-alias-interactive-bg-hover-solid,rgba(128,128,128,.3));}',
+        '@keyframes dsvmCallRipple{0%{box-shadow:0 0 0 0 color-mix(in srgb,#22c55e 45%,transparent)}70%{box-shadow:0 0 0 8px transparent}100%{box-shadow:0 0 0 0 transparent}}',
 
-        /* Antigravity slot swap: occupy Send button spot when draft is empty;
+        /* Antigravity slot swap: occupy exact far-right Send slot when draft is empty;
            hide while user types (unless a live call is active). */
         '[data-dsvm-trailing] > [data-dsvm-std]:not([hidden]){display:contents;}',
         '[data-dsvm-trailing] [data-dsvm-model-item]{order:1;}',
         '[data-dsvm-trailing] > :not([data-dsvm-std]){order:5;}',
-        '[data-dsvm-trailing] [data-dsvm-slot-item]{order:99;}',
+        '[data-dsvm-trailing] [data-dsvm-slot-item]{order:99;margin-left:0;}',
         '[data-dsvm-trailing][data-dsvm-empty="1"] > button:not(.dsvm-call-btn):disabled:not([data-sending]){display:none!important;}',
         '[data-dsvm-trailing][data-dsvm-empty="0"][data-dsvm-live="0"] [data-dsvm-slot-item]{display:none!important;}',
+
+        /* Antigravity iridescent glow halo around the composer card during live call */
+        '[data-dsvm-card-live]{transition:box-shadow .35s ease,border-color .35s ease;--dsvm-glow:0.45;}',
+        '[data-dsvm-card-live="listening"]{box-shadow:0 0 0 1px rgba(212,186,62,calc(0.28 + var(--dsvm-glow)*0.32)),0 6px 32px rgba(186,162,48,calc(0.16 + var(--dsvm-glow)*0.22)),0 0 56px rgba(34,197,94,calc(0.08 + var(--dsvm-glow)*0.16))!important;}',
+        '[data-dsvm-card-live="speaking"]{box-shadow:0 0 0 1px rgba(77,148,255,calc(0.32 + var(--dsvm-glow)*0.35)),0 6px 36px rgba(37,99,235,calc(0.22 + var(--dsvm-glow)*0.28)),0 0 60px rgba(56,189,248,calc(0.10 + var(--dsvm-glow)*0.18))!important;}',
+        '[data-dsvm-card-live="thinking"],[data-dsvm-card-live="connecting"]{box-shadow:0 0 0 1px rgba(114,137,255,calc(0.28 + var(--dsvm-glow)*0.28)),0 6px 32px rgba(99,102,241,calc(0.18 + var(--dsvm-glow)*0.22))!important;}',
 
         /* Mini equalizer inside composer call button */
         '.dsvm-mbars{display:inline-flex;align-items:center;gap:2px;height:16px;}',
         '.dsvm-mbar{width:2.2px;height:5px;border-radius:999px;background:currentColor;transition:height 60ms linear;}',
 
-        /* Docked Live Voice Panel — clean standalone glass card above composer */
-        '.dsvm-dock-wrap{box-sizing:border-box;flex:none;position:relative;z-index:2;width:calc(100% - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,912px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));margin:0 auto 2px;padding:0 var(--dsh-composer-dock-inset,8px);animation:dsvmDockIn .18s cubic-bezier(.2,.8,.2,1);}',
-        '@keyframes dsvmDockIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}',
-        '.dsvm-dock-panel{position:relative;isolation:isolate;overflow:hidden;width:100%;box-sizing:border-box;border-radius:var(--dsw-radius-lg,16px);padding:8px 12px 9px;display:flex;flex-direction:column;gap:6px;color:var(--dsw-alias-label-primary,#e8eaed);box-shadow:0 4px 18px rgba(0,0,0,.18);}',
-        '.dsvm-dock-panel::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu,rgba(40,42,48,.92));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(16px));pointer-events:none;}',
-        '.dsvm-dock-panel::after{content:"";position:absolute;inset:0;border:0.5px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));border-radius:inherit;pointer-events:none;}',
+        /* Docked Live Voice Panel — Antigravity-style glass card with flowing aurora glow */
+        '.dsvm-dock-wrap{box-sizing:border-box;flex:none;position:relative;z-index:2;width:calc(100% - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,912px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));margin:0 auto 4px;padding:0 var(--dsh-composer-dock-inset,8px);--dsvm-glow:0.45;--dsvm-energy:0.2;animation:dsvmDockIn .2s cubic-bezier(.2,.8,.2,1);}',
+        '@keyframes dsvmDockIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}',
+        '.dsvm-dock-panel{position:relative;isolation:isolate;overflow:hidden;width:100%;box-sizing:border-box;border-radius:var(--dsw-radius-lg,18px);padding:10px 14px 12px;display:flex;flex-direction:column;gap:8px;color:var(--dsw-alias-label-primary,#e8eaed);box-shadow:0 8px 28px rgba(0,0,0,.22);}',
+        '.dsvm-dock-panel::before{content:"";position:absolute;inset:0;z-index:-2;border-radius:inherit;background:var(--dsw-specific-menu,rgba(22,24,30,.92));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(20px));pointer-events:none;}',
+        '.dsvm-dock-panel::after{content:"";position:absolute;inset:0;z-index:1;border:0.5px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-radius:inherit;pointer-events:none;}',
 
-        /* Top strip: orb + label + timer | live waveform | controls */
-        '.dsvm-dock-head{display:flex;align-items:center;gap:12px;min-height:28px;}',
-        '.dsvm-status-group{display:flex;align-items:center;gap:7px;flex:none;min-width:0;}',
+        /* Iridescent flowing aurora layers (Antigravity live voice glow) */
+        '.dsvm-aurora,.dsvm-aurora-2{position:absolute;inset:-20% -15% -40%;z-index:-1;pointer-events:none;border-radius:inherit;filter:blur(34px);opacity:calc(var(--dsvm-glow,0.45)*0.85);transition:background .6s ease,opacity .25s ease;will-change:transform,opacity;}',
+        '.dsvm-aurora{animation:dsvmAuroraDriftA 6.5s ease-in-out infinite alternate;}',
+        '.dsvm-aurora-2{animation:dsvmAuroraDriftB 8.2s ease-in-out infinite alternate;opacity:calc(var(--dsvm-glow,0.45)*0.6);}',
+        '@keyframes dsvmAuroraDriftA{0%{transform:translate3d(-12%,10%,0) scale(1)}50%{transform:translate3d(6%,2%,0) scale(1.08)}100%{transform:translate3d(14%,12%,0) scale(0.98)}}',
+        '@keyframes dsvmAuroraDriftB{0%{transform:translate3d(12%,16%,0) scale(1.02)}50%{transform:translate3d(-8%,6%,0) scale(1.1)}100%{transform:translate3d(-14%,14%,0) scale(0.96)}}',
+        '[data-dsvm-phase="listening"] .dsvm-aurora{background:radial-gradient(60% 75% at 50% 95%,rgba(234,179,8,.58),rgba(34,197,94,.26) 45%,transparent 75%);}',
+        '[data-dsvm-phase="listening"] .dsvm-aurora-2{background:radial-gradient(50% 65% at 32% 95%,rgba(163,230,53,.42),rgba(250,204,21,.2) 50%,transparent 78%);}',
+        '[data-dsvm-phase="speaking"] .dsvm-aurora{background:radial-gradient(62% 78% at 50% 95%,rgba(59,130,246,.72),rgba(56,189,248,.34) 46%,transparent 76%);}',
+        '[data-dsvm-phase="speaking"] .dsvm-aurora-2{background:radial-gradient(52% 68% at 68% 95%,rgba(99,102,241,.5),rgba(14,165,233,.28) 50%,transparent 78%);}',
+        '[data-dsvm-phase="thinking"] .dsvm-aurora,[data-dsvm-phase="connecting"] .dsvm-aurora{background:radial-gradient(60% 75% at 50% 95%,rgba(99,102,241,.55),rgba(77,107,254,.3) 48%,transparent 76%);}',
+        '[data-dsvm-phase="thinking"] .dsvm-aurora-2,[data-dsvm-phase="connecting"] .dsvm-aurora-2{background:radial-gradient(52% 66% at 38% 95%,rgba(56,189,248,.42),rgba(168,85,247,.25) 50%,transparent 78%);}',
+        '[data-dsvm-phase="muted"] .dsvm-aurora,[data-dsvm-phase="muted"] .dsvm-aurora-2{background:radial-gradient(50% 60% at 50% 95%,rgba(148,163,184,.22),transparent 75%);opacity:.35;}',
+        '[data-dsvm-phase="error"] .dsvm-aurora{background:radial-gradient(55% 70% at 50% 95%,rgba(239,68,68,.38),transparent 75%);}',
+        '[data-dsvm-phase="error"] .dsvm-aurora-2{opacity:0;}',
+
+        /* Top strip: 3-dot indicator + label + timer | live waveform | controls + End pill */
+        '.dsvm-dock-head{display:flex;align-items:center;gap:12px;min-height:30px;}',
+        '.dsvm-status-group{display:flex;align-items:center;gap:8px;flex:none;min-width:0;}',
+        '.dsvm-dots{display:inline-flex;align-items:center;gap:3px;flex:none;}',
+        '.dsvm-dot-p{width:4px;height:4px;border-radius:50%;background:var(--dsw-alias-state-business-primary,#4d6bfe);opacity:.85;}',
+        '.dsvm-dots-listening .dsvm-dot-p{background:#eab308;animation:dsvmDotBounce 1.1s ease-in-out infinite;}',
+        '.dsvm-dots-speaking .dsvm-dot-p{background:#38bdf8;animation:dsvmDotBounce .85s ease-in-out infinite;}',
+        '.dsvm-dots-thinking .dsvm-dot-p,.dsvm-dots-connecting .dsvm-dot-p{background:#818cf8;animation:dsvmDotBounce 1s ease-in-out infinite;}',
+        '.dsvm-dots-muted .dsvm-dot-p{background:var(--dsw-alias-label-caption,#81858c);animation:none;}',
+        '.dsvm-dots-error .dsvm-dot-p{background:var(--dsw-alias-state-error-primary,#ef4444);animation:none;}',
+        '.dsvm-dots .dsvm-dot-p:nth-child(2){animation-delay:.16s;}',
+        '.dsvm-dots .dsvm-dot-p:nth-child(3){animation-delay:.32s;}',
+        '@keyframes dsvmDotBounce{0%,100%{transform:translateY(0);opacity:.55}50%{transform:translateY(-2px);opacity:1}}',
         '.dsvm-orb{width:8px;height:8px;border-radius:50%;flex:none;background:var(--dsw-alias-state-idle-primary,#6b7280);transition:background-color .16s ease;}',
-        '.dsvm-orb-connecting{background:var(--dsw-alias-state-business-primary,#4d6bfe);animation:dsvmOrbPulse 1s ease-in-out infinite;}',
-        '.dsvm-orb-listening{background:var(--dsw-alias-state-success-primary,#18a957);animation:dsvmOrbPulse 1.4s ease-in-out infinite;}',
-        '.dsvm-orb-thinking{background:var(--dsw-alias-state-warn-primary,#f59e0b);animation:dsvmOrbPulse 1s ease-in-out infinite;}',
-        '.dsvm-orb-speaking{background:var(--dsw-alias-state-business-primary,#4d6bfe);animation:dsvmOrbPulse .9s ease-in-out infinite;}',
+        '.dsvm-orb-connecting,.dsvm-orb-speaking{background:#38bdf8;animation:dsvmOrbPulse 1s ease-in-out infinite;}',
+        '.dsvm-orb-listening{background:#eab308;animation:dsvmOrbPulse 1.3s ease-in-out infinite;}',
+        '.dsvm-orb-thinking{background:#818cf8;animation:dsvmOrbPulse 1s ease-in-out infinite;}',
         '.dsvm-orb-muted{background:var(--dsw-alias-label-caption,#81858c);}',
         '.dsvm-orb-error{background:var(--dsw-alias-state-error-primary,#ef4444);}',
         '@keyframes dsvmOrbPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.28);opacity:.65}}',
-        '.dsvm-status-label{font-size:12.5px;font-weight:500;line-height:18px;color:var(--dsw-alias-label-primary,inherit);white-space:nowrap;}',
-        '.dsvm-timer{font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-tertiary,#9aa0a6);font-variant-numeric:tabular-nums;white-space:nowrap;}',
+        '.dsvm-status-label{font-size:13px;font-weight:600;line-height:18px;color:var(--dsw-alias-label-primary,inherit);white-space:nowrap;}',
+        '.dsvm-timer{font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary,#9aa0a6);font-variant-numeric:tabular-nums;white-space:nowrap;}',
 
         /* 20-bar symmetrical live waveform */
         '.dsvm-wave{flex:1;display:flex;align-items:center;justify-content:center;gap:2.5px;height:26px;min-width:60px;overflow:hidden;color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
-        '.dsvm-wave-listening{color:var(--dsw-alias-state-success-primary,#18a957);}',
-        '.dsvm-wave-thinking{color:var(--dsw-alias-state-warn-primary,#f59e0b);}',
-        '.dsvm-wave-speaking{color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-wave-listening{color:#facc15;}',
+        '.dsvm-wave-thinking{color:#818cf8;}',
+        '.dsvm-wave-speaking{color:#38bdf8;}',
         '.dsvm-wave-muted,.dsvm-wave-ready,.dsvm-wave-disconnected,.dsvm-wave-error{color:var(--dsw-alias-label-caption,#81858c);opacity:.45;}',
         '.dsvm-wbar{width:2.5px;height:3px;border-radius:999px;background:currentColor;opacity:.88;transition:height 55ms linear;}',
 
-        /* Inline controls (28x28 round matches DSH QueueDock.action) */
-        '.dsvm-actions{display:flex;align-items:center;gap:4px;flex:none;}',
-        '.dsvm-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:999px;corner-shape:round;background:transparent;color:var(--dsw-alias-label-secondary,#9aa0a6);cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
-        '.dsvm-icon-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,inherit);}',
-        '.dsvm-icon-btn-sm{width:22px;height:22px;}',
-        '.dsvm-icon-btn-active{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,inherit);}',
-        '.dsvm-icon-btn-muted{color:var(--dsw-alias-state-warn-primary,#f59e0b);}',
-        '.dsvm-btn-interrupt{color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
-        '.dsvm-btn-interrupt:hover{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.14));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        /* Inline controls + Antigravity End pill */
+        '.dsvm-actions{display:flex;align-items:center;gap:6px;flex:none;}',
+        '.dsvm-vsep{width:1px;height:16px;background:var(--dsw-alias-border-l2,rgba(255,255,255,.16));margin:0 2px;}',
+        '.dsvm-end-pill{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 11px;border:0;border-radius:999px;background:#cf3a3a;color:#fff;font-size:12.5px;font-weight:600;cursor:pointer;transition:background-color .14s ease,transform .12s ease;}',
+        '.dsvm-end-pill:hover{background:#e04646;}',
+        '.dsvm-end-pill svg{width:12px;height:12px;flex:none;}',
+        '.dsvm-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:999px;corner-shape:round;background:color-mix(in srgb,var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14)) 100%,transparent);color:var(--dsw-alias-label-secondary,#9aa0a6);cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
+        '.dsvm-icon-btn:hover{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.24));color:var(--dsw-alias-label-primary,inherit);}',
+        '.dsvm-icon-btn-sm{width:22px;height:22px;background:transparent;}',
+        '.dsvm-icon-btn-active{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.22));color:var(--dsw-alias-label-primary,inherit);}',
+        '.dsvm-icon-btn-muted{color:#f59e0b;}',
+        '.dsvm-btn-interrupt{color:#38bdf8;}',
+        '.dsvm-btn-interrupt:hover{background:rgba(56,189,248,.18);color:#7dd3fc;}',
         '.dsvm-btn-end:hover{background:var(--dsw-alias-interactive-bg-hover-danger,rgba(239,68,68,.15));color:var(--dsw-alias-state-error-primary,#ef4444);}',
 
         /* Live transcript & Antigravity word-by-word highlighting */
-        '.dsvm-caption{font-size:13px;line-height:19px;padding:2px 2px 1px;max-height:76px;overflow-y:auto;word-break:break-word;}',
+        '.dsvm-caption{font-size:14.5px;line-height:22px;padding:4px 2px 6px;max-height:120px;overflow-y:auto;word-break:break-word;font-weight:450;}',
         '.dsvm-caption-live{color:var(--dsw-alias-label-primary,inherit);}',
-        '.dsvm-caption-muted{color:var(--dsw-alias-label-tertiary,#9aa0a6);font-size:12.5px;}',
+        '.dsvm-caption-muted{color:var(--dsw-alias-label-tertiary,#9aa0a6);font-size:13.5px;font-weight:400;}',
         '.dsvm-last-dim{color:var(--dsw-alias-label-caption,#81858c);}',
-        '.dsvm-caption-think{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;color:var(--dsw-alias-label-secondary,#9aa0a6);font-size:12.5px;}',
+        '.dsvm-caption-think{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;color:var(--dsw-alias-label-secondary,#9aa0a6);font-size:13.5px;}',
         '.dsvm-committed{color:var(--dsw-alias-label-primary,inherit);}',
         '.dsvm-shimmer{color:var(--dsw-alias-label-tertiary,#9aa0a6);animation:dsvmShimmer 1.4s ease-in-out infinite;}',
         '@keyframes dsvmShimmer{0%,100%{opacity:.55}50%{opacity:1}}',
-        '.dsvm-caret{display:inline-block;width:2px;height:13px;margin-left:3px;vertical-align:-2px;border-radius:1px;background:var(--dsw-alias-state-success-primary,#18a957);animation:dsvmBlink .95s steps(1) infinite;}',
+        '.dsvm-caret{display:inline-block;width:2px;height:14px;margin-left:3px;vertical-align:-2px;border-radius:1px;background:#eab308;animation:dsvmBlink .95s steps(1) infinite;}',
         '@keyframes dsvmBlink{0%,50%{opacity:1}51%,100%{opacity:0}}',
         '.dsvm-word{transition:color .09s ease;}',
-        '.dsvm-word-done{color:var(--dsw-alias-label-primary,inherit);}',
-        '.dsvm-word-now{color:var(--dsw-alias-state-business-primary,#4d6bfe);font-weight:500;}',
-        '.dsvm-word-next{color:var(--dsw-alias-label-caption,#81858c);}',
+        '.dsvm-word-done{color:var(--dsw-alias-label-primary,inherit);font-weight:500;}',
+        '.dsvm-word-now{color:#7dd3fc;font-weight:600;}',
+        '.dsvm-word-next{color:var(--dsw-alias-label-caption,#81858c);font-weight:400;}',
 
         /* Error inline bar */
         '.dsvm-error-bar{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover-danger,rgba(239,68,68,.12));color:var(--dsw-alias-state-error-primary,#ef4444);font-size:12px;line-height:16px;}',
@@ -1530,7 +1636,7 @@ window.__ModuleLoader__.load({
         /* Spinner + reduced motion */
         '.dsvm-spin{animation:dsvmSpin .8s linear infinite;}',
         '@keyframes dsvmSpin{to{transform:rotate(360deg)}}',
-        '@media (prefers-reduced-motion: reduce){.dsvm-orb,.dsvm-call-listening,.dsvm-shimmer,.dsvm-caret,.dsvm-spin,.dsvm-dock-wrap{animation:none!important}}',
+        '@media (prefers-reduced-motion: reduce){.dsvm-orb,.dsvm-dot-p,.dsvm-aurora,.dsvm-aurora-2,.dsvm-call-listening,.dsvm-shimmer,.dsvm-caret,.dsvm-spin,.dsvm-dock-wrap{animation:none!important}}',
       ].join('\n'));
 
       /* ============ slot registrations ============ */

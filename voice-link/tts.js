@@ -93,14 +93,14 @@ function buildTtsUrl({ modelId = DEFAULT_MODEL } = {}) {
   return `${GEMINI_API_BASE}/models/${encodeURIComponent(normalizeModelId(modelId))}:generateContent`;
 }
 
-/** Build the REST request body required by the local Gemini fork. */
+/** Build the REST request body for Gemini TTS models (pass spoken text verbatim — TTS reads prompt prefixes aloud!). */
 function buildTtsRequest({ text, voiceName = DEFAULT_VOICE_NAME }) {
   return {
     contents: [
       {
         parts: [
           {
-            text: `Озвучь следующий текст естественно, без лишних комментариев: ${String(text)}`,
+            text: String(text),
           },
         ],
       },

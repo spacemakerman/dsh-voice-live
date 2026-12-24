@@ -93,9 +93,9 @@ test('buildTtsUrl targets Gemini generateContent and supports custom models', ()
   );
 });
 
-test('buildTtsRequest carries the Russian prompt, AUDIO modality and chosen voice', () => {
+test('buildTtsRequest sends verbatim spoken text with AUDIO modality and chosen voice', () => {
   const req = buildTtsRequest({ text: 'Привет', voiceName: 'Puck' });
-  assert.equal(req.contents[0].parts[0].text, 'Озвучь следующий текст естественно, без лишних комментариев: Привет');
+  assert.equal(req.contents[0].parts[0].text, 'Привет');
   assert.deepEqual(req.generationConfig.responseModalities, ['AUDIO']);
   assert.equal(req.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Puck');
   for (const voice of ['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Zephyr']) {
