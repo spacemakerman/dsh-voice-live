@@ -46,6 +46,10 @@ return {
     var ROUTER_TIMEOUT_MS = 8000;         // low-reasoning intent router budget
     var ROUTER_REASONING_EFFORT = 'low';
     var VOICE_AGENT_REASONING_EFFORT = 'low';
+    var VOICE_CHAT_TIMEOUT_MS = 12000;     // fast conversational reply budget
+    var VOICE_CHAT_OUTPUT_TOKENS = 360;    // keep voice replies short and quick
+    var VOICE_CHAT_HISTORY_TURNS = 8;      // last N user/assistant exchanges kept in memory
+    var VOICE_CHAT_MAX_INPUT_CHARS = 4000; // guard against pasted documents over voice
     var HELPER_READY_TIMEOUT_MS = 5000;
     var REPLY_WATCH_MAX_MS = 20 * 60 * 1000; // absolute lifetime of one reply watch
     var REPLY_MAX_CHARS = 1100;              // spoken reply length cap (TTS)
@@ -557,6 +561,9 @@ return {
       if (queued) {
         // suppress the immediately-following "Thread ... is idle" announce
         this.lastSpoke.set(id, { status: Date.now(), end: Date.now(), error: Date.now(), goal: Date.now() });
+        if (st.liveMode && st.voiceChat) {
+          st.voiceChat.remember('assistant', 'Результат задачи: ' + text);
+        }
       }
       return queued;
     };
@@ -936,6 +943,56 @@ return {
         text: isNonEmptyString(obj.text) ? obj.text : undefined,
       };
     }
+    /* VOICE_CHAT_CORE_START */
+    // The fast voice layer never exposes tools to the LLM. It asks the model for
+    // one of two JSON shapes: an immediate conversational answer, or a handoff
+    // to the full working agent with a short acknowledgment to speak right away.
+    var VOICE_CHAT_SYSTEM = [
+      'Ты — голосовой ассистент DeepSeek Harness в режиме живого разговора.',
+      'Отвечай на языке пользователя. Говори естественно, дружелюбно и кратко: обычно одна–две короткие фразы.',
+      'Не используй markdown, списки, таблицы, ссылки, эмодзи и блоки кода — твой ответ прочитают вслух.',
+      'Ты сам отвечаешь на приветствия, светскую беседу, вопросы о себе, общие вопросы, объяснения и советы. Для этого верни action "answer".',
+      'Если пользователь явно просит выполнить реальную работу в проекте, с файлами или компьютером (создать, изменить, удалить, запустить, проверить, найти, починить, проанализировать проект, сделать отчёт и тому подобное) — верни action "delegate".',
+      'В поле ack для delegate — короткое подтверждение, например «Хорошо, передаю задачу рабочему агенту. Скажу, когда будет готово». В поле task — полная формулировка задачи для агента.',
+      'Если не уверен, нужна ли рабочему агенту задача, — отвечай сам через answer.',
+      'Ответ — строго один JSON-объект, без пояснений и без markdown-обёртки:',
+      '{"action":"answer","text":"..."} или {"action":"delegate","ack":"...","task":"..."}'
+    ].join(' ');
+    function parseVoiceChatReply(raw) {
+      if (!isNonEmptyString(raw)) return null;
+      var cleaned = String(raw).trim();
+      var fence = cleaned.match(/```(?:json|JSON)?\s*([\s\S]*?)```/);
+      if (fence) cleaned = fence[1].trim();
+      if (cleaned.charAt(0) !== '{') {
+        var start = cleaned.indexOf('{');
+        var end = cleaned.lastIndexOf('}');
+        if (start >= 0 && end > start) cleaned = cleaned.slice(start, end + 1);
+      }
+      var obj = null;
+      try { obj = JSON.parse(cleaned); } catch (e) { obj = null; }
+      if (obj && typeof obj === 'object' && typeof obj.action === 'string') {
+        var action = obj.action.toLowerCase();
+        if (action === 'delegate') {
+          var task = typeof obj.task === 'string' ? obj.task.trim() : '';
+          var ack = typeof obj.ack === 'string' ? obj.ack.trim() : '';
+          if (task) {
+            return {
+              action: 'delegate',
+              ack: ack || 'Хорошо, передаю задачу рабочему агенту. Скажу, когда будет готово.',
+              task: task,
+            };
+          }
+        } else if (action === 'answer' && typeof obj.text === 'string' && obj.text.trim()) {
+          return { action: 'answer', text: obj.text.trim() };
+        }
+      }
+      // A compliant JSON object is preferred, but a plain-text reply is still
+      // better than an error for the spoken conversation: use it as the answer.
+      var plain = cleaned.replace(/^```(?:json|JSON)?\s*/, '').replace(/```$/, '').trim();
+      if (plain && plain.charAt(0) !== '{') return { action: 'answer', text: plain };
+      return null;
+    }
+    /* VOICE_CHAT_CORE_END */
     /* ROUTER_CORE_START — tests execute this exact pure classifier. */
     function deterministicRoute(transcript) {
       if (!isNonEmptyString(transcript)) return null;
@@ -1012,12 +1069,12 @@ return {
       }
       var llm = st.svc.llm;
       var model = currentModel(st.svc);
-      // In continuous live voice chat, send ordinary speech directly to the
-      // open chat (route_current) so conversational follow-ups never get
-      // hijacked into thread-status dumps or waste extra router LLM latency.
-      if (st.liveMode) {
-        recordRoute(st, 'live-direct', 'route_current', null, startedAt, null);
-        return this.execute(transcript, { verb: 'route_current', text: transcript });
+      // Continuous live voice is a *fast conversational lane*: a small model
+      // call answers directly, without the working agent's history or tools.
+      // Only explicit work requests are handed off to the full agent.
+      if (st.liveMode && st.voiceChat && st.voice.fastChat !== false) {
+        recordRoute(st, 'voice-chat', 'voice_chat', null, startedAt, model);
+        return st.voiceChat.respond(transcript);
       }
       // Degraded mode is explicit in captions/diagnostics; the target method
       // supplies its own single acknowledgement, avoiding "Working" + "Got it".
@@ -1087,6 +1144,7 @@ return {
         });
       }
       if (verb === 'interrupt') {
+        if (st.voiceChat) st.voiceChat.cancel('user-interrupt');
         var t2 = resolveTarget(tm, parsed.threadTitle);
         if (!t2) return Promise.resolve({ verb: verb, ok: false, code: 'no_such_thread' });
         return tm.interrupt(t2.id).then(function (r) { return { verb: verb, ok: r.ok, id: t2.id }; });
@@ -1116,6 +1174,162 @@ return {
         return { verb: verb, ok: r.ok, id: r.id, fallback: true };
       });
     };
+
+    /* ================================================================== *
+     * 7b. VoiceChat — fast spoken conversation lane
+     *     A tiny in-memory dialogue that talks straight to the configured
+     *     model. No tools, no session history, no agent loop. Explicit work
+     *     requests are acknowledged immediately and delegated to the normal
+     *     ThreadManager/agent path; the eventual agent reply is still spoken
+     *     by the existing replyWatch mechanism.
+     * ================================================================== */
+    function VoiceChat(state) {
+      this.state = state;
+      this.history = [];   // [{ role: 'user'|'assistant', text }]
+      this.seq = 0;        // latest request generation; stale replies are ignored
+      this.pending = null; // { gen, startedAt, text }
+      this.last = null;    // last completion diagnostics
+    }
+    VoiceChat.prototype.cancel = function (reason) {
+      this.seq += 1;
+      this.pending = null;
+      this.state.chatProgress = null;
+      if (reason) console.log('[voice.chat] cancelled (' + reason + ')');
+    };
+    VoiceChat.prototype.reset = function (reason) {
+      this.cancel(reason);
+      this.history = [];
+      this.last = null;
+    };
+    VoiceChat.prototype.remember = function (role, text) {
+      if (!isNonEmptyString(text)) return;
+      var s = String(text).replace(/\s+/g, ' ').trim();
+      if (!s) return;
+      if (s.length > 1200) s = s.slice(0, 1200) + '…';
+      this.history.push({ role: role, text: s });
+      var limit = VOICE_CHAT_HISTORY_TURNS * 2;
+      while (this.history.length > limit) this.history.shift();
+    };
+    VoiceChat.prototype.buildSystem = function () {
+      if (!this.history.length) return VOICE_CHAT_SYSTEM;
+      var lines = [];
+      for (var i = 0; i < this.history.length; i++) {
+        var h = this.history[i];
+        lines.push((h.role === 'assistant' ? 'Ассистент: ' : 'Пользователь: ') + h.text);
+      }
+      return VOICE_CHAT_SYSTEM + '\n\nНедавний разговор для контекста:\n' + lines.join('\n');
+    };
+    VoiceChat.prototype.respond = function (transcript) {
+      var self = this;
+      var st = this.state;
+      var text = isNonEmptyString(transcript) ? transcript.trim() : '';
+      if (!text) return Promise.resolve({ ok: false, code: 'bad_args' });
+      if (text.length > VOICE_CHAT_MAX_INPUT_CHARS) text = text.slice(0, VOICE_CHAT_MAX_INPUT_CHARS);
+      this.seq += 1;
+      var gen = this.seq;
+      var startedAt = Date.now();
+      var model = currentModel(st.svc);
+      var llm = st.svc.llm;
+      this.pending = { gen: gen, startedAt: startedAt, text: text.slice(0, 280) };
+      st.chatProgress = { text: 'Формулирую ответ…', startedAt: startedAt };
+
+      // If the fast lane is unavailable, still answer something immediately
+      // instead of silently leaving the dock in `thinking`.
+      if (!llm || !model.provider || typeof llm.stream !== 'function') {
+        this.pending = null;
+        st.chatProgress = null;
+        st.chatDiag = { ts: Date.now(), kind: 'error', reason: 'model_unavailable', latencyMs: Date.now() - startedAt };
+        st.captions.push('error', 'voice-chat: fast model unavailable');
+        var failed = st.queue.push('Извини, не получается быстро ответить. Проверь модель в настройках и попробуй ещё раз.', 0);
+        if (!failed) releaseThinking(st, null, 'voice-chat-unavailable');
+        return Promise.resolve({ ok: false, code: 'model_unavailable' });
+      }
+
+      var options = {
+        provider: model.provider,
+        model: model.model,
+        purpose: 'voice-chat',
+        reasoningEffort: ROUTER_REASONING_EFFORT,
+        messages: [{ role: 'user', content: [{ type: 'text', text: text }] }],
+        system: this.buildSystem(),
+        temperature: 0.4,
+        maxTokens: VOICE_CHAT_OUTPUT_TOKENS,
+      };
+      var call = Promise.resolve().then(function () {
+        return collectStream(llm.stream(options));
+      }).then(function (raw) {
+        return { kind: 'ok', raw: raw };
+      }, function (err) {
+        return { kind: 'error', error: err };
+      });
+      var deadline = ctx.timeout(VOICE_CHAT_TIMEOUT_MS).then(function () { return { kind: 'timeout' }; });
+
+      function fail(reason, err) {
+        if (gen !== self.seq) return { ok: false, stale: true };
+        self.pending = null;
+        st.chatProgress = null;
+        st.chatDiag = {
+          ts: Date.now(), kind: 'error', reason: reason, latencyMs: Date.now() - startedAt,
+          provider: model.provider, model: model.model || null,
+        };
+        console.error('[voice.chat] ' + reason + (err ? ': ' + String(err && err.message || err) : ''));
+        st.captions.push('error', 'voice-chat: ' + reason);
+        var queued = st.queue.push('Извини, не получилось быстро ответить. Попробуй ещё раз.', 0);
+        if (!queued) releaseThinking(st, null, 'voice-chat-failed');
+        return { ok: false, code: reason };
+      }
+
+      return Promise.race([call, deadline]).then(function (res) {
+        if (gen !== self.seq) return { ok: false, stale: true };
+        if (res.kind === 'timeout') return fail('timeout');
+        if (res.kind !== 'ok') return fail('model_error', res.error);
+        self.pending = null;
+        st.chatProgress = null;
+        var parsed = parseVoiceChatReply(res.raw);
+        if (!parsed) return fail('invalid_reply');
+        var latencyMs = Date.now() - startedAt;
+        var speech = '';
+        if (parsed.action === 'delegate') {
+          speech = sanitizeSpeech(parsed.ack);
+          self.remember('user', text);
+          self.remember('assistant', speech);
+          st.chatDiag = {
+            ts: Date.now(), kind: 'delegate', latencyMs: latencyMs,
+            provider: model.provider, model: model.model || null, chars: speech.length,
+          };
+          console.log('[voice.chat] delegate in ' + latencyMs + 'ms');
+          st.captions.push('status', 'voice-chat: delegate in ' + latencyMs + 'ms');
+          var ackQueued = st.queue.push(speech, 0);
+          if (!ackQueued) releaseThinking(st, null, 'voice-chat-ack-unspoken');
+          var task = parsed.task;
+          Promise.resolve().then(function () {
+            return st.router.execute(task, { verb: 'route_current', text: task });
+          }).then(function (r) {
+            st.captions.push('status', 'voice-chat: task ' + (r && r.ok ? 'queued for agent' : 'delivery failed'));
+          }, function (err) {
+            st.captions.push('error', 'voice-chat: task delivery failed');
+            console.error('[voice.chat] delegate failed: ' + String(err && err.message || err));
+          });
+          return { ok: true, action: 'delegate', latencyMs: latencyMs };
+        }
+        speech = sanitizeSpeech(parsed.text);
+        if (!speech) return fail('empty_reply');
+        self.remember('user', text);
+        self.remember('assistant', speech);
+        st.chatDiag = {
+          ts: Date.now(), kind: 'answer', latencyMs: latencyMs,
+          provider: model.provider, model: model.model || null, chars: speech.length,
+        };
+        console.log('[voice.chat] answer in ' + latencyMs + 'ms');
+        st.captions.push('status', 'voice-chat: answer in ' + latencyMs + 'ms');
+        var queued = st.queue.push(speech, 0);
+        if (!queued) releaseThinking(st, null, 'voice-chat-unspoken');
+        return { ok: true, action: 'answer', latencyMs: latencyMs };
+      }).catch(function (err) {
+        return fail('internal_error', err);
+      });
+    };
+
     function resolveTarget(tm, hint) {
       if (isNonEmptyString(hint)) {
         if (tm.isLive(hint)) return { id: hint };
@@ -1695,6 +1909,7 @@ return {
       vadSensitivity: 0.5,
       dailyCreditCap: undefined,
       autoSpeakReports: false,
+      fastChat: true,
       hotkey: '',
     };
     var VOICE_TYPES = {
@@ -1707,6 +1922,7 @@ return {
       vadSensitivity: { type: 'number', description: 'Voice activity detection sensitivity 0..1' },
       dailyCreditCap: { type: 'number', description: 'Optional daily credit cap in credits' },
       autoSpeakReports: { type: 'boolean', description: 'Speak thread/goal status announcements' },
+      fastChat: { type: 'boolean', description: 'Live voice uses a fast conversational model call; explicit work is delegated to the agent' },
       hotkey: { type: 'string', description: 'Global push-to-talk hotkey' },
     };
     function makeSettingsSchema(defs) {
@@ -1819,6 +2035,7 @@ return {
           return { ok: true };
         },
         'voice.call.stop': function () {
+          if (state.voiceChat) state.voiceChat.cancel('call-stop');
           state.liveMode = false;
           state.listening = false;
           state.lastPartial = '';
@@ -1843,12 +2060,16 @@ return {
           return { ok: true };
         },
         'voice.agent.cancel': function (args) {
+          if (state.voiceChat) state.voiceChat.cancel('agent-cancel');
           var targetId = (args && isNonEmptyString(args.id))
             ? args.id
             : (state.agentProgress && state.agentProgress.sessionId) || state.boundSessionId || state.conversationId;
-          if (!isNonEmptyString(targetId)) return { ok: false, code: 'no_such_thread' };
+          if (!isNonEmptyString(targetId)) {
+            releaseThinking(state, null, 'agent-cancel');
+            return { ok: false, code: 'no_such_thread' };
+          }
           return state.threads.interrupt(targetId).then(function (r) {
-            releaseThinking(state, targetId, 'agent-cancel');
+            releaseThinking(state, null, 'agent-cancel');
             return r;
           });
         },
@@ -2049,6 +2270,8 @@ return {
         lastError: state.lastError || '',
         boundSessionId: state.boundSessionId || null,
         agentProgress: state.agentProgress || null,
+        chatProgress: state.chatProgress || null,
+        chat: state.chatDiag || null,
         captions: state.captions.recent(50),
         speaking: state.queue.active ? state.queue.active.text : '',
         helper: { running: state.helper.alive, ready: state.helper.ready, pid: state.helper.pid },
@@ -2337,6 +2560,8 @@ return {
       lastError: '',
       boundSessionId: null,
       agentProgress: null,
+      chatProgress: null,
+      chatDiag: null,
       // The session the voice channel is "in conversation with" (last route_current
       // target). Its replies are spoken bare; other threads get an "On ..." prefix.
       conversationId: null,
@@ -2357,6 +2582,7 @@ return {
       queue: null,
       threads: null,
       router: null,
+      voiceChat: null,
       routeDiag: null,
       tunnel: tunnel,
     };
@@ -2370,6 +2596,7 @@ return {
     state.threads.defaultPreset = null; // seeded by refresh(); see ThreadManager.refresh
     state.threads.refresh().catch(function () { /* best-effort cwd/preset corpus */ });
     state.router = new IntentRouter(state);
+    state.voiceChat = new VoiceChat(state);
 
     registerRpc(state);
     registerTool(state);

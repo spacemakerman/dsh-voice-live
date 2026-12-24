@@ -58,6 +58,7 @@ window.__ModuleLoader__.load({
         hotkey: '',
         models: { stt: 'gemini-transcribe-live-1', tts: 'gemini-3.8-flash-lite-tts', voice: 'Kore' },
         agentProgress: null,     // { sessionId, step, tool, text, busy, updatedAt }
+        chatProgress: null,      // { text, startedAt } — fast voice-chat generation
         activeSessionId: '',     // chat sessionId currently bound to live call
         errorText: '',
         drawerOpen: false,       // expandable captions/threads drawer inside dock
@@ -350,6 +351,7 @@ window.__ModuleLoader__.load({
               lastCommitted: msg.text || '',
               partial: '',
               errorText: '',
+              chatProgress: null,
               phase: store.get().liveActive ? 'thinking' : 'ready',
             });
             break;
@@ -448,6 +450,7 @@ window.__ModuleLoader__.load({
             captions: Array.isArray(st.captions) ? st.captions : cur.captions,
             models: (st.models && typeof st.models === 'object') ? st.models : cur.models,
             agentProgress: (st.agentProgress && typeof st.agentProgress === 'object') ? st.agentProgress : null,
+            chatProgress: (st.chatProgress && typeof st.chatProgress === 'object') ? st.chatProgress : null,
           };
           var withinLocalGuard = (Date.now() - lastLocalTransitionAt) < 2500;
           if (!withinLocalGuard && cur.phase !== 'connecting') {
@@ -456,7 +459,7 @@ window.__ModuleLoader__.load({
             } else if (cur.liveActive) {
               if (st.phase === 'thinking' || st.phase === 'speaking' || st.phase === 'listening') {
                 patch.phase = cur.userMuted && st.phase === 'listening' ? 'ready' : st.phase;
-              } else if (st.phase === 'ready' && cur.phase === 'thinking' && !st.agentProgress) {
+              } else if (st.phase === 'ready' && cur.phase === 'thinking' && !st.agentProgress && !st.chatProgress) {
                 // Host already exited `thinking` (e.g. empty turn, error, cancel):
                 // return smoothly to listening so the dock never hangs forever.
                 patch.phase = cur.userMuted ? 'ready' : 'listening';
@@ -1096,7 +1099,9 @@ window.__ModuleLoader__.load({
         if (s.phase === 'speaking') {
           captionNode = el(SpokenCaption, { text: s.speakingText, progress: s.speakProgress });
         } else if (s.phase === 'thinking') {
-          var progText = (s.agentProgress && s.agentProgress.text) ? s.agentProgress.text : 'Формулирую ответ…';
+          var progText = (s.chatProgress && s.chatProgress.text)
+            ? s.chatProgress.text
+            : ((s.agentProgress && s.agentProgress.text) ? s.agentProgress.text : 'Формулирую ответ…');
           captionNode = el('div', { className: 'dsvm-caption dsvm-caption-think' },
             s.lastCommitted ? el('span', { className: 'dsvm-committed' }, s.lastCommitted) : null,
             el('span', { className: 'dsvm-shimmer' }, progText),
@@ -1106,7 +1111,7 @@ window.__ModuleLoader__.load({
               title: 'Остановить текущий шаг агента',
               onClick: function () {
                 rpc('voice.agent.cancel', { id: sessionId || s.activeSessionId });
-                markLocal({ phase: s.userMuted ? 'ready' : 'listening', agentProgress: null });
+                markLocal({ phase: s.userMuted ? 'ready' : 'listening', agentProgress: null, chatProgress: null });
               },
             }, 'Прервать')
           );

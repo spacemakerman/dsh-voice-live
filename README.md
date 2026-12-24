@@ -32,6 +32,32 @@ Gemini requests are outbound-only from the helper. The key is sent to Google
 in the `x-goog-api-key` header (never in a URL or log) and **never reaches the
 browser**.
 
+## Live voice: fast conversational lane
+
+In a continuous live call, spoken turns no longer run through the current
+working agent session by default. `VoiceChat` in the host sends the transcript
+to a small direct `llm.stream` call with low reasoning effort, no tools, a
+short system prompt, and only the last 8 exchanges kept in memory. Replies are
+spoken through the normal TTS queue, so small talk stays in the 1–3 second
+range instead of waiting for agent reasoning and tool calls.
+
+Explicit requests to do real work in the project (create, edit, run, check,
+fix, analyze, write a report, …) are different: the fast model returns an
+immediate short acknowledgment that is spoken right away, and the task is
+forwarded to the bound agent thread (`route_current`). The existing
+`replyWatch` mechanism still speaks the agent's final answer when it becomes
+idle; the call remains responsive to new conversational turns meanwhile.
+
+- A new spoken turn supersedes an in-flight fast reply; stale answers are
+  ignored instead of queued.
+- Spoken playback remains interruptible by talking (barge-in / `tts.cancel`).
+- Fast replies have a 12 s budget and a short spoken fallback on model error,
+  so the dock cannot stay in «Формулирую ответ…» forever.
+- Setting `fastChat: false` (legacy voice settings) or the equivalent local
+  override returns live mode to the old direct `route_current` behavior.
+- Diagnostics are exposed in `voice.state.get` as `chat` (last answer/delegate
+  latency and model) and `chatProgress` (in-flight fast reply).
+
 ## Requirements
 
 - Node.js **≥ 22** (the helper is dependency-free)

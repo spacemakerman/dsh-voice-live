@@ -176,7 +176,9 @@ test('Antigravity live UI uses native DSH composer dock, trailing call button, a
     assert.match(hostCode, /function isGoodbyePhrase\(transcript\)/);
     assert.match(hostCode, /state\.liveMode = !\(args && args\.mode === 'ptt'\)/);
     assert.match(hostCode, /if \(!st\.liveMode\) st\.queue\.push\('Got it\.', 1\);/);
-    assert.match(hostCode, /if \(st\.liveMode\) \{[\s\S]*?recordRoute\(st, 'live-direct', 'route_current'/);
+    assert.match(hostCode, /if \(st\.liveMode && st\.voiceChat && st\.voice\.fastChat !== false\) \{[\s\S]*?recordRoute\(st, 'voice-chat', 'voice_chat'/);
+    assert.match(hostCode, /return st\.voiceChat\.respond\(transcript\);/);
+    assert.match(hostCode, /purpose: 'voice-chat'/);
   }
 });
 
