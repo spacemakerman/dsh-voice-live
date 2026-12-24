@@ -68,20 +68,26 @@ function ttsFetch(requests) {
 test('defaultEnv reads GEMINI_* variables and defaults the voice to Kore', () => {
   assert.deepEqual(defaultEnv({}), {
     apiKey: '',
+    cartesiaApiKey: '',
     voiceName: 'Kore',
     ttsModel: undefined,
     sttModel: undefined,
+    language: 'ru',
   });
   assert.deepEqual(defaultEnv({
     GEMINI_API_KEY: 'k',
+    CARTESIA_API_KEY: 'cartesia-k',
     GEMINI_VOICE_NAME: 'Zephyr',
     GEMINI_TTS_MODEL: 'tts-x',
     GEMINI_STT_MODEL: 'stt-x',
+    GEMINI_TTS_LANGUAGE: 'en',
   }), {
     apiKey: 'k',
+    cartesiaApiKey: 'cartesia-k',
     voiceName: 'Zephyr',
     ttsModel: 'tts-x',
     sttModel: 'stt-x',
+    language: 'en',
   });
   assert.equal(defaultEnv({ GOOGLE_API_KEY: 'existing-google-key' }).apiKey, 'existing-google-key');
   assert.equal(

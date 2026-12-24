@@ -69,6 +69,18 @@ or output from the terminated helper is ignored (each helper start gets a new
 generation), so it cannot clear the replacement's `alive`/`ready` state. Any
 in-flight speech from the old helper is discarded with the old queue.
 
+### Cartesia models and language
+
+The Cartesia menu lists the callable voice models from Cartesia's model
+catalog: `cartesia:sonic-3.6` (current recommended), `cartesia:sonic-3.5`,
+and `cartesia:sonic-3`. The retired `cartesia:sonic-2` / `sonic-latest` /
+`sonic-turbo` / `sonic` values are migrated to `sonic-3.6` by both the host
+and the TTS helper, so an old saved selection cannot fail with HTTP 400
+"Model sunsetted". `CARTESIA_API_KEY` (from the process environment or the
+DSH credentials file) and `GEMINI_TTS_LANGUAGE` (the drawer's language choice,
+default `ru`) are passed to the helper; the Cartesia request also accepts
+`en` and `auto` (omit the field).
+
 ## Requirements
 
 - Node.js **≥ 22** (the helper is dependency-free)

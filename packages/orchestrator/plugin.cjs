@@ -1509,6 +1509,9 @@ return {
         if (isNonEmptyString(state.voice.sttModel) && state.voice.sttModel !== VOICE_DEFAULTS.sttModel) {
           helperEnv.GEMINI_STT_MODEL = state.voice.sttModel;
         }
+        if (isNonEmptyString(state.voice.language)) {
+          helperEnv.GEMINI_TTS_LANGUAGE = state.voice.language;
+        }
         if (Object.keys(helperEnv).length > 0) spec.env = helperEnv;
         // // VERIFY(credentials.resolve(ref) -> {value,source}) — verified
         // //   dsh-credentials types; GEMINI_API_KEY wins, GOOGLE_API_KEY is fallback
@@ -1947,6 +1950,7 @@ return {
       mode: 'ptt',
       voiceName: 'Kore',
       ttsModel: 'gemini-3.8-flash-lite-tts',
+      language: 'ru',
       sttModel: 'gemini-transcribe-live-1',
       sttLanguage: undefined,
       vadSensitivity: 0.5,
@@ -1959,7 +1963,8 @@ return {
       enabled: { type: 'boolean', description: 'Master switch for the voice layer' },
       mode: { type: 'string', description: 'push-to-talk or always-on (v1: ptt)' },
       voiceName: { type: 'string', description: 'Gemini voice: Kore, Puck, Charon, Fenrir, Aoede or Zephyr' },
-      ttsModel: { type: 'string', description: 'Gemini REST TTS model' },
+      ttsModel: { type: 'string', description: 'TTS model: Gemini model id or cartesia:<callable model>' },
+      language: { type: 'string', description: 'TTS language: ru, en or auto' },
       sttModel: { type: 'string', description: 'Gemini Live transcription model' },
       sttLanguage: { type: 'string', description: 'Optional STT language hint' },
       vadSensitivity: { type: 'number', description: 'Voice activity detection sensitivity 0..1' },
@@ -2003,6 +2008,13 @@ return {
         if (typeof def === 'boolean') out[k] = raw === true;
         else if (typeof def === 'number') out[k] = (typeof raw === 'number' && isFinite(raw)) ? raw : def;
         else out[k] = (typeof raw === 'string') ? raw : def;
+      }
+      // Cartesia retired sonic-2 (the TTS endpoint returns HTTP 400 "Model
+      // sunsetted"). Migrate persisted/old UI values to the current catalog
+      // model so a stale selection cannot wedge the next spoken reply.
+      if (out.ttsModel === 'cartesia:sonic-2' || out.ttsModel === 'cartesia:sonic-latest' ||
+          out.ttsModel === 'cartesia:sonic-turbo' || out.ttsModel === 'cartesia:sonic') {
+        out.ttsModel = 'cartesia:sonic-3.6';
       }
       return out;
     }
@@ -2155,7 +2167,8 @@ return {
           var needsRestart = (
             (hasOwn(args.patch, 'voiceName') && args.patch.voiceName !== prevVoice.voiceName) ||
             (hasOwn(args.patch, 'ttsModel') && args.patch.ttsModel !== prevVoice.ttsModel) ||
-            (hasOwn(args.patch, 'sttModel') && args.patch.sttModel !== prevVoice.sttModel)
+            (hasOwn(args.patch, 'sttModel') && args.patch.sttModel !== prevVoice.sttModel) ||
+            (hasOwn(args.patch, 'language') && args.patch.language !== prevVoice.language)
           );
           if (!state.settingsRegistered || !svc || typeof svc.update !== 'function') {
             state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, args.patch);
@@ -2322,6 +2335,7 @@ return {
           stt: v.sttModel || VOICE_DEFAULTS.sttModel,
           tts: v.ttsModel || VOICE_DEFAULTS.ttsModel,
           voice: v.voiceName || VOICE_DEFAULTS.voiceName,
+          language: v.language || VOICE_DEFAULTS.language,
         },
         providers: (function () {
           var env = (typeof process !== 'undefined' && process.env) ? process.env : {};

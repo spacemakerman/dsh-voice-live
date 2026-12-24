@@ -48,9 +48,11 @@ function defaultFetchTts(url, init) {
 function defaultEnv(env) {
   return {
     apiKey: env.GEMINI_API_KEY || env.GOOGLE_API_KEY || '',
+    cartesiaApiKey: env.CARTESIA_API_KEY || '',
     voiceName: env.GEMINI_VOICE_NAME || DEFAULT_VOICE_NAME,
     ttsModel: env.GEMINI_TTS_MODEL || undefined,
     sttModel: env.GEMINI_STT_MODEL || undefined,
+    language: env.GEMINI_TTS_LANGUAGE || 'ru',
   };
 }
 
@@ -118,6 +120,8 @@ async function run({
       voiceName: cfg.voiceName,
       ttsModel: cfg.ttsModel,
       sttModel: cfg.sttModel,
+      cartesiaApiKey: cfg.cartesiaApiKey,
+      language: cfg.language,
     },
     connectStt,
     fetchTts,

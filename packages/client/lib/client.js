@@ -1261,7 +1261,10 @@ window.__ModuleLoader__.load({
                 store.set({ secTtsOpen: !store.get().secTtsOpen });
               }),
               s.secTtsOpen ? (function () {
-                var currentModel = (s.models && s.models.tts) || 'gemini-3.8-flash-lite-tts';
+                var rawCurrentModel = (s.models && s.models.tts) || 'gemini-3.8-flash-lite-tts';
+                var currentModel = (rawCurrentModel === 'cartesia:sonic-2' || rawCurrentModel === 'cartesia:sonic-latest' ||
+                  rawCurrentModel === 'cartesia:sonic-turbo' || rawCurrentModel === 'cartesia:sonic')
+                  ? 'cartesia:sonic-3.6' : rawCurrentModel;
                 var isCartesia = currentModel.indexOf('cartesia:') === 0;
                 var geminiVoices = [
                   { value: 'Kore', label: 'Kore (женский)', gender: 'female' },
@@ -1318,10 +1321,13 @@ window.__ModuleLoader__.load({
                       el('option', { value: 'gemini-2.5-flash-preview-tts' }, 'Gemini 2.5 Flash Preview (ранняя)'),
                       el('option', { value: 'gemini-2.5-pro-preview-tts' }, 'Gemini 2.5 Pro Preview (ранняя)'),
                       (s.providers && s.providers.cartesia)
-                        ? el('option', { value: 'cartesia:sonic-2' }, 'Cartesia Sonic 2 (быстрая)')
+                        ? el('option', { value: 'cartesia:sonic-3.6' }, 'Cartesia Sonic 3.6 (новая)')
                         : null,
                       (s.providers && s.providers.cartesia)
-                        ? el('option', { value: 'cartesia:sonic-3' }, 'Cartesia Sonic 3 (новая)')
+                        ? el('option', { value: 'cartesia:sonic-3.5' }, 'Cartesia Sonic 3.5')
+                        : null,
+                      (s.providers && s.providers.cartesia)
+                        ? el('option', { value: 'cartesia:sonic-3' }, 'Cartesia Sonic 3 (стабильная)')
                         : null,
                       (s.providers && s.providers.elevenlabs)
                         ? el('option', { value: 'elevenlabs:eleven_multilingual_v2' }, 'ElevenLabs Multilingual v2')

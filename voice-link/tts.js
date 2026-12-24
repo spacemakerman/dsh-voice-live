@@ -28,6 +28,8 @@ const DEFAULT_MODEL = 'gemini-3.8-flash-lite-tts';
 const DEFAULT_VOICE_NAME = 'Kore';
 const SUPPORTED_VOICES = Object.freeze(['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Zephyr']);
 const DEFAULT_SAMPLE_RATE = 24000;
+const DEFAULT_CARTESIA_MODEL = 'sonic-3.6';
+const RETIRED_CARTESIA_MODELS = new Set(['sonic', 'sonic-2', 'sonic-turbo', 'sonic-latest']);
 const MAX_CHUNK = 200;
 
 // Kept as a pure text utility for callers that prepare short TTS segments.
@@ -86,6 +88,16 @@ function normalizeModelId(modelId) {
   let id = String(modelId || DEFAULT_MODEL).trim();
   if (id.startsWith('models/')) id = id.slice('models/'.length);
   return id || DEFAULT_MODEL;
+}
+
+// Cartesia periodically retires Sonic aliases. The callable catalog as of
+// 2026-12 contains sonic-3.6 / sonic-3.5 / sonic-3 (sonic-2 and the old
+// sonic-latest alias are sunset). Keep stored/typed old values usable by
+// migrating them to the current stable model instead of failing with HTTP 400.
+function normalizeCartesiaModelId(modelId) {
+  const id = String(modelId || '').trim();
+  if (!id || RETIRED_CARTESIA_MODELS.has(id)) return DEFAULT_CARTESIA_MODEL;
+  return id;
 }
 
 /** Build the Gemini generateContent URL (the API key is sent in a header, never the URL). */
@@ -331,7 +343,11 @@ class TtsUtterance {
       this._emit('onAudio', '', true);
       return;
     }
-    const cartesiaModel = modelId.slice('cartesia:'.length).trim() || 'sonic-2';
+    const requestedCartesiaModel = modelId.slice('cartesia:'.length).trim() || DEFAULT_CARTESIA_MODEL;
+    const cartesiaModel = normalizeCartesiaModelId(requestedCartesiaModel);
+    if (cartesiaModel !== requestedCartesiaModel) {
+      this._log('warn', `Cartesia model '${requestedCartesiaModel}' is retired; using ${cartesiaModel}`);
+    }
     const voiceId = String(this.o.voiceName || '').trim();
     const body = {
       model_id: cartesiaModel,
@@ -484,11 +500,13 @@ module.exports = {
   GEMINI_API_BASE,
   DEFAULT_MODEL,
   DEFAULT_VOICE_NAME,
+  DEFAULT_CARTESIA_MODEL,
   SUPPORTED_VOICES,
   DEFAULT_SAMPLE_RATE,
   MAX_CHUNK,
   chunkText,
   normalizeModelId,
+  normalizeCartesiaModelId,
   buildTtsUrl,
   buildTtsRequest,
   pcmToWav,

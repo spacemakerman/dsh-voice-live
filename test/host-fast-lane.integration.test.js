@@ -266,16 +266,16 @@ test('changing the TTS model restarts the helper without stale exit clobbering r
     const first = h.helpers[0];
     assert.equal(first.spec.env.GEMINI_TTS_MODEL, undefined, 'initial helper uses the Gemini default');
 
-    const changed = await h.rpc('voice.config.set', { patch: { ttsModel: 'cartesia:sonic-2', voiceName: '7a62541e-5492-410e-95ff-3abd096fce87' } });
+    const changed = await h.rpc('voice.config.set', { patch: { ttsModel: 'cartesia:sonic-3.6', voiceName: '7a62541e-5492-410e-95ff-3abd096fce87' } });
     assert.equal(changed.ok, true);
-    assert.equal(changed.config.ttsModel, 'cartesia:sonic-2');
+    assert.equal(changed.config.ttsModel, 'cartesia:sonic-3.6');
     assert.equal(changed.config.voiceName, '7a62541e-5492-410e-95ff-3abd096fce87');
 
     await waitFor(() => h.helpers.length === 2, 'replacement helper spawn');
     assert.equal(first.terminated, true, 'the old helper is terminated');
     assert.ok(first.stdin.jsonMessages.some((m) => m.type === 'stop'), 'old helper receives the stop control before termination');
     const second = h.helpers[1];
-    assert.equal(second.spec.env.GEMINI_TTS_MODEL, 'cartesia:sonic-2');
+    assert.equal(second.spec.env.GEMINI_TTS_MODEL, 'cartesia:sonic-3.6');
     assert.equal(second.spec.env.GEMINI_VOICE_NAME, '7a62541e-5492-410e-95ff-3abd096fce87');
 
     // Real race: the terminated child's done promise settles after the
@@ -323,6 +323,32 @@ test('restarting the helper clears an in-flight speech queue', async () => {
   } finally { await h.close(); }
 });
 
+test('retired Cartesia sonic-2 selection is migrated to the current sonic-3.6 model', async () => {
+  const h = await createHarness([]);
+  try {
+    const changed = await h.rpc('voice.config.set', { patch: { ttsModel: 'cartesia:sonic-2', voiceName: '7a62541e-5492-410e-95ff-3abd096fce87' } });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.config.ttsModel, 'cartesia:sonic-3.6');
+    await waitFor(() => h.helpers.length === 2, 'replacement helper spawn');
+    assert.equal(h.helpers[1].spec.env.GEMINI_TTS_MODEL, 'cartesia:sonic-3.6');
+  } finally { await h.close(); }
+});
+
+test('changing the TTS language restarts the helper and is reported in state', async () => {
+  const h = await createHarness([]);
+  try {
+    let state = await h.rpc('voice.state.get');
+    assert.equal(state.state.models.language, 'ru');
+    const changed = await h.rpc('voice.config.set', { patch: { language: 'en' } });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.config.language, 'en');
+    await waitFor(() => h.helpers.length === 2, 'replacement helper spawn');
+    assert.equal(h.helpers[1].spec.env.GEMINI_TTS_LANGUAGE, 'en');
+    state = await h.rpc('voice.state.get');
+    assert.equal(state.state.models.language, 'en');
+  } finally { await h.close(); }
+});
+
 test('client reconnection retries when a restarting helper is not ready yet and resumes live audio', () => {
   const client = fs.readFileSync(path.join(root, 'packages/client/lib/client.js'), 'utf8');
   assert.match(client, /function resumeLiveAfterReconnect\(socket\)/);
@@ -332,6 +358,9 @@ test('client reconnection retries when a restarting helper is not ready yet and 
   assert.match(client, /rpc\('voice\.listen\.start', \{\s*\n\s*mode: 'live',\s*\n\s*commit: 'vad',\s*\n\s*sessionId: store\.get\(\)\.activeSessionId \|\| '',\s*\n\s*\}\)\.then\(function \(res\) \{[\s\S]*?phase: 'listening', partial: '', errorText: ''/);
   assert.match(client, /if \(net\.reconnectPending\) return;/);
   assert.match(client, /if \(net\.ws !== ws\) return;/);
+  assert.match(client, /value: 'cartesia:sonic-3\.6'/);
+  assert.match(client, /value: 'cartesia:sonic-3\.5'/);
+  assert.match(client, /rawCurrentModel === 'cartesia:sonic-2'/);
   const host = fs.readFileSync(path.join(root, 'packages/orchestrator/host.js'), 'utf8');
   assert.match(host, /if \(gen !== state\.helper\.gen\) return;/);
   assert.match(host, /if \(state\.helper\.handle !== handle\) return; \/\/ stale child from a previous restart/);

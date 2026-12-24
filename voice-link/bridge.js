@@ -401,6 +401,8 @@ class BrowserSession {
       opts: {
         voiceName: this.cfg.voiceName,
         modelId: this.cfg.ttsModel,
+        cartesiaApiKey: this.cfg.cartesiaApiKey,
+        language: this.cfg.language,
         voiceSettings: this.cfg.voiceSettings,
         maxChars: this.cfg.ttsMaxChars,
       },
