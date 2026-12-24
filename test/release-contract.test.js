@@ -143,3 +143,30 @@ test('route_current prefers a titled live thread over an untitled resumed shell'
     assert.equal(onlyBlank.id, 'blank-newest', 'untitled live fallback still works');
   }
 });
+
+test('Antigravity live UI uses native DSH composer dock, trailing call button, and host live controls', () => {
+  const clientCode = read('packages/client/lib/client.js');
+  assert.match(clientCode, /slots\.inject\('conversation\.input\.dock'/);
+  assert.match(clientCode, /id: 'dsh-voice-dock'/);
+  assert.match(clientCode, /slots\.inject\('conversation\.input\.right'/);
+  assert.match(clientCode, /id: 'dsh-voice-call'/);
+  assert.match(clientCode, /var\(--dsw-specific-menu/);
+  assert.match(clientCode, /var\(--dsw-alias-label-primary/);
+  assert.match(clientCode, /voice\.listen\.start/);
+  assert.match(clientCode, /voice\.call\.stop/);
+  assert.match(clientCode, /voice\.session\.bind/);
+  assert.match(clientCode, /case 'stt\.error':/);
+  assert.match(clientCode, /case 'call\.ended':/);
+  assert.match(clientCode, /function SpokenCaption/);
+  assert.match(clientCode, /createAnalyser\(\)/);
+
+  for (const file of ['packages/orchestrator/host.js', 'packages/orchestrator/plugin.cjs']) {
+    const hostCode = read(file);
+    assert.match(hostCode, /'voice\.call\.stop':/);
+    assert.match(hostCode, /'voice\.session\.bind':/);
+    assert.match(hostCode, /'voice\.error\.clear':/);
+    assert.match(hostCode, /function isGoodbyePhrase\(transcript\)/);
+    assert.match(hostCode, /state\.liveMode = !\(args && args\.mode === 'ptt'\)/);
+    assert.match(hostCode, /if \(!st\.liveMode\) st\.queue\.push\('Got it\.', 1\);/);
+  }
+});

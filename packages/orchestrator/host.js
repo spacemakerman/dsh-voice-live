@@ -329,8 +329,16 @@ return {
     SpeakQueue.prototype.finish = function (id) {
       if (this.active && this.active.id === id) {
         this.active = null;
-        this.state.fsm.transition(this.state.listening ? 'listening' : 'ready', 'tts-end');
+        this.state.fsm.transition((this.state.listening || this.state.liveMode) ? 'listening' : 'ready', 'tts-end');
         this.pump();
+      }
+    };
+    SpeakQueue.prototype.cancelAll = function () {
+      this.pending.length = 0;
+      if (this.active) {
+        var activeId = this.active.id;
+        this.active = null;
+        this.state.tunnel.sendJson({ type: 'tts.cancel', id: activeId });
       }
     };
 
@@ -542,7 +550,7 @@ return {
         self.handles.set(id, handle);
         self.registry.set(id, { title: t, status: 'running', lastActivity: Date.now(), watching: true });
         st.captions.push('status', 'thread started: ' + t);
-        st.queue.push('Thread "' + t + '" started', 1);
+        if (!st.liveMode) st.queue.push('Thread "' + t + '" started', 1);
         if (isNonEmptyString(text)) {
           // auto-send the initial message (wake) — user/plugin message shape
           // // VERIFY(agent.send UserMessage accepted by the loop; MessageId/InboxTarget
@@ -571,7 +579,7 @@ return {
         agent.send(wake, 'next-step', true);
         this.touch(id, { watching: true });
         this.armReply(id, wake.id);
-        st.queue.push('Got it.', 1);
+        if (!st.liveMode) st.queue.push('Got it.', 1);
         return Promise.resolve({ ok: true, id: id });
       } catch (err) {
         return Promise.resolve({ ok: false, code: 'delivery_failed', message: String(err && err.message || err) });
@@ -856,6 +864,13 @@ return {
       if (/^(?:(?:please|can you|could you|would you)\s+)?(?:tell|notify|update)(?:\s+me)?(?:,\s*(?:um|uh),?)?\s+when\s+there(?:['’]s| is)\s+progress[.!?]*$/i.test(text)) {
         return { verb: 'status' };
       }
+      // Russian explicit lifecycle commands (keep ordinary questions on LLM/route_current).
+      if (/^(?:пожалуйста\s+)?(?:стоп|хватит|прерви|останови(?:ть)?)(?:\s+(?:текущую|активную|эту))?(?:\s+(?:задачу|тред|агента|сессию|работу))?[.!?]*$/i.test(text)) {
+        return { verb: 'interrupt' };
+      }
+      if (/^(?:пожалуйста\s+)?(?:статус|какой\s+статус|что\s+(?:сейчас\s+)?(?:происходит|запущено|работает|идёт|идет)|есть\s+прогресс|как\s+дела\s+с\s+(?:задачей|тредом))[.!?]*$/i.test(text)) {
+        return { verb: 'status' };
+      }
       return null;
     }
     /* ROUTER_CORE_END */
@@ -971,10 +986,13 @@ return {
         if (isNonEmptyString(parsed.text)) st.queue.push(parsed.text, 1);
         return Promise.resolve({ verb: verb, ok: true, spoken: isNonEmptyString(parsed.text) });
       }
-      // route_current: insert into the bound current thread (default: most recent
-      // active thread; fallback creates one). The target becomes the voice
-      // "conversation channel" so follow-up chatter stays in the same chat.
-      var now = tm.current();
+      // route_current: prefer the chat explicitly bound by the UI live call,
+      // otherwise fall back to the most recent live titled thread (or create one).
+      var bound = null;
+      if (isNonEmptyString(st.boundSessionId) && tm.isLive(st.boundSessionId)) {
+        bound = { id: st.boundSessionId };
+      }
+      var now = bound || tm.current();
       if (now) {
         st.conversationId = now.id;
         return tm.message(now.id, text).then(function (r) { return { verb: verb, ok: r.ok, id: now.id, fallback: false }; });
@@ -1300,6 +1318,11 @@ return {
       out.set(payload, header.length);
       return out;
     }
+    function isGoodbyePhrase(transcript) {
+      if (!isNonEmptyString(transcript)) return false;
+      var t = transcript.trim().toLowerCase().replace(/[.!?,…]+$/g, '').trim();
+      return /^(?:пока|до\s+свидания|заверши(?:ть)?\s+(?:разговор|лайв(?:\s+чат)?|звонок)|выключи(?:ть)?\s+лайв(?:\s+чат)?|конец\s+связи|bye|goodbye|end\s+(?:voice|call|live))$/.test(t);
+    }
     // peek browser-bound WS text frames so host-side subsystems react
     function peekWsFrame(state, payload) {
       if (!payload || payload.length === 0) return;
@@ -1311,8 +1334,22 @@ return {
       if (!obj || typeof obj.type !== 'string') return;
       var type = obj.type;
       if (type === 'stt.committed' && typeof obj.text === 'string' && obj.text.length) {
+        state.lastPartial = '';
+        state.lastError = '';
         state.captions.push('transcript', obj.text);
-        state.listening = false;
+        if (state.liveMode && isGoodbyePhrase(obj.text)) {
+          state.liveMode = false;
+          state.listening = false;
+          state.captions.push('status', 'call ended by voice');
+          if (state.conn && !state.conn.closed) {
+            tunnel.sendJson({ type: 'listen.stop' });
+            state.queue.cancelAll();
+            try { state.conn.socket.write(wrapWsTextFrame(enc.encode(JSON.stringify({ type: 'call.ended', reason: 'goodbye' })))); } catch (e) {}
+          }
+          state.fsm.transition(state.conn ? 'ready' : 'disconnected', 'voice-goodbye');
+          return;
+        }
+        if (!state.liveMode) state.listening = false;
         state.fsm.transition('thinking', 'committed');
         state.router.route(obj.text).catch(function (err) {
           console.error('[voice.orchestrator] router chain failed: ' + String(err && err.message || err));
@@ -1324,8 +1361,13 @@ return {
         return;
       }
       if (type === 'stt.error') {
-        state.captions.push('error', 'speech error: ' + String(obj.code || 'stt') + ' ' + String(obj.message || ''));
-        state.listening = false;
+        var sttMsg = 'speech error: ' + String(obj.code || 'stt') + ' ' + String(obj.message || '');
+        state.captions.push('error', sttMsg);
+        state.lastError = String(obj.message || obj.code || 'STT error').slice(0, 300);
+        if (obj.code !== 'stt_net') {
+          state.listening = false;
+          state.liveMode = false;
+        }
         state.fsm.transition(state.conn ? 'ready' : 'disconnected', 'stt-error');
         return;
       }
@@ -1345,12 +1387,13 @@ return {
         state.queue.finish(state.queue.active ? state.queue.active.id : null);
         var ttsDetail = typeof obj.message === 'string' && obj.message.length
           ? ': ' + obj.message.slice(0, 300) : '';
-        state.captions.push('error', 'tts error: ' + String(obj.code || 'tts') + ttsDetail);
+        state.lastError = String(obj.code || 'tts') + ttsDetail;
+        state.captions.push('error', 'tts error: ' + state.lastError);
         return;
       }
       if (type === 'session.state') {
         if (obj.state === 'listening') state.fsm.transition('listening', 'peer');
-        if (obj.state === 'idle' && !state.listening) state.fsm.transition('ready', 'peer');
+        if (obj.state === 'idle' && !state.listening && !state.liveMode) state.fsm.transition('ready', 'peer');
         return;
       }
       if (type === 'error') {
@@ -1622,15 +1665,49 @@ return {
           var msg = { type: 'listen.start', commit: 'vad' };
           if (args && (args.commit === 'manual' || args.commit === 'vad')) msg.commit = args.commit;
           if (args && isNonEmptyString(args.language)) msg.language = args.language;
+          if (args && isNonEmptyString(args.sessionId)) {
+            state.boundSessionId = args.sessionId;
+            state.conversationId = args.sessionId;
+          }
+          state.liveMode = !(args && args.mode === 'ptt');
+          state.lastError = '';
+          state.lastPartial = '';
           tunnel.sendJson(msg);
           state.listening = true;
           state.fsm.transition('listening', 'rpc-listen-start');
           return { ok: true };
         },
         'voice.listen.stop': function () {
+          state.liveMode = false;
+          state.listening = false;
+          state.lastPartial = '';
           if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
           tunnel.sendJson({ type: 'listen.stop' });
+          state.fsm.transition('ready', 'rpc-listen-stop');
+          return { ok: true };
+        },
+        'voice.call.stop': function () {
+          state.liveMode = false;
           state.listening = false;
+          state.lastPartial = '';
+          if (state.conn && !state.conn.closed) {
+            tunnel.sendJson({ type: 'listen.stop' });
+            state.queue.cancelAll();
+            state.fsm.transition('ready', 'rpc-call-stop');
+          } else {
+            state.queue.pending.length = 0;
+            state.queue.active = null;
+          }
+          return { ok: true };
+        },
+        'voice.session.bind': function (args) {
+          var sid = args && typeof args.sessionId === 'string' && args.sessionId.length ? args.sessionId : null;
+          state.boundSessionId = sid;
+          if (sid) state.conversationId = sid;
+          return { ok: true, sessionId: state.boundSessionId };
+        },
+        'voice.error.clear': function () {
+          state.lastError = '';
           return { ok: true };
         },
         'voice.tts.say': function (args) {
@@ -1810,7 +1887,10 @@ return {
         phase: state.fsm.phase,
         muted: state.muted,
         listening: state.listening,
+        liveMode: state.liveMode === true,
         partial: state.lastPartial || '',
+        lastError: state.lastError || '',
+        boundSessionId: state.boundSessionId || null,
         captions: state.captions.recent(50),
         speaking: state.queue.active ? state.queue.active.text : '',
         helper: { running: state.helper.alive, ready: state.helper.ready, pid: state.helper.pid },
@@ -1901,11 +1981,16 @@ return {
             var sub = (space < 0 ? input : input.slice(0, space)).toLowerCase();
             var rest = space < 0 ? '' : input.slice(space + 1).trim();
             if (sub === 'on' || sub === 'off') {
+              var nextEnabled = sub === 'on';
               var svc = state.svc.settings;
-              if (!state.settingsRegistered || !svc) return { kind: 'error', text: 'voice settings unavailable' };
-              return svc.update('voice', { enabled: sub === 'on' }).then(function () {
+              if (!state.settingsRegistered || !svc || typeof svc.update !== 'function') {
+                state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, { enabled: nextEnabled });
                 applyPowerState(state);
-                return { kind: 'success', text: 'voice ' + (sub === 'on' ? 'enabled' : 'powered off') };
+                return { kind: 'success', text: 'voice ' + (nextEnabled ? 'enabled' : 'powered off') };
+              }
+              return svc.update('voice', { enabled: nextEnabled }).then(function () {
+                applyPowerState(state);
+                return { kind: 'success', text: 'voice ' + (nextEnabled ? 'enabled' : 'powered off') };
               }).catch(function (err) {
                 return { kind: 'error', text: String(err && err.message || err) };
               });
@@ -1995,7 +2080,7 @@ return {
             else if (typeof change.phase === 'string' && change.phase.length) label = change.phase;
             else label = 'changed';
           }
-          state.threads.announce(id, 'goal', 'Goal ' + label + ' on"' + threadName(state, id) + '"');
+          state.threads.announce(id, 'goal', 'Goal ' + label + ' on "' + threadName(state, id) + '"');
         } catch (e) { /* ignore */ }
       });
       // / VERIFY(SessionEvent publication) — dsh-session publishes every committed
@@ -2066,7 +2151,10 @@ return {
       captions: new Captions(),
       muted: false,
       listening: false,
+      liveMode: false,
       lastPartial: '',
+      lastError: '',
+      boundSessionId: null,
       // The session the voice channel is "in conversation with" (last route_current
       // target). Its replies are spoken bare; other threads get an "On ..." prefix.
       conversationId: null,

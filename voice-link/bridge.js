@@ -373,7 +373,7 @@ class BrowserSession {
       fetch: this.fetchTts,
       handlers: {
         onStart: () => {
-          this.sendText({ type: 'tts.start', id: obj.id });
+          this.sendText({ type: 'tts.start', id: obj.id, text: obj.text });
           this._setState('speaking');
         },
         onAudio: (b64, done) => {

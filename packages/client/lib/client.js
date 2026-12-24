@@ -1,48 +1,86 @@
-/* deepseek-voice-mode UI — deployed client bundle (edited directly; see UI-NOTES.md). */
+/* deepseek-voice-mode UI — Antigravity-inspired Live Voice adapted to DeepSeek Harness composer. */
 window.__ModuleLoader__.load({
   id: "deepseek-voice-mode",
   factory: function (require) {
     var module = { exports: {} };
     var exports = module.exports;
-    var react = require("react");
+    require("react");
     var inject = ["slots", "timer"];
 
     function apply(ctx) {
       var React = require("react");
-              if (!React) { console.error('[dsvm] missing react'); return; }
+      if (!React) { console.error('[dsvm] missing react'); return; }
 
-      /* ============ tiny reactive store ============ */
+      /* ============ reactive store ============ */
       var listeners = [];
-      function S(init) {
+      function createStore(init) {
         var v = init;
         return {
           get: function () { return v; },
           set: function (patch) {
-            var k;
-            for (k in patch) if (Object.prototype.hasOwnProperty.call(patch, k)) v[k] = patch[k];
-            for (var i = 0; i < listeners.length; i++) { try { listeners[i](v); } catch (e) {} }
+            var changed = false;
+            for (var k in patch) {
+              if (Object.prototype.hasOwnProperty.call(patch, k) && v[k] !== patch[k]) {
+                v[k] = patch[k];
+                changed = true;
+              }
+            }
+            if (!changed) return;
+            for (var i = 0; i < listeners.length; i++) {
+              try { listeners[i](v); } catch (e) {}
+            }
           },
         };
       }
-      function subscribe(fn) { listeners.push(fn); return function () { var i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); }; }
-      var store = S({
-        phase: 'disconnected',   // disconnected|ready|listening|thinking|speaking (+muted flag)
+      function subscribe(fn) {
+        listeners.push(fn);
+        return function () {
+          var i = listeners.indexOf(fn);
+          if (i >= 0) listeners.splice(i, 1);
+        };
+      }
+      var store = createStore({
+        phase: 'disconnected',   // disconnected|ready|connecting|listening|thinking|speaking
+        liveActive: false,       // true while user is inside an active live voice call
+        callStartedAt: 0,        // timestamp (ms) when current live call started
+        callElapsedSec: 0,       // integer seconds for call timer display
         powered: null,           // null = unknown until first state.get
-        muted: false,
+        helperReady: false,
+        muted: false,            // host engine muted/disabled
+        userMuted: false,        // mic paused during live call (call stays open)
         partial: '',
         lastCommitted: '',
         captions: [],
         threads: [],
         speakingText: '',
-        level: 0,
+        speakProgress: 0,        // 0..1 synchronized with AudioContext playback
+        level: 0,                // 0..1 live mic or playback level
         hotkey: '',
-        unsupported: '',
-        expanded: false,
+        activeSessionId: '',     // chat sessionId currently bound to live call
+        errorText: '',
+        drawerOpen: false,       // expandable captions/threads drawer inside dock
+        dockCount: 0,            // how many conversation.input.dock instances are mounted
       });
+
+      var lastLocalTransitionAt = 0;
+      var liveGen = 0;
+      var callTimerDisposer = null;
+      var waveBarsRef = [];      // DOM refs for smooth rAF waveform bars (no React churn)
+      var miniWaveBarsRef = [];  // DOM refs for compact button mini-waveform
+      var animRaf = 0;
+      var speakSync = { active: false, ctxStart: 0, duration: 0, text: '' };
+      var wavePhase = 0;
+
+      function markLocal(patch) {
+        lastLocalTransitionAt = Date.now();
+        store.set(patch);
+      }
 
       /* ============ HTTP RPC transport ============ */
       function rpc(method, args) {
-        if (typeof fetch !== 'function') return Promise.resolve({ ok: false, error: { code: 'no_fetch', message: 'fetch unavailable' } });
+        if (typeof fetch !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'no_fetch', message: 'fetch недоступен' } });
+        }
         return fetch('/__dsh-voice/rpc/' + method, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -52,26 +90,49 @@ window.__ModuleLoader__.load({
         });
       }
 
-      /* ============ capability probes (lazy, once) ============ */
+      /* ============ capability probes ============ */
       var probed = null;
       function probe() {
         if (probed) return probed;
         var problems = [];
         try {
-          if (!globalThis.navigator || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) problems.push('microphone');
-          if (typeof globalThis.WebSocket !== 'function') problems.push('websocket');
-          if (!globalThis.AudioContext && !globalThis.webkitAudioContext) problems.push('audio');
-          if (!globalThis.Blob || !globalThis.URL || !URL.createObjectURL) problems.push('worklet');
-        } catch (e) { problems.push('probe'); }
+          if (!globalThis.navigator || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) problems.push('микрофон');
+          if (typeof globalThis.WebSocket !== 'function') problems.push('WebSocket');
+          if (!globalThis.AudioContext && !globalThis.webkitAudioContext) problems.push('AudioContext');
+          if (!globalThis.Blob || !globalThis.URL || !URL.createObjectURL) problems.push('AudioWorklet');
+        } catch (e) { problems.push('проверка браузера'); }
         probed = problems;
-        if (problems.length) store.set({ unsupported: 'Needs: ' + problems.join(', ') });
+        if (problems.length) store.set({ errorText: 'Требуется: ' + problems.join(', ') });
         return problems;
       }
 
+      /* ============ call duration timer ============ */
+      function startCallTimer() {
+        stopCallTimer();
+        var started = Date.now();
+        store.set({ callStartedAt: started, callElapsedSec: 0 });
+        callTimerDisposer = ctx.interval(function () {
+          if (!store.get().liveActive) { stopCallTimer(); return; }
+          store.set({ callElapsedSec: Math.max(0, Math.floor((Date.now() - started) / 1000)) });
+        }, 1000);
+      }
+      function stopCallTimer() {
+        if (callTimerDisposer) { try { callTimerDisposer(); } catch (e) {} callTimerDisposer = null; }
+        store.set({ callStartedAt: 0, callElapsedSec: 0 });
+      }
+      function formatDuration(sec) {
+        var s = Math.max(0, Math.floor(sec || 0));
+        var m = Math.floor(s / 60);
+        var r = s % 60;
+        return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
+      }
+
       /* ============ WebSocket session (audio leg) ============ */
-      var net = { ws: null, backoffMs: 500, closedByUs: false, pingDisposer: null, waiters: [] };
+      var net = { ws: null, backoffMs: 500, closedByUs: false, pingDisposer: null, waiters: [], helloToken: '' };
       function wsSend(obj) {
-        if (net.ws && net.ws.readyState === 1) { try { net.ws.send(JSON.stringify(obj)); } catch (e) {} }
+        if (net.ws && net.ws.readyState === 1) {
+          try { net.ws.send(JSON.stringify(obj)); } catch (e) {}
+        }
       }
       // DSH Desktop serves the page from dsh-app://app/ (host "app" is not a
       // network address). Its injected transport advertises the real loopback
@@ -89,26 +150,41 @@ window.__ModuleLoader__.load({
         var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
         return proto + location.host + '/__dsh-voice/ws?t=' + encodeURIComponent(token);
       }
-      // Resolve once the audio WS is open (or false after 4s timeout).
-      function wsReady() {
+      function resolveWaiters(ok) {
+        var w = net.waiters;
+        net.waiters = [];
+        for (var i = 0; i < w.length; i++) {
+          try { w[i](ok); } catch (e) {}
+        }
+      }
+      function wsReady(timeoutMs) {
         if (net.ws && net.ws.readyState === 1) return Promise.resolve(true);
+        var wait = timeoutMs || 5000;
         return new Promise(function (resolve) {
           net.waiters.push(resolve);
           connectWs();
           ctx.timeout(function () {
             var i = net.waiters.indexOf(resolve);
-            if (i >= 0) net.waiters.splice(i, 1);
-            resolve(false);
-          }, 4000);
+            if (i >= 0) {
+              net.waiters.splice(i, 1);
+              resolve(false);
+            }
+          }, wait);
         });
       }
       function connectWs() {
         var problems = probe();
-        if (problems.length || typeof WebSocket !== 'function') return;
+        if (problems.length || typeof WebSocket !== 'function') {
+          resolveWaiters(false);
+          return;
+        }
         if (net.ws && (net.ws.readyState === 0 || net.ws.readyState === 1)) return;
         net.closedByUs = false;
         rpc('voice.handshake').then(function (res) {
-          if (!res || !res.ok || !res.token) { scheduleReconnect(); return; }
+          if (!res || !res.ok || !res.token) {
+            scheduleReconnect();
+            return;
+          }
           var ws;
           try { ws = new WebSocket(voiceWsUrl(res.token)); }
           catch (e) { scheduleReconnect(); return; }
@@ -116,15 +192,16 @@ window.__ModuleLoader__.load({
           net.helloToken = res.token;
           ws.onopen = function () {
             net.backoffMs = 500;
-            if (store.get().phase === 'disconnected') store.set({ phase: 'ready' });
-            var w = net.waiters; net.waiters = [];
-            for (var wi = 0; wi < w.length; wi++) { try { w[wi](true); } catch (e) {} }
-            // PROTOCOL: hello must precede any other frame; the helper drops
-            // everything until {type:'hello', proto:1, token} is accepted.
+            if (!store.get().liveActive && store.get().phase === 'disconnected') {
+              store.set({ phase: 'ready' });
+            }
             wsSend({ type: 'hello', proto: 1, token: net.helloToken });
             wsSend({ type: 'ping', ts: Date.now() });
+            resolveWaiters(true);
             if (net.pingDisposer) net.pingDisposer();
-            net.pingDisposer = ctx.interval(function () { wsSend({ type: 'ping', ts: Date.now() }); }, 10000);
+            net.pingDisposer = ctx.interval(function () {
+              wsSend({ type: 'ping', ts: Date.now() });
+            }, 10000);
           };
           ws.onmessage = function (ev) {
             var msg = null;
@@ -136,76 +213,201 @@ window.__ModuleLoader__.load({
             net.ws = null;
             stopMic();
             resetPlayback();
-            if (!net.closedByUs) scheduleReconnect();
-            else refreshState();
+            if (!net.closedByUs) {
+              if (store.get().liveActive) {
+                store.set({ phase: 'connecting', errorText: 'Связь прервалась, переподключаюсь…' });
+              }
+              scheduleReconnect();
+            } else {
+              refreshState();
+            }
           };
           ws.onerror = function () {};
         });
       }
       function disconnectWs() {
         net.closedByUs = true;
+        resolveWaiters(false);
         if (net.pingDisposer) { net.pingDisposer(); net.pingDisposer = null; }
         if (net.ws) { try { net.ws.close(1000, 'power off'); } catch (e) {} net.ws = null; }
         stopMic();
+        resetPlayback();
       }
       function scheduleReconnect() {
-        store.set({ phase: 'disconnected' });
+        if (!store.get().liveActive) store.set({ phase: 'disconnected' });
         var delay = net.backoffMs;
         net.backoffMs = Math.min(net.backoffMs * 2, 8000);
-        ctx.timeout(function () { refreshState().then(function (st) { if (st && st.helperReady) connectWs(); }); }, delay);
+        ctx.timeout(function () {
+          refreshState().then(function (st) {
+            if (st && st.helperReady) connectWs();
+          });
+        }, delay);
+      }
+
+      /* ============ server message handler ============ */
+      function resumeListeningAfterSpeech() {
+        var st = store.get();
+        speakSync.active = false;
+        speakSync.duration = 0;
+        if (st.liveActive && !st.userMuted) {
+          markLocal({ phase: 'listening', speakingText: '', speakProgress: 0 });
+          if (!mic.stream) startMic();
+        } else if (st.liveActive && st.userMuted) {
+          markLocal({ phase: 'ready', speakingText: '', speakProgress: 0 });
+        } else {
+          markLocal({ phase: st.helperReady ? 'ready' : 'disconnected', speakingText: '', speakProgress: 0 });
+        }
       }
       function handleServer(msg) {
         if (!msg || typeof msg.type !== 'string') return;
+        var st = store.get();
         switch (msg.type) {
           case 'ready':
-            store.set({ phase: 'ready' });
+            if (!st.liveActive && st.phase !== 'connecting') {
+              store.set({ phase: 'ready' });
+            }
             break;
           case 'session.state':
-            if (msg.state === 'listening') store.set({ phase: 'listening', partial: '' });
-            else if (msg.state === 'idle') store.set({ phase: store.get().speakingText ? 'speaking' : 'ready' });
+            if (msg.state === 'listening') {
+              if (!st.userMuted && st.phase !== 'speaking') {
+                markLocal({ phase: 'listening', partial: st.partial || '' });
+              }
+            } else if (msg.state === 'idle') {
+              if (play.activeCount <= 0 && st.phase !== 'thinking' && !st.liveActive) {
+                store.set({ phase: 'ready', speakingText: '', speakProgress: 0 });
+              }
+            }
             break;
           case 'stt.partial':
             if (store.get().phase === 'speaking') bargeIn();
-            store.set({ partial: typeof msg.text === 'string' ? msg.text : '' });
+            store.set({ partial: typeof msg.text === 'string' ? msg.text : '', errorText: '' });
             break;
           case 'stt.committed':
-            store.set({ lastCommitted: msg.text || '', partial: '', phase: 'thinking' });
+            markLocal({
+              lastCommitted: msg.text || '',
+              partial: '',
+              errorText: '',
+              phase: store.get().liveActive ? 'thinking' : 'ready',
+            });
+            break;
+          case 'stt.error': {
+            var sttDetail = String(msg.message || msg.code || 'ошибка распознавания');
+            if (msg.code === 'stt_net') {
+              store.set({ errorText: 'STT: переподключение… (' + sttDetail + ')' });
+            } else {
+              stopMic();
+              stopCallTimer();
+              markLocal({
+                liveActive: false,
+                userMuted: false,
+                phase: 'ready',
+                errorText: 'Ошибка микрофона / STT: ' + sttDetail,
+              });
+            }
+            break;
+          }
+          case 'call.ended':
+            endLiveLocal();
             break;
           case 'tts.start':
             mic.suppress = true;
+            speakSync.active = true;
+            speakSync.text = typeof msg.text === 'string' ? msg.text : '';
+            speakSync.ctxStart = 0;
+            speakSync.duration = 0;
+            markLocal({
+              phase: 'speaking',
+              speakingText: speakSync.text || store.get().speakingText,
+              speakProgress: 0,
+              errorText: '',
+            });
             break;
           case 'tts.audio':
             playChunk(msg.id, msg.b64, msg.done === true);
             break;
           case 'tts.canceled':
             cancelPlayback(msg.id);
-            if (play.activeCount <= 0) mic.suppress = false;
+            if (play.activeCount <= 0) {
+              mic.suppress = false;
+              resumeListeningAfterSpeech();
+            }
             break;
-          case 'tts.error':
+          case 'tts.error': {
             mic.suppress = false; // playback pipeline failed: never stay muted
+            resetPlayback();
+            var ttsMsg = String(msg.message || msg.code || 'ошибка синтеза речи');
+            store.set({ errorText: 'Озвучка недоступна: ' + ttsMsg });
+            resumeListeningAfterSpeech();
             break;
+          }
           case 'error':
             console.error('[dsvm]', msg.code, msg.message);
+            if (msg.message) store.set({ errorText: String(msg.message) });
             break;
           default:
             break;
         }
       }
+
       /* ============ state refresh + power ============ */
+      function waitForHelperReady(maxMs) {
+        var deadline = Date.now() + (maxMs || 8000);
+        return new Promise(function (resolve) {
+          function check() {
+            rpc('voice.state.get').then(function (res) {
+              var st = res && res.ok ? res.state : null;
+              if (st && st.helper && st.helper.running && st.helper.ready) {
+                store.set({ powered: st.enabled === true, helperReady: true });
+                resolve(true);
+                return;
+              }
+              if (Date.now() >= deadline) { resolve(false); return; }
+              ctx.timeout(check, 250);
+            }).catch(function () {
+              if (Date.now() >= deadline) { resolve(false); return; }
+              ctx.timeout(check, 300);
+            });
+          }
+          check();
+        });
+      }
       function refreshState() {
         if (typeof fetch !== 'function') return Promise.resolve(null);
         return rpc('voice.state.get').then(function (res) {
           var st = res && res.ok ? res.state : null;
           if (!st) return null;
-          store.set({
+          var cur = store.get();
+          var patch = {
             powered: st.enabled === true,
             helperReady: !!(st.helper && st.helper.running && st.helper.ready),
             muted: st.muted === true,
-            phase: st.phase || 'disconnected',
-            speakingText: typeof st.speaking === 'string' ? st.speaking : '',
-            captions: Array.isArray(st.captions) ? st.captions : [],
-            partial: typeof st.partial === 'string' ? st.partial : store.get().partial,
-          });
+            captions: Array.isArray(st.captions) ? st.captions : cur.captions,
+          };
+          var withinLocalGuard = (Date.now() - lastLocalTransitionAt) < 2500;
+          if (!withinLocalGuard && cur.phase !== 'connecting') {
+            if (play.activeCount > 0) {
+              patch.phase = 'speaking';
+            } else if (cur.liveActive) {
+              if (st.phase === 'thinking' || st.phase === 'speaking' || st.phase === 'listening') {
+                patch.phase = cur.userMuted && st.phase === 'listening' ? 'ready' : st.phase;
+              } else if (st.phase === 'disconnected' && !st.enabled) {
+                patch.liveActive = false;
+                patch.phase = 'disconnected';
+              }
+            } else {
+              patch.phase = st.phase || 'disconnected';
+            }
+            if (typeof st.speaking === 'string' && st.speaking && !cur.speakingText) {
+              patch.speakingText = st.speaking;
+            }
+            if (typeof st.partial === 'string' && st.partial !== '' && cur.phase === 'listening') {
+              patch.partial = st.partial;
+            }
+            if (typeof st.lastError === 'string' && st.lastError && !cur.errorText) {
+              patch.errorText = st.lastError;
+            }
+          }
+          store.set(patch);
           return rpc('voice.config.get').then(function (cres) {
             if (cres && cres.ok && cres.config) store.set({ hotkey: cres.config.hotkey || '' });
             return store.get();
@@ -214,13 +416,32 @@ window.__ModuleLoader__.load({
       }
       function powerOn() {
         return rpc('voice.config.set', { patch: { enabled: true } }).then(function () {
-          return refreshState();
-        }).then(function () { connectWs(); refreshThreads(); });
+          return waitForHelperReady(9000);
+        }).then(function (ready) {
+          if (ready) { connectWs(); refreshThreads(); }
+          return ready;
+        });
       }
       function powerOff() {
-        return rpc('voice.config.set', { patch: { enabled: false } }).then(function () {
+        liveGen++;
+        stopCallTimer();
+        stopMic();
+        resetPlayback();
+        return rpc('voice.call.stop').then(function () {
+          return rpc('voice.config.set', { patch: { enabled: false } });
+        }).then(function () {
           disconnectWs();
-          store.set({ phase: 'disconnected', threads: [] });
+          markLocal({
+            powered: false,
+            helperReady: false,
+            liveActive: false,
+            userMuted: false,
+            phase: 'disconnected',
+            speakingText: '',
+            speakProgress: 0,
+            partial: '',
+            threads: [],
+          });
         });
       }
       function refreshThreads() {
@@ -228,9 +449,16 @@ window.__ModuleLoader__.load({
           if (res && res.ok && Array.isArray(res.threads)) store.set({ threads: res.threads });
         });
       }
+      function bindActiveSession(sessionId) {
+        if (!sessionId || store.get().activeSessionId === sessionId) return;
+        store.set({ activeSessionId: sessionId });
+        if (store.get().liveActive) {
+          rpc('voice.session.bind', { sessionId: sessionId });
+        }
+      }
 
-      /* ============ mic capture ============ */
-      var mic = { stream: null, ctxA: null, node: null, workletLoaded: false, lastLevelTs: 0, suppress: false };
+      /* ============ mic capture + real-time analyser ============ */
+      var mic = { stream: null, ctxA: null, node: null, analyser: null, freqBuf: null, lastLevelTs: 0, suppress: false };
       var WORKLET_SRC =
         'class DsvmTap extends AudioWorkletProcessor {' +
         ' constructor(){super();this.buf=new Float32Array(4096);this.n=0;}' +
@@ -246,8 +474,6 @@ window.__ModuleLoader__.load({
         }
         return out;
       }
-      // Worklet module loading: try blob: URL, then data: URL, then a
-      // same-origin server URL (Firefox rejects some URL forms in addModule).
       function workletSrcUrl() {
         try { return URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' })); }
         catch (e) { return null; }
@@ -262,10 +488,10 @@ window.__ModuleLoader__.load({
         urls.push('/__dsh-voice/worklet.js');
         var i = 0;
         function next() {
-          if (i >= urls.length) return Promise.reject(new Error('worklet: no usable URL form (tried blob, data, server)'));
+          if (i >= urls.length) return Promise.reject(new Error('AudioWorklet не поддерживается'));
           var url = urls[i++];
           return ctxA.audioWorklet.addModule(url).catch(function (err) {
-            console.warn('[dsvm] worklet attempt failed (' + String(url).slice(0, 24) + '): ' + String(err && err.message || err));
+            console.warn('[dsvm] worklet attempt failed:', err && err.message || err);
             return next();
           });
         }
@@ -275,109 +501,201 @@ window.__ModuleLoader__.load({
         var problems = probe();
         if (problems.length) return Promise.resolve(false);
         if (mic.stream) return Promise.resolve(true);
+        var myGen = liveGen;
         return navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
           .then(function (stream) {
+            if (myGen !== liveGen || !store.get().liveActive || store.get().userMuted) {
+              stream.getTracks().forEach(function (t) { t.stop(); });
+              return false;
+            }
             var AC = globalThis.AudioContext || globalThis.webkitAudioContext;
             var ctxA;
             try { ctxA = new AC({ sampleRate: 16000 }); } catch (e) { ctxA = new AC(); }
             mic.stream = stream;
             mic.ctxA = ctxA;
             var src = ctxA.createMediaStreamSource(stream);
-            return ensureWorklet(ctxA)
-              .then(function () {
-                var node = new AudioWorkletNode(ctxA, 'dsvm-tap');
-                node.port.onmessage = function (ev) {
-                  var f32 = ev.data;
-                  // RMS level (throttled ~10/s)
-                  var now = Date.now();
-                  if (now - mic.lastLevelTs > 100) {
-                    mic.lastLevelTs = now;
-                    var sum = 0;
-                    for (var i = 0; i < f32.length; i += 8) sum += f32[i] * f32[i];
-                    store.set({ level: Math.min(1, Math.sqrt(sum / (f32.length / 8)) * 4) });
-                  }
-                  if (mic.suppress) return; // our own TTS replies play now: never feed the speakers back into STT
-                  if (!(net.ws && net.ws.readyState === 1)) return;
-                  var targetRate = 16000;
-                  var pcm = f32;
-                  if (ctxA.sampleRate !== targetRate) {
-                    // linear resample
-                    var ratio = ctxA.sampleRate / targetRate;
-                    var n = Math.floor(f32.length / ratio);
-                    pcm = new Float32Array(n);
-                    for (var j = 0; j < n; j++) pcm[j] = f32[Math.floor(j * ratio)];
-                  }
-                  try { net.ws.send(floatToInt16(pcm).buffer); } catch (e) {}
-                };
-                src.connect(node);
-                node.connect(ctxA.destination); // keep graph live; volume managed via gain 0
-                try { node.disconnect(); } catch (e2) {} // silent tap: no monitoring needed
-                mic.node = node;
-                return true;
-              });
+            try {
+              var analyser = ctxA.createAnalyser();
+              analyser.fftSize = 64;
+              analyser.smoothingTimeConstant = 0.72;
+              src.connect(analyser);
+              mic.analyser = analyser;
+              mic.freqBuf = new Uint8Array(analyser.frequencyBinCount);
+            } catch (e) { mic.analyser = null; }
+            return ensureWorklet(ctxA).then(function () {
+              if (myGen !== liveGen || !mic.stream) return false;
+              var node = new AudioWorkletNode(ctxA, 'dsvm-tap');
+              node.port.onmessage = function (ev) {
+                var f32 = ev.data;
+                var now = Date.now();
+                if (now - mic.lastLevelTs > 60) {
+                  mic.lastLevelTs = now;
+                  var sum = 0;
+                  for (var i = 0; i < f32.length; i += 8) sum += f32[i] * f32[i];
+                  store.set({ level: Math.min(1, Math.sqrt(sum / (f32.length / 8)) * 4.2) });
+                }
+                if (mic.suppress || store.get().userMuted) return; // never echo TTS back into STT
+                if (!(net.ws && net.ws.readyState === 1)) return;
+                var targetRate = 16000;
+                var pcm = f32;
+                if (ctxA.sampleRate !== targetRate) {
+                  var ratio = ctxA.sampleRate / targetRate;
+                  var n = Math.floor(f32.length / ratio);
+                  pcm = new Float32Array(n);
+                  for (var j = 0; j < n; j++) pcm[j] = f32[Math.floor(j * ratio)];
+                }
+                try { net.ws.send(floatToInt16(pcm).buffer); } catch (e) {}
+              };
+              src.connect(node);
+              node.connect(ctxA.destination);
+              try { node.disconnect(); } catch (e2) {} // silent tap
+              mic.node = node;
+              return true;
+            });
           }).catch(function (err) {
             console.error('[dsvm] mic failed:', err && err.message);
-            store.set({ unsupported: 'mic failed: ' + String(err && err.message || err) });
+            store.set({ errorText: 'Нет доступа к микрофону: ' + String(err && err.message || err) });
             stopMic();
             return false;
           });
       }
       function stopMic() {
+        mic.analyser = null;
+        mic.freqBuf = null;
         if (mic.node) { try { mic.node.port.onmessage = null; mic.node.disconnect(); } catch (e) {} mic.node = null; }
         if (mic.ctxA) { try { mic.ctxA.close(); } catch (e) {} mic.ctxA = null; }
         if (mic.stream) { mic.stream.getTracks().forEach(function (t) { t.stop(); }); mic.stream = null; }
         store.set({ level: 0 });
       }
-      var pttArmed = false;
-      function pttDown() {
-        if (store.get().phase === 'disconnected') return;
-        pttArmed = true;
-        store.set({ phase: 'listening', partial: '', unsupported: '' });
-        wsReady().then(function (okWs) {
-          if (!pttArmed) return;
-          if (!okWs) { store.set({ phase: 'ready', unsupported: 'Voice link unavailable' }); return; }
+
+      /* ============ live call lifecycle (Antigravity one-click UX) ============ */
+      function startLive(sessionId) {
+        seedPlayCtx(); // real user gesture: unlock AudioContext for TTS playback
+        if (sessionId) store.set({ activeSessionId: sessionId });
+        var problems = probe();
+        if (problems.length) return;
+        var myGen = ++liveGen;
+        markLocal({
+          liveActive: true,
+          userMuted: false,
+          phase: 'connecting',
+          partial: '',
+          speakingText: '',
+          speakProgress: 0,
+          errorText: '',
+        });
+        ensureWaveformLoop();
+        var prep = (store.get().powered && store.get().helperReady)
+          ? Promise.resolve(true)
+          : powerOn();
+        prep.then(function (okHelper) {
+          if (myGen !== liveGen) return false;
+          if (!okHelper) {
+            markLocal({ liveActive: false, phase: 'disconnected', errorText: 'Голосовой модуль не запустился. Проверьте ключ API.' });
+            return false;
+          }
+          return wsReady(5000);
+        }).then(function (okWs) {
+          if (myGen !== liveGen || okWs === false) return false;
+          if (!okWs) {
+            markLocal({ liveActive: false, phase: 'ready', errorText: 'Не удалось подключиться к голосовому каналу.' });
+            return false;
+          }
           return startMic();
         }).then(function (okMic) {
-          if (!pttArmed) return;
-          if (!okMic) return; // startMic already set the error state
-          try { wsSend({ type: 'listen.start', commit: 'vad' }); }
-          catch (e) { store.set({ unsupported: 'send failed: ' + String(e && e.message || e) }); }
+          if (myGen !== liveGen || okMic === false) return;
+          if (!okMic) {
+            markLocal({ liveActive: false, phase: 'ready' });
+            return;
+          }
+          startCallTimer();
+          var targetSid = store.get().activeSessionId || '';
+          rpc('voice.listen.start', { mode: 'live', commit: 'vad', sessionId: targetSid }).then(function (res) {
+            if (myGen !== liveGen) return;
+            if (!res || !res.ok) {
+              var errMsg = (res && res.error && res.error.message) || 'Не удалось начать прослушивание';
+              stopMic();
+              stopCallTimer();
+              markLocal({ liveActive: false, phase: 'ready', errorText: errMsg });
+              return;
+            }
+            markLocal({ phase: 'listening', partial: '', errorText: '' });
+            refreshThreads();
+          });
         });
       }
-      function pttUp() {
-        pttArmed = false;
-        if (store.get().phase === 'disconnected') return;
-        wsSend({ type: 'listen.stop' });
+      function endLiveLocal() {
+        liveGen++;
+        stopCallTimer();
         stopMic();
+        resetPlayback();
+        speakSync.active = false;
+        speakSync.duration = 0;
+        markLocal({
+          liveActive: false,
+          userMuted: false,
+          partial: '',
+          speakingText: '',
+          speakProgress: 0,
+          phase: store.get().helperReady ? 'ready' : 'disconnected',
+        });
       }
-      // Ambient mode (permanent): one press toggles listening on/off.
-      function pttToggle() {
-        if (store.get().phase === 'disconnected') return;
-        seedPlayCtx(); // user gesture: unblock the playback context for TTS
-        if (store.get().phase === 'listening') pttUp();
-        else {
-          store.set({ phase: 'listening', partial: '' }); // optimistic: instant pill feedback
-          pttDown();
+      function stopLive() {
+        endLiveLocal();
+        rpc('voice.call.stop');
+      }
+      function toggleLive(sessionId) {
+        if (store.get().liveActive) stopLive();
+        else startLive(sessionId);
+      }
+      function toggleUserMute() {
+        var st = store.get();
+        if (!st.liveActive) return;
+        seedPlayCtx();
+        if (!st.userMuted) {
+          store.set({ userMuted: true, level: 0 });
+          stopMic();
+          if (st.phase === 'listening') markLocal({ phase: 'ready' });
+        } else {
+          store.set({ userMuted: false });
+          if (play.activeCount <= 0) {
+            markLocal({ phase: 'listening' });
+            startMic();
+          }
         }
       }
+      function interruptSpeech() {
+        seedPlayCtx();
+        bargeIn();
+        rpc('voice.error.clear');
+        resumeListeningAfterSpeech();
+      }
+      function dismissError() {
+        store.set({ errorText: '' });
+        rpc('voice.error.clear');
+      }
 
-      /* ============ playback engine ============ */
-      var play = { ctxP: null, utts: {}, activeCount: 0 }; // id -> {chunks:[], sources:[], nextAt}
+      /* ============ playback engine + AnalyserNode + word sync ============ */
+      var play = { ctxP: null, analyser: null, freqBuf: null, utts: {}, activeCount: 0 };
       function ensurePlayCtx() {
         if (!play.ctxP) {
           var AC = globalThis.AudioContext || globalThis.webkitAudioContext;
           if (!AC) return null;
-          try { play.ctxP = new AC(); } catch (e) { play.ctxP = null; }
+          try {
+            play.ctxP = new AC();
+            var analyser = play.ctxP.createAnalyser();
+            analyser.fftSize = 64;
+            analyser.smoothingTimeConstant = 0.72;
+            analyser.connect(play.ctxP.destination);
+            play.analyser = analyser;
+            play.freqBuf = new Uint8Array(analyser.frequencyBinCount);
+          } catch (e) { play.ctxP = null; play.analyser = null; }
         }
         if (play.ctxP && play.ctxP.state === 'suspended') {
           try { var p = play.ctxP.resume(); if (p && typeof p.catch === 'function') p.catch(function () {}); } catch (e) {}
         }
         return play.ctxP;
       }
-      // Seed/resume the playback context inside REAL user gestures: Firefox
-      // (and Chrome) only start AudioContexts created/resumed within one, and
-      // TTS chunks arrive seconds later over the WS, outside any gesture —
-      // without this nothing is ever audible.
       function seedPlayCtx() { ensurePlayCtx(); }
       function b64ToBytes(b64) {
         var bin = atob(b64);
@@ -386,7 +704,6 @@ window.__ModuleLoader__.load({
         return out;
       }
       function bargeIn() {
-        // user started talking while we speak: cancel TTS + drop queued audio
         wsSend({ type: 'tts.cancel' });
         Object.keys(play.utts).forEach(function (id) { cancelPlayback(id); });
       }
@@ -395,7 +712,10 @@ window.__ModuleLoader__.load({
         if (!u) return;
         if (play.activeCount > 0) play.activeCount--;
         delete play.utts[id];
-        if (play.activeCount <= 0) mic.suppress = false;
+        if (play.activeCount <= 0) {
+          mic.suppress = false;
+          resumeListeningAfterSpeech();
+        }
       }
       function cancelPlayback(id) {
         var u = play.utts[id];
@@ -407,6 +727,8 @@ window.__ModuleLoader__.load({
         Object.keys(play.utts).forEach(function (id) { cancelPlayback(id); });
         play.activeCount = 0;
         mic.suppress = false;
+        speakSync.active = false;
+        speakSync.duration = 0;
       }
       function playChunk(id, b64, done) {
         if (!b64 && !done) return;
@@ -418,135 +740,491 @@ window.__ModuleLoader__.load({
         }
         if (b64) u.chunks.push(b64);
         if (!done) return;
-        // utterance complete: decode all chunks then play gaplessly
         var ctxP = ensurePlayCtx();
-        if (!ctxP) { cancelPlayback(id); return; } // no audio API: drop silently
+        if (!ctxP) { cancelPlayback(id); return; }
         var buffers = [];
         var chain = Promise.resolve();
         u.chunks.forEach(function (b) {
           chain = chain.then(function () {
             return ctxP.decodeAudioData(b64ToBytes(b).buffer.slice(0));
-          }).then(function (buf) { buffers.push(buf); }).catch(function (e) {});
+          }).then(function (buf) { buffers.push(buf); }).catch(function () {});
         });
         chain.then(function () {
-          if (play.utts[id] !== u) return; // canceled while decodeAudioData was pending
-          var at = Math.max(ctxP.currentTime + 0.02, u.nextAt || 0);
+          if (play.utts[id] !== u) return;
+          if (buffers.length === 0) {
+            finishPlayback(id);
+            store.set({ phase: store.get().liveActive ? 'listening' : 'ready', speakingText: '', speakProgress: 0 });
+            return;
+          }
+          var totalDur = 0;
+          for (var d = 0; d < buffers.length; d++) totalDur += buffers[d].duration;
+          var startAt = Math.max(ctxP.currentTime + 0.02, u.nextAt || 0);
+          speakSync.active = true;
+          speakSync.ctxStart = startAt;
+          speakSync.duration = totalDur;
+          var dest = play.analyser || ctxP.destination;
+          var at = startAt;
           buffers.forEach(function (buf, i) {
             var src = ctxP.createBufferSource();
             src.buffer = buf;
-            src.connect(ctxP.destination);
+            src.connect(dest);
             src.start(at);
             u.sources.push(src);
-            if (i === buffers.length - 1) src.onended = function () { // mic reopens when the LAST buffer finishes
+            if (i === buffers.length - 1) src.onended = function () {
               finishPlayback(id);
             };
             at += buf.duration;
           });
           u.nextAt = at;
-          if (buffers.length === 0) { // nothing was decoded: release immediately
-            finishPlayback(id);
-            store.set({ phase: 'ready', speakingText: '' });
-          }
+          ensureWaveformLoop();
         });
       }
-      /* ============ React components ============ */
+
+      /* ============ smooth 60fps waveform + word-sync loop ============ */
+      var WAVE_COUNT = 20;
+      var MINI_COUNT = 4;
+      function ensureWaveformLoop() {
+        if (animRaf || typeof requestAnimationFrame !== 'function') return;
+        var lastWordTick = 0;
+        function tick(ts) {
+          var st = store.get();
+          var active = st.liveActive || st.phase === 'speaking' || st.phase === 'listening' || st.phase === 'connecting' || st.phase === 'thinking';
+          if (!active) { animRaf = 0; return; }
+          wavePhase += 0.09;
+          var useMic = st.phase === 'listening' && !st.userMuted && mic.analyser && mic.freqBuf;
+          var usePlay = st.phase === 'speaking' && play.analyser && play.freqBuf;
+          var bins = null;
+          if (usePlay) { play.analyser.getByteFrequencyData(play.freqBuf); bins = play.freqBuf; }
+          else if (useMic) { mic.analyser.getByteFrequencyData(mic.freqBuf); bins = mic.freqBuf; }
+
+          for (var i = 0; i < waveBarsRef.length; i++) {
+            var node = waveBarsRef[i];
+            if (!node) continue;
+            var centerDist = Math.abs(i - (WAVE_COUNT - 1) / 2) / ((WAVE_COUNT - 1) / 2);
+            var env = Math.max(0.28, 1 - centerDist * 0.72);
+            var h = 3;
+            if (st.userMuted && st.phase !== 'speaking') {
+              h = 3;
+            } else if (bins) {
+              var bi = Math.min(bins.length - 1, Math.floor(centerDist * (bins.length * 0.6)));
+              var energy = bins[bi] / 255;
+              h = 3 + Math.round(energy * 21 * env + (energy > 0.05 ? Math.sin(wavePhase + i * 0.6) * 2 : 0));
+            } else if (st.phase === 'connecting' || st.phase === 'thinking') {
+              h = 4 + Math.round((Math.sin(wavePhase * 1.15 - i * 0.42) * 0.5 + 0.5) * 10 * env);
+            } else if (st.phase === 'listening') {
+              var lvl = Math.max(0.08, st.level);
+              h = 3 + Math.round((Math.sin(wavePhase * 1.2 + i * 0.55) * 0.5 + 0.5) * 16 * lvl * env);
+            } else {
+              h = 3;
+            }
+            node.style.height = Math.max(3, Math.min(26, h)) + 'px';
+          }
+
+          for (var m = 0; m < miniWaveBarsRef.length; m++) {
+            var mn = miniWaveBarsRef[m];
+            if (!mn) continue;
+            var mh = 4;
+            if (bins) {
+              var mbi = Math.min(bins.length - 1, m * 2 + 1);
+              mh = 4 + Math.round((bins[mbi] / 255) * 11);
+            } else {
+              mh = 4 + Math.round((Math.sin(wavePhase * 1.3 + m * 1.1) * 0.5 + 0.5) * 8);
+            }
+            mn.style.height = Math.max(4, Math.min(16, mh)) + 'px';
+          }
+
+          // Update word-by-word highlight progress (~20Hz) synced to AudioContext.
+          if (st.phase === 'speaking' && speakSync.active && speakSync.duration > 0 && play.ctxP && ts - lastWordTick > 50) {
+            lastWordTick = ts;
+            var elapsed = Math.max(0, play.ctxP.currentTime - speakSync.ctxStart);
+            var prog = Math.min(1, elapsed / speakSync.duration);
+            if (Math.abs(prog - st.speakProgress) > 0.01) {
+              store.set({ speakProgress: prog });
+            }
+          }
+          animRaf = requestAnimationFrame(tick);
+        }
+        animRaf = requestAnimationFrame(tick);
+      }
+
+      /* ============ React hook + helpers ============ */
       function useStore() {
-        var snap = React.useState(store.get())[0];
-        React.useEffect(function () { return subscribe(function () { snap.n = (snap.n || 0) + 1; }); }, []);
-        var force = React.useState(0)[1];
-        React.useEffect(function () { return subscribe(function () { force(function (n) { return n + 1; }); }); }, []);
+        var tick = React.useState(0)[1];
+        React.useEffect(function () {
+          return subscribe(function () { tick(function (n) { return n + 1; }); });
+        }, []);
         return store.get();
       }
-      var PHASE_COLOR = {
-        disconnected: 'var(--dsvm-off, #555)',
-        ready: 'var(--dsvm-ready, #8a8f98)',
-        listening: 'var(--dsvm-listen, #34c759)',
-        thinking: 'var(--dsvm-think, #f5a623)',
-        speaking: 'var(--dsvm-speak, #3b82f6)',
+      function el(type, props) {
+        var kids = Array.prototype.slice.call(arguments, 2);
+        return React.createElement.apply(React, [type, props || null].concat(kids));
+      }
+
+      /* ============ crisp inline SVG icons ============ */
+      function svg(viewBox, size, kids, extraClass) {
+        return el('svg', {
+          viewBox: viewBox || '0 0 16 16',
+          width: size || 16,
+          height: size || 16,
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.6,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          className: extraClass || undefined,
+          'aria-hidden': 'true',
+        }, kids);
+      }
+      function IconWave(size) {
+        return svg('0 0 16 16', size || 16, [
+          el('path', { key: '1', d: 'M2 6.5v3' }),
+          el('path', { key: '2', d: 'M5 4v8' }),
+          el('path', { key: '3', d: 'M8 2.2v11.6' }),
+          el('path', { key: '4', d: 'M11 4.5v7' }),
+          el('path', { key: '5', d: 'M14 6.5v3' }),
+        ]);
+      }
+      function IconMic(size) {
+        return svg('0 0 16 16', size || 15, [
+          el('rect', { key: '1', x: 5.5, y: 2, width: 5, height: 8, rx: 2.5 }),
+          el('path', { key: '2', d: 'M3.2 7.8a4.8 4.8 0 0 0 9.6 0' }),
+          el('path', { key: '3', d: 'M8 12.6V14.5' }),
+        ]);
+      }
+      function IconMicOff(size) {
+        return svg('0 0 16 16', size || 15, [
+          el('path', { key: '1', d: 'M10.5 7.5V4.5a2.5 2.5 0 0 0-4.7-1.2' }),
+          el('path', { key: '2', d: 'M5.5 6.8V7.5a2.5 2.5 0 0 0 4.3 1.7' }),
+          el('path', { key: '3', d: 'M3.2 7.8a4.8 4.8 0 0 0 7.7 3.8' }),
+          el('path', { key: '4', d: 'M12.8 7.8a4.7 4.7 0 0 1-.6 2.3' }),
+          el('path', { key: '5', d: 'M8 12.6V14.5' }),
+          el('path', { key: '6', d: 'M2.2 2.2l11.6 11.6' }),
+        ]);
+      }
+      function IconStop(size) {
+        return el('svg', {
+          viewBox: '0 0 16 16', width: size || 14, height: size || 14, fill: 'currentColor', 'aria-hidden': 'true',
+        }, el('rect', { x: 4, y: 4, width: 8, height: 8, rx: 1.8 }));
+      }
+      function IconClose(size) {
+        return svg('0 0 16 16', size || 14, [
+          el('path', { key: '1', d: 'M4 4l8 8' }),
+          el('path', { key: '2', d: 'M12 4l-8 8' }),
+        ]);
+      }
+      function IconHistory(size) {
+        return svg('0 0 16 16', size || 14, [
+          el('path', { key: '1', d: 'M3 4.5h10' }),
+          el('path', { key: '2', d: 'M3 8h7' }),
+          el('path', { key: '3', d: 'M3 11.5h5' }),
+        ]);
+      }
+      function IconSkip(size) {
+        return svg('0 0 16 16', size || 14, [
+          el('path', { key: '1', d: 'M3.5 3.8l6 4.2-6 4.2z', fill: 'currentColor', stroke: 'none' }),
+          el('path', { key: '2', d: 'M12 3.8v8.4' }),
+        ]);
+      }
+      function IconSpinner(size) {
+        return el('svg', {
+          viewBox: '0 0 16 16', width: size || 16, height: size || 16, fill: 'none', className: 'dsvm-spin', 'aria-hidden': 'true',
+        }, [
+          el('circle', { key: 'bg', cx: 8, cy: 8, r: 6, stroke: 'currentColor', strokeOpacity: 0.25, strokeWidth: 1.8 }),
+          el('path', { key: 'arc', d: 'M8 2a6 6 0 0 1 6 6', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' }),
+        ]);
+      }
+
+      /* ============ phase metadata ============ */
+      var PHASE_LABEL = {
+        disconnected: 'Выключено',
+        ready: 'Готово',
+        connecting: 'Подключение…',
+        listening: 'Слушаю…',
+        thinking: 'Думаю…',
+        speaking: 'Говорю…',
       };
-      function el(type, props) { var kids = Array.prototype.slice.call(arguments, 2); return React.createElement.apply(React, [type, props || null].concat(kids)); }
+      function phaseKeyOf(s) {
+        if (s.errorText && !s.liveActive) return 'error';
+        if (s.liveActive && s.userMuted && s.phase !== 'speaking') return 'muted';
+        return s.phase || 'disconnected';
+      }
+      function phaseLabelOf(s) {
+        if (s.errorText && !s.liveActive) return 'Ошибка';
+        if (s.liveActive && s.userMuted && s.phase !== 'speaking') return 'Микрофон выкл.';
+        return PHASE_LABEL[s.phase] || s.phase;
+      }
 
-      function LevelBars(props) {
-        var s = props.s;
-        if (s.phase !== 'listening') return null;
+      /* ============ word-by-word Antigravity caption renderer ============ */
+      function SpokenCaption(props) {
+        var text = props.text || '';
+        var progress = props.progress || 0;
+        if (!text) return el('div', { className: 'dsvm-caption dsvm-caption-muted' }, 'Воспроизвожу ответ…');
+        var words = text.split(/\s+/).filter(Boolean);
+        var activeIdx = progress <= 0 ? 0 : Math.min(words.length - 1, Math.floor(progress * words.length));
+        return el('div', { className: 'dsvm-caption dsvm-caption-speak' },
+          words.map(function (w, i) {
+            var cls = i < activeIdx ? 'dsvm-word dsvm-word-done' : (i === activeIdx ? 'dsvm-word dsvm-word-now' : 'dsvm-word dsvm-word-next');
+            return el('span', { key: i, className: cls }, w + (i < words.length - 1 ? ' ' : ''));
+          })
+        );
+      }
+
+      /* ============ LiveVoiceDock (directly above DSH composer card) ============ */
+      function LiveVoiceDock(props) {
+        var s = useStore();
+        var sessionId = props && props.sessionId ? String(props.sessionId) : '';
+        React.useEffect(function () {
+          store.set({ dockCount: store.get().dockCount + 1 });
+          if (sessionId) bindActiveSession(sessionId);
+          return function () {
+            store.set({ dockCount: Math.max(0, store.get().dockCount - 1) });
+          };
+        }, [sessionId]);
+        React.useEffect(function () {
+          if (s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.phase === 'thinking') {
+            ensureWaveformLoop();
+          }
+        }, [s.liveActive, s.phase]);
+
+        var visible = s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.drawerOpen || !!s.errorText;
+        if (!visible) return null;
+
+        var pk = phaseKeyOf(s);
+        var label = phaseLabelOf(s);
+
         var bars = [];
-        for (var i = 0; i < 4; i++) {
-          var h = 3 + Math.round(Math.min(1, Math.max(0, s.level * 4 - i)) * 9);
-          bars.push(el('span', { key: i, className: 'dsvm-bar', style: { height: h + 'px' } }));
+        for (var i = 0; i < WAVE_COUNT; i++) {
+          (function (idx) {
+            bars.push(el('span', {
+              key: idx,
+              className: 'dsvm-wbar',
+              ref: function (n) { waveBarsRef[idx] = n; },
+            }));
+          })(i);
         }
-        return el('span', { className: 'dsvm-bars' }, bars);
-      }
 
-      function Pill(props) {
-        var s = useStore();
-        var dot = el('span', { className: 'dsvm-dot ' + (s.phase === 'listening' ? 'dsvm-pulse' : ''), style: { background: PHASE_COLOR[s.phase] || '#888' } });
-        var snippet = s.unsupported ? '⚠ ' + s.unsupported : (s.partial || s.lastCommitted || (s.phase === 'disconnected' ? 'Voice is off' : s.phase + '·v15'));
-        var inner = [
-          dot,
-          s.phase === 'listening' ? el(LevelBars, { key: 'bars', s: s }) : null,
-          el('span', { key: 'txt', className: 'dsvm-snippet' }, snippet),
-        ];
-        if (!s.expanded) {
-          return el('div', { className: 'dsvm-pill', onClick: function () { store.set({ expanded: true }); refreshThreads(); } }, inner);
+        // Caption line under the waveform strip
+        var captionNode = null;
+        if (s.phase === 'speaking') {
+          captionNode = el(SpokenCaption, { text: s.speakingText, progress: s.speakProgress });
+        } else if (s.phase === 'thinking') {
+          captionNode = el('div', { className: 'dsvm-caption dsvm-caption-think' },
+            s.lastCommitted ? el('span', { className: 'dsvm-committed' }, s.lastCommitted) : null,
+            el('span', { className: 'dsvm-shimmer' }, 'Формулирую ответ…')
+          );
+        } else if (s.liveActive && s.userMuted) {
+          captionNode = el('div', { className: 'dsvm-caption dsvm-caption-muted' }, 'Микрофон на паузе — нажмите на иконку, чтобы продолжить.');
+        } else if (s.phase === 'connecting') {
+          captionNode = el('div', { className: 'dsvm-caption dsvm-caption-muted' }, 'Подключаю Gemini Live и микрофон…');
+        } else if (s.liveActive) {
+          captionNode = s.partial
+            ? el('div', { className: 'dsvm-caption dsvm-caption-live' },
+                s.partial,
+                el('span', { className: 'dsvm-caret' }))
+            : el('div', { className: 'dsvm-caption dsvm-caption-muted' },
+                s.lastCommitted ? el('span', { className: 'dsvm-last-dim' }, 'Вы: ' + s.lastCommitted + ' · ') : null,
+                'Говорите — я слушаю…');
         }
-        var threadCards = s.threads.slice(0, 8).map(function (t) {
-          return el('div', { key: t.id, className: 'dsvm-thread' },
-            el('span', { className: 'dsvm-thread-title' }, t.title || t.id),
-            el('span', { className: 'dsvm-chip dsvm-chip-' + t.status }, String(t.status || '?')),
-            el('button', {
-              className: 'dsvm-btn',
-              title: 'Interrupt this thread',
-              onClick: function () { rpc('voice.thread.interrupt', { id: t.id }); },
-            }, '■'));
-        });
-        var captions = s.captions.slice(-30).map(function (c, i) {
-          return el('div', { key: i, className: 'dsvm-cap dsvm-cap-' + c.level }, String(c.text || ''));
-        });
-        return el('div', { className: 'dsvm-panel' },
-          el('div', { className: 'dsvm-panel-head' },
-            el('strong', null, 'Voice'),
-            el('button', { className: 'dsvm-btn', onClick: function () { store.set({ expanded: false }); } }, '×')),
-          el('div', { className: 'dsvm-threads' }, threadCards.length ? threadCards : el('div', { className: 'dsvm-empty' }, 'No threads yet')),
-          el('div', { className: 'dsvm-caps' }, captions),
-          el('div', { className: 'dsvm-row' },
-            el('button', {
-              className: 'dsvm-btn dsvm-ptt' + (s.phase === 'disconnected' ? ' dsvm-disabled' : '') + (s.phase === 'listening' ? ' dsvm-live' : ''),
-              disabled: s.phase === 'disconnected',
-              title: s.phase === 'disconnected' ? 'Voice is off' : (s.phase === 'listening' ? 'Stop listening' : 'Ambient listen (click to toggle)'),
-              onClick: function () { pttToggle(); },
-            }, s.phase === 'listening' ? '⏹ Stop listening' : '🎙 Ambient listen'),
-            el('button', {
-              className: 'dsvm-btn',
-              onClick: function () { (s.powered ? powerOff() : powerOn()); },
-            }, s.powered ? 'Power off' : 'Power on')),
-          s.unsupported ? el('div', { className: 'dsvm-warn' }, s.unsupported) : null);
+
+        var drawerNode = null;
+        if (s.drawerOpen) {
+          var capRows = s.captions.slice(-20).map(function (c, i) {
+            var roleLabel = c.level === 'transcript' ? 'Вы' : (c.level === 'tts' ? 'ИИ' : (c.level === 'error' ? 'Ошибка' : 'Статус'));
+            return el('div', { key: i, className: 'dsvm-hist-row dsvm-hist-' + c.level },
+              el('span', { className: 'dsvm-hist-role' }, roleLabel),
+              el('span', { className: 'dsvm-hist-text' }, String(c.text || ''))
+            );
+          });
+          var threadRows = s.threads.slice(0, 6).map(function (t) {
+            return el('div', { key: t.id, className: 'dsvm-thread-row' },
+              el('span', { className: 'dsvm-thread-title' }, t.title || t.id),
+              el('span', { className: 'dsvm-thread-badge' }, String(t.status || '?')),
+              el('button', {
+                type: 'button',
+                className: 'dsvm-icon-btn dsvm-icon-btn-sm',
+                title: 'Остановить тред',
+                onClick: function () { rpc('voice.thread.interrupt', { id: t.id }); },
+              }, IconStop(11))
+            );
+          });
+          drawerNode = el('div', { className: 'dsvm-drawer' },
+            el('div', { className: 'dsvm-drawer-section' },
+              el('div', { className: 'dsvm-drawer-label' }, 'История диалога'),
+              capRows.length ? el('div', { className: 'dsvm-hist-list' }, capRows) : el('div', { className: 'dsvm-drawer-empty' }, 'Пока пусто')
+            ),
+            threadRows.length ? el('div', { className: 'dsvm-drawer-section' },
+              el('div', { className: 'dsvm-drawer-label' }, 'Активные треды'),
+              threadRows
+            ) : null,
+            el('div', { className: 'dsvm-drawer-footer' },
+              el('button', {
+                type: 'button',
+                className: 'dsvm-text-btn',
+                onClick: function () { s.powered ? powerOff() : powerOn(); },
+              }, s.powered ? 'Выключить голосовой движок' : 'Включить голосовой движок'),
+              s.hotkey ? el('span', { className: 'dsvm-hotkey-chip' }, s.hotkey) : null
+            )
+          );
+        }
+
+        return el('div', { className: 'dsvm-dock-wrap', 'data-dsvm-phase': pk },
+          el('div', { className: 'dsvm-dock-panel' },
+            el('div', { className: 'dsvm-dock-head' },
+              el('div', { className: 'dsvm-status-group' },
+                el('span', { className: 'dsvm-orb dsvm-orb-' + pk }),
+                el('span', { className: 'dsvm-status-label' }, label),
+                s.liveActive ? el('span', { className: 'dsvm-timer' }, formatDuration(s.callElapsedSec)) : null
+              ),
+              el('div', { className: 'dsvm-wave dsvm-wave-' + pk, 'aria-hidden': 'true' }, bars),
+              el('div', { className: 'dsvm-actions' },
+                s.phase === 'speaking' ? el('button', {
+                  type: 'button',
+                  className: 'dsvm-icon-btn dsvm-btn-interrupt',
+                  title: 'Перебить ответ',
+                  'aria-label': 'Перебить ответ',
+                  onClick: interruptSpeech,
+                }, IconSkip(14)) : null,
+                s.liveActive ? el('button', {
+                  type: 'button',
+                  className: 'dsvm-icon-btn' + (s.userMuted ? ' dsvm-icon-btn-muted' : ''),
+                  title: s.userMuted ? 'Включить микрофон' : 'Заглушить микрофон',
+                  'aria-label': s.userMuted ? 'Включить микрофон' : 'Заглушить микрофон',
+                  onClick: toggleUserMute,
+                }, s.userMuted ? IconMicOff(14) : IconMic(14)) : null,
+                el('button', {
+                  type: 'button',
+                  className: 'dsvm-icon-btn' + (s.drawerOpen ? ' dsvm-icon-btn-active' : ''),
+                  title: 'История и треды',
+                  'aria-label': 'История и треды',
+                  onClick: function () {
+                    var next = !store.get().drawerOpen;
+                    store.set({ drawerOpen: next });
+                    if (next) refreshThreads();
+                  },
+                }, IconHistory(14)),
+                s.liveActive ? el('button', {
+                  type: 'button',
+                  className: 'dsvm-icon-btn dsvm-btn-end',
+                  title: 'Завершить лайв-чат',
+                  'aria-label': 'Завершить лайв-чат',
+                  onClick: stopLive,
+                }, IconClose(14)) : el('button', {
+                  type: 'button',
+                  className: 'dsvm-icon-btn',
+                  title: 'Скрыть панель',
+                  'aria-label': 'Скрыть панель',
+                  onClick: function () { store.set({ drawerOpen: false, errorText: '' }); },
+                }, IconClose(14))
+              )
+            ),
+            captionNode,
+            s.errorText ? el('div', { className: 'dsvm-error-bar' },
+              el('span', { className: 'dsvm-error-text' }, s.errorText),
+              !s.liveActive ? el('button', {
+                type: 'button',
+                className: 'dsvm-text-btn',
+                onClick: function () { startLive(sessionId); },
+              }, 'Повторить') : null,
+              el('button', {
+                type: 'button',
+                className: 'dsvm-icon-btn dsvm-icon-btn-sm',
+                title: 'Закрыть',
+                onClick: dismissError,
+              }, IconClose(12))
+            ) : null,
+            drawerNode
+          )
+        );
       }
 
-      function Toggle(props) {
+      /* ============ Composer Live Call Button (conversation.input.right) ============ */
+      function LiveCallButton(props) {
         var s = useStore();
-        var off = s.phase === 'disconnected';
+        var sessionId = props && props.sessionId ? String(props.sessionId) : '';
+        React.useEffect(function () {
+          if (sessionId && s.liveActive) bindActiveSession(sessionId);
+        }, [sessionId, s.liveActive]);
+
+        var pk = phaseKeyOf(s);
+        var active = s.liveActive;
+        var tip = active
+          ? ('Завершить лайв-чат' + (s.hotkey ? ' (' + s.hotkey + ')' : ''))
+          : ('Начать голосовой лайв-чат' + (s.hotkey ? ' (' + s.hotkey + ')' : ''));
+
+        var content;
+        if (s.phase === 'connecting') {
+          content = IconSpinner(16);
+        } else if (active && s.userMuted && s.phase !== 'speaking') {
+          content = IconMicOff(15);
+        } else if (active) {
+          var mbars = [];
+          for (var i = 0; i < MINI_COUNT; i++) {
+            (function (idx) {
+              mbars.push(el('span', {
+                key: idx,
+                className: 'dsvm-mbar',
+                ref: function (n) { miniWaveBarsRef[idx] = n; },
+              }));
+            })(i);
+          }
+          content = el('span', { className: 'dsvm-mbars', 'aria-hidden': 'true' }, mbars);
+        } else {
+          content = IconWave(16);
+        }
+
         return el('button', {
-          className: 'dsvm-toggle' + (off ? ' dsvm-off' : ''),
-          title: off ? 'Turn voice on' : 'Turn voice off',
-          onClick: function () { (s.powered ? powerOff() : powerOn()); },
-        }, off ? '🔇' : '🎙');
+          type: 'button',
+          className: 'dsvm-call-btn' + (active ? ' dsvm-call-active dsvm-call-' + pk : '') + (s.phase === 'connecting' ? ' dsvm-call-connecting' : ''),
+          title: tip,
+          'aria-label': tip,
+          'aria-pressed': active ? 'true' : 'false',
+          onMouseDown: function (e) { e.preventDefault(); }, // keep composer focus stable
+          onClick: function () { toggleLive(sessionId); },
+        }, content);
       }
 
-      function PttButton(props) {
+      /* ============ Sidebar footer power button ============ */
+      function SidebarToggle() {
         var s = useStore();
-        var on = s.phase === 'listening';
+        var off = s.powered === false || (!s.powered && s.phase === 'disconnected');
         return el('button', {
-          className: 'dsvm-input-ptt' + (s.phase === 'disconnected' ? ' dsvm-disabled' : '') + (on ? ' dsvm-live' : ''),
-          title: on ? 'Stop listening' : (s.phase === 'disconnected' ? 'Voice is off' : 'Ambient listen: click to toggle'),
-          disabled: false,
-          onClick: function () { pttToggle(); },
-        }, on ? '⏹' : '🎙');
+          type: 'button',
+          className: 'dsvm-sidebar-btn' + (off ? ' dsvm-sidebar-off' : '') + (s.liveActive ? ' dsvm-sidebar-live' : ''),
+          title: off ? 'Включить голосовой движок' : 'Выключить голосовой движок',
+          'aria-label': off ? 'Включить голосовой движок' : 'Выключить голосовой движок',
+          onClick: function () { s.powered ? powerOff() : powerOn(); },
+        },
+          el('span', { className: 'dsvm-sidebar-icon' }, off ? IconMicOff(15) : IconMic(15)),
+          s.liveActive ? el('span', { className: 'dsvm-sidebar-dot' }) : null
+        );
+      }
+
+      /* ============ Off-chat fallback pill (ONLY when dock is not mounted) ============ */
+      function FallbackPill() {
+        var s = useStore();
+        if (s.dockCount > 0) return null;
+        if (!s.liveActive && !s.errorText) return null;
+        var pk = phaseKeyOf(s);
+        return el('div', { className: 'dsvm-float-pill', 'data-dsvm-phase': pk },
+          el('span', { className: 'dsvm-orb dsvm-orb-' + pk }),
+          el('span', { className: 'dsvm-float-label' }, s.errorText ? s.errorText : (phaseLabelOf(s) + (s.liveActive ? ' · ' + formatDuration(s.callElapsedSec) : ''))),
+          s.liveActive ? el('button', {
+            type: 'button',
+            className: 'dsvm-icon-btn dsvm-btn-end',
+            title: 'Завершить лайв-чат',
+            onClick: stopLive,
+          }, IconClose(12)) : el('button', {
+            type: 'button',
+            className: 'dsvm-icon-btn',
+            title: 'Закрыть',
+            onClick: dismissError,
+          }, IconClose(12))
+        );
       }
 
       /* ============ hotkey ============ */
-      var hk = { listeners: null, lastTap: 0 };
+      var hk = { listeners: null, installedCombo: '' };
       function parseCombo(combo, e) {
-        // 'Alt+Shift+V' style — match modifiers + e.code
         var parts = String(combo || '').split('+').map(function (x) { return x.trim().toLowerCase(); }).filter(Boolean);
         if (!parts.length) return false;
         var needAlt = parts.indexOf('alt') >= 0, needCtrl = parts.indexOf('ctrl') >= 0 || parts.indexOf('control') >= 0;
@@ -559,87 +1237,199 @@ window.__ModuleLoader__.load({
       }
       function installHotkey() {
         var combo = store.get().hotkey;
-        if (!combo || !document || typeof document.addEventListener !== 'function') return;
+        if (combo === hk.installedCombo) return;
         uninstallHotkey();
+        if (!combo || !document || typeof document.addEventListener !== 'function') return;
         var onKey = function (e) {
           if (!parseCombo(combo, e)) return;
           e.preventDefault();
           if (e.repeat) return;
-          // Ambient mode (permanent): one press toggles listening on/off.
-          // (Double-tap power toggle REMOVED — it silently power-cycled sessions.)
-          pttToggle();
+          toggleLive(store.get().activeSessionId);
         };
         document.addEventListener('keydown', onKey);
-        hk.listeners = { down: onKey, up: null };
+        hk.listeners = { down: onKey };
+        hk.installedCombo = combo;
       }
       function uninstallHotkey() {
         if (hk.listeners && document) {
           document.removeEventListener('keydown', hk.listeners.down);
-          if (hk.listeners.up) document.removeEventListener('keyup', hk.listeners.up);
         }
         hk.listeners = null;
+        hk.installedCombo = '';
       }
 
-      /* ============ styles ============ */
-      function dsvmInsertCss(cssText) {
+      /* ============ DSH-native stylesheet (light & dark tokens) ============ */
+      function insertCss(cssText) {
         if (typeof document === 'undefined') return;
-        if (document.querySelector('style[data-dsvm]')) return;
+        var prev = document.querySelector('style[data-dsvm]');
+        if (prev) prev.remove();
         var tag = document.createElement('style');
         tag.setAttribute('data-dsvm', '1');
         tag.textContent = cssText;
         document.head.appendChild(tag);
       }
-      dsvmInsertCss([
-        '.dsvm-pill,.dsvm-panel,.dsvm-toggle,.dsvm-input-ptt{font:inherit;box-sizing:border-box;}',
-        '.dsvm-pill{position:fixed;right:16px;bottom:16px;z-index:9999;display:flex;align-items:center;gap:8px;',
-        ' padding:6px 12px;border-radius:999px;background:var(--dsvm-bg,#1f2127);color:var(--dsvm-fg,#e8eaed);',
-        ' box-shadow:0 4px 16px rgba(0,0,0,.25);cursor:pointer;max-width:340px;user-select:none;}',
-        '.dsvm-dot{width:10px;height:10px;border-radius:50%;flex:none;display:inline-block;}',
-        '.dsvm-pulse{animation:dsvmPulse 1.1s ease-in-out infinite;}',
-        '@keyframes dsvmPulse{0%,100%{opacity:1}50%{opacity:.35}}',
-        '@media (prefers-reduced-motion: reduce){.dsvm-pulse{animation:none}}',
-        '.dsvm-bars{display:inline-flex;align-items:flex-end;gap:2px;height:12px;}',
-        '.dsvm-bar{width:3px;background:currentColor;border-radius:1px;display:inline-block;}',
-        '.dsvm-snippet{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;opacity:.9;}',
-        '.dsvm-panel{position:fixed;right:16px;bottom:56px;z-index:10000;width:320px;max-height:60vh;overflow:auto;',
-        ' background:var(--dsvm-bg,#1f2127);color:var(--dsvm-fg,#e8eaed);border-radius:12px;padding:12px;',
-        ' box-shadow:0 8px 28px rgba(0,0,0,.35);display:flex;flex-direction:column;gap:8px;font-size:13px;}',
-        '.dsvm-panel-head{display:flex;justify-content:space-between;align-items:center;}',
-        '.dsvm-thread{display:flex;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid rgba(128,128,128,.15);}',
-        '.dsvm-thread-title{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-        '.dsvm-chip{font-size:10px;padding:1px 6px;border-radius:8px;background:rgba(128,128,128,.25);text-transform:uppercase;}',
-        '.dsvm-btn{background:rgba(128,128,128,.18);color:inherit;border:0;border-radius:8px;padding:4px 10px;cursor:pointer;font-size:12px;}',
-        '.dsvm-btn:hover{background:rgba(128,128,128,.32);}',
-        '.dsvm-disabled{opacity:.45;cursor:not-allowed!important;}',
-        '.dsvm-empty{opacity:.6;padding:6px 0;}',
-        '.dsvm-caps{max-height:140px;overflow:auto;display:flex;flex-direction:column;gap:2px;}',
-        '.dsvm-cap{font-size:12px;opacity:.85;} .dsvm-cap-error{color:#ff6b6b;opacity:1;}',
-        '.dsvm-row{display:flex;gap:8px;justify-content:space-between;}',
-        '.dsvm-ptt{flex:1;text-align:center;}',
-        '.dsvm-ptt.dsvm-live{background:rgba(52,199,117,.25);}',
-        '.dsvm-warn{color:#ffb020;font-size:11px;}',
-        '.dsvm-toggle{border:0;background:transparent;color:inherit;font-size:15px;cursor:pointer;padding:2px 6px;border-radius:6px;}',
-        '.dsvm-toggle:hover{background:rgba(128,128,128,.2);}',
-        '.dsvm-toggle.dsvm-off{opacity:.45;}',
-        '.dsvm-input-ptt{border:0;background:transparent;color:inherit;font-size:14px;cursor:pointer;padding:2px 6px;border-radius:6px;}',
-        '.dsvm-input-ptt:hover{background:rgba(128,128,128,.2);}',
-        '.dsvm-input-ptt.dsvm-live{background:rgba(52,199,117,.25);}',
+      insertCss([
+        /* Shared typography & reset */
+        '.dsvm-dock-wrap,.dsvm-call-btn,.dsvm-sidebar-btn,.dsvm-float-pill{font-family:var(--dsw-font-family,inherit);box-sizing:border-box;}',
 
-  ].join('\n'));
+        /* Composer Live Call Button (32x32 matches DSH InputBar .add / .primary) */
+        '.dsvm-call-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px;padding:0;border:0;border-radius:999px;corner-shape:round;background:transparent;color:var(--dsw-alias-label-secondary,#81858c);cursor:pointer;transition:background-color .14s ease,color .14s ease,box-shadow .18s ease,transform .12s ease;}',
+        '.dsvm-call-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,currentColor);}',
+        '.dsvm-call-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:1px;}',
+        '.dsvm-call-connecting{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.14));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-call-active{background:var(--dsw-alias-button-info-fill,#4d6bfe);color:var(--dsw-alias-label-on-color,#fff);}',
+        '.dsvm-call-active:hover{background:var(--dsw-alias-button-info-hover,#3b5af0);color:var(--dsw-alias-label-on-color,#fff);}',
+        '.dsvm-call-listening{background:var(--dsw-alias-state-success-primary,#18a957);color:var(--dsw-alias-label-on-color,#fff);box-shadow:0 0 0 0 color-mix(in srgb,var(--dsw-alias-state-success-primary,#18a957) 42%,transparent);animation:dsvmCallRipple 1.8s ease-out infinite;}',
+        '.dsvm-call-listening:hover{background:var(--dsw-alias-state-success-secondary,#22c55e);color:var(--dsw-alias-label-on-color,#fff);}',
+        '.dsvm-call-thinking{background:var(--dsw-alias-state-warn-primary,#f59e0b);color:var(--dsw-alias-label-on-color,#fff);}',
+        '.dsvm-call-thinking:hover{background:var(--dsw-alias-state-warn-secondary,#fbbf24);color:var(--dsw-alias-label-on-color,#fff);}',
+        '.dsvm-call-muted{background:var(--dsw-specific-selector,rgba(128,128,128,.2));color:var(--dsw-alias-label-secondary,#81858c);}',
+        '.dsvm-call-muted:hover{background:var(--dsw-alias-interactive-bg-hover-solid,rgba(128,128,128,.28));}',
+        '@keyframes dsvmCallRipple{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--dsw-alias-state-success-primary,#18a957) 45%,transparent)}70%{box-shadow:0 0 0 7px transparent}100%{box-shadow:0 0 0 0 transparent}}',
 
-      /* ============ slot registration + wiring ============ */
+        /* Mini equalizer inside composer call button */
+        '.dsvm-mbars{display:inline-flex;align-items:center;gap:2px;height:16px;}',
+        '.dsvm-mbar{width:2.2px;height:5px;border-radius:999px;background:currentColor;transition:height 60ms linear;}',
+
+        /* Docked Live Voice Panel — exact geometry & glass surface of DSH QueueDock */
+        '.dsvm-dock-wrap{box-sizing:border-box;flex:none;width:calc(100% - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,912px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));margin:0 auto calc(0px - var(--dsh-composer-stack-gap,0px) - 3px);padding:0 var(--dsh-composer-dock-inset,8px);animation:dsvmDockIn .18s cubic-bezier(.2,.8,.2,1);}',
+        '@keyframes dsvmDockIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}',
+        '.dsvm-dock-panel{position:relative;isolation:isolate;overflow:hidden;width:100%;border-radius:var(--dsw-radius-lg,16px) var(--dsw-radius-lg,16px) 0 0;padding:8px 12px 10px;display:flex;flex-direction:column;gap:6px;color:var(--dsw-alias-label-primary,#e8eaed);}',
+        '.dsvm-dock-panel::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu,rgba(40,42,48,.88));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(16px));pointer-events:none;}',
+        '.dsvm-dock-panel::after{content:"";position:absolute;inset:0;border:0.5px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-bottom:none;border-radius:inherit;pointer-events:none;}',
+
+        /* Top strip: orb + label + timer | live waveform | controls */
+        '.dsvm-dock-head{display:flex;align-items:center;gap:12px;min-height:28px;}',
+        '.dsvm-status-group{display:flex;align-items:center;gap:7px;flex:none;min-width:0;}',
+        '.dsvm-orb{width:8px;height:8px;border-radius:50%;flex:none;background:var(--dsw-alias-state-idle-primary,#6b7280);transition:background-color .16s ease;}',
+        '.dsvm-orb-connecting{background:var(--dsw-alias-state-business-primary,#4d6bfe);animation:dsvmOrbPulse 1s ease-in-out infinite;}',
+        '.dsvm-orb-listening{background:var(--dsw-alias-state-success-primary,#18a957);animation:dsvmOrbPulse 1.4s ease-in-out infinite;}',
+        '.dsvm-orb-thinking{background:var(--dsw-alias-state-warn-primary,#f59e0b);animation:dsvmOrbPulse 1s ease-in-out infinite;}',
+        '.dsvm-orb-speaking{background:var(--dsw-alias-state-business-primary,#4d6bfe);animation:dsvmOrbPulse .9s ease-in-out infinite;}',
+        '.dsvm-orb-muted{background:var(--dsw-alias-label-caption,#81858c);}',
+        '.dsvm-orb-error{background:var(--dsw-alias-state-error-primary,#ef4444);}',
+        '@keyframes dsvmOrbPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.28);opacity:.65}}',
+        '.dsvm-status-label{font-size:12.5px;font-weight:500;line-height:18px;color:var(--dsw-alias-label-primary,inherit);white-space:nowrap;}',
+        '.dsvm-timer{font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-tertiary,#9aa0a6);font-variant-numeric:tabular-nums;white-space:nowrap;}',
+
+        /* 20-bar symmetrical live waveform */
+        '.dsvm-wave{flex:1;display:flex;align-items:center;justify-content:center;gap:2.5px;height:26px;min-width:60px;overflow:hidden;color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-wave-listening{color:var(--dsw-alias-state-success-primary,#18a957);}',
+        '.dsvm-wave-thinking{color:var(--dsw-alias-state-warn-primary,#f59e0b);}',
+        '.dsvm-wave-speaking{color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-wave-muted,.dsvm-wave-ready,.dsvm-wave-disconnected,.dsvm-wave-error{color:var(--dsw-alias-label-caption,#81858c);opacity:.45;}',
+        '.dsvm-wbar{width:2.5px;height:3px;border-radius:999px;background:currentColor;opacity:.88;transition:height 55ms linear;}',
+
+        /* Inline controls (28x28 round matches DSH QueueDock.action) */
+        '.dsvm-actions{display:flex;align-items:center;gap:4px;flex:none;}',
+        '.dsvm-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:999px;corner-shape:round;background:transparent;color:var(--dsw-alias-label-secondary,#9aa0a6);cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
+        '.dsvm-icon-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,inherit);}',
+        '.dsvm-icon-btn-sm{width:22px;height:22px;}',
+        '.dsvm-icon-btn-active{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,inherit);}',
+        '.dsvm-icon-btn-muted{color:var(--dsw-alias-state-warn-primary,#f59e0b);}',
+        '.dsvm-btn-interrupt{color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-btn-interrupt:hover{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.14));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-btn-end:hover{background:var(--dsw-alias-interactive-bg-hover-danger,rgba(239,68,68,.15));color:var(--dsw-alias-state-error-primary,#ef4444);}',
+
+        /* Live transcript & Antigravity word-by-word highlighting */
+        '.dsvm-caption{font-size:13px;line-height:19px;padding:2px 2px 1px;max-height:76px;overflow-y:auto;word-break:break-word;}',
+        '.dsvm-caption-live{color:var(--dsw-alias-label-primary,inherit);}',
+        '.dsvm-caption-muted{color:var(--dsw-alias-label-tertiary,#9aa0a6);font-size:12.5px;}',
+        '.dsvm-last-dim{color:var(--dsw-alias-label-caption,#81858c);}',
+        '.dsvm-caption-think{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;color:var(--dsw-alias-label-secondary,#9aa0a6);font-size:12.5px;}',
+        '.dsvm-committed{color:var(--dsw-alias-label-primary,inherit);}',
+        '.dsvm-shimmer{color:var(--dsw-alias-label-tertiary,#9aa0a6);animation:dsvmShimmer 1.4s ease-in-out infinite;}',
+        '@keyframes dsvmShimmer{0%,100%{opacity:.55}50%{opacity:1}}',
+        '.dsvm-caret{display:inline-block;width:2px;height:13px;margin-left:3px;vertical-align:-2px;border-radius:1px;background:var(--dsw-alias-state-success-primary,#18a957);animation:dsvmBlink .95s steps(1) infinite;}',
+        '@keyframes dsvmBlink{0%,50%{opacity:1}51%,100%{opacity:0}}',
+        '.dsvm-word{transition:color .09s ease;}',
+        '.dsvm-word-done{color:var(--dsw-alias-label-primary,inherit);}',
+        '.dsvm-word-now{color:var(--dsw-alias-state-business-primary,#4d6bfe);font-weight:500;}',
+        '.dsvm-word-next{color:var(--dsw-alias-label-caption,#81858c);}',
+
+        /* Error inline bar */
+        '.dsvm-error-bar{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover-danger,rgba(239,68,68,.12));color:var(--dsw-alias-state-error-primary,#ef4444);font-size:12px;line-height:16px;}',
+        '.dsvm-error-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+
+        /* Expandable compact drawer inside the dock */
+        '.dsvm-drawer{border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));margin-top:2px;padding-top:8px;display:flex;flex-direction:column;gap:8px;max-height:200px;overflow-y:auto;}',
+        '.dsvm-drawer-section{display:flex;flex-direction:column;gap:3px;}',
+        '.dsvm-drawer-label{font-size:11px;font-weight:500;text-transform:uppercase;letter-spacing:.03em;color:var(--dsw-alias-label-caption,#81858c);}',
+        '.dsvm-drawer-empty{font-size:12px;color:var(--dsw-alias-label-caption,#81858c);padding:2px 0;}',
+        '.dsvm-hist-list{display:flex;flex-direction:column;gap:3px;}',
+        '.dsvm-hist-row{display:flex;align-items:baseline;gap:6px;font-size:12px;line-height:16px;}',
+        '.dsvm-hist-role{flex:none;font-size:10.5px;font-weight:500;min-width:40px;color:var(--dsw-alias-label-caption,#81858c);}',
+        '.dsvm-hist-transcript .dsvm-hist-role{color:var(--dsw-alias-state-success-primary,#18a957);}',
+        '.dsvm-hist-tts .dsvm-hist-role{color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-hist-error .dsvm-hist-role,.dsvm-hist-error .dsvm-hist-text{color:var(--dsw-alias-state-error-primary,#ef4444);}',
+        '.dsvm-hist-text{flex:1;min-width:0;color:var(--dsw-alias-label-secondary,inherit);word-break:break-word;}',
+        '.dsvm-thread-row{display:flex;align-items:center;gap:6px;font-size:12px;padding:2px 0;}',
+        '.dsvm-thread-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+        '.dsvm-thread-badge{font-size:10px;padding:1px 6px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.16));color:var(--dsw-alias-label-tertiary,#9aa0a6);}',
+        '.dsvm-drawer-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.14));}',
+        '.dsvm-text-btn{padding:3px 8px;border:0;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,inherit);font-size:11.5px;cursor:pointer;}',
+        '.dsvm-text-btn:hover{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.22));}',
+        '.dsvm-hotkey-chip{font-size:10.5px;padding:1px 6px;border-radius:6px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));color:var(--dsw-alias-label-tertiary,#9aa0a6);}',
+
+        /* Sidebar power icon button */
+        '.dsvm-sidebar-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-secondary,#9aa0a6);cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
+        '.dsvm-sidebar-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,inherit);}',
+        '.dsvm-sidebar-off{opacity:.48;}',
+        '.dsvm-sidebar-live{color:var(--dsw-alias-state-success-primary,#18a957);opacity:1;}',
+        '.dsvm-sidebar-dot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-success-primary,#18a957);}',
+
+        /* Off-chat compact fallback pill */
+        '.dsvm-float-pill{position:fixed;right:18px;bottom:18px;z-index:9999;display:flex;align-items:center;gap:8px;padding:6px 8px 6px 12px;border-radius:999px;background:var(--dsw-specific-menu,rgba(36,38,44,.92));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(14px));border:0.5px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));color:var(--dsw-alias-label-primary,#e8eaed);box-shadow:0 6px 20px rgba(0,0,0,.22);font-size:12.5px;}',
+        '.dsvm-float-label{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+
+        /* Spinner + reduced motion */
+        '.dsvm-spin{animation:dsvmSpin .8s linear infinite;}',
+        '@keyframes dsvmSpin{to{transform:rotate(360deg)}}',
+        '@media (prefers-reduced-motion: reduce){.dsvm-orb,.dsvm-call-listening,.dsvm-shimmer,.dsvm-caret,.dsvm-spin,.dsvm-dock-wrap{animation:none!important}}',
+      ].join('\n'));
+
+      /* ============ slot registrations ============ */
       var slots = ctx.slots;
       if (!slots) { console.error('[dsvm] slots service absent'); return; }
-      slots.inject('shell.overlay', function () {
-        return slots.register({ name: 'shell.overlay', id: 'dsh-voice-pill', order: 50 }, function () { return el(Pill); });
-      });
-      slots.inject('sidebar.footer.action', function () {
-        return slots.register({ name: 'sidebar.footer.action', id: 'dsh-voice-toggle' }, function () { return el(Toggle); });
-      });
-      slots.inject('conversation.input.left', function () {
-        return slots.register({ name: 'conversation.input.left', id: 'dsh-voice-ptt' }, function () { return el(PttButton); });
+
+      // Docked Antigravity-style live voice panel directly above the composer card
+      slots.inject('conversation.input.dock', function () {
+        return slots.register({
+          name: 'conversation.input.dock',
+          id: 'dsh-voice-dock',
+          order: 50,
+          inject: function (sessionId) { return { sessionId: sessionId || '' }; },
+        }, LiveVoiceDock);
       });
 
+      // Live Call button right in the composer trailing toolbar (next to model & send)
+      slots.inject('conversation.input.right', function () {
+        return slots.register({
+          name: 'conversation.input.right',
+          id: 'dsh-voice-call',
+          order: 10,
+          inject: function (sessionId) { return { sessionId: sessionId || '' }; },
+        }, LiveCallButton);
+      });
+
+      // Subtle sidebar footer power toggle
+      slots.inject('sidebar.footer.action', function () {
+        return slots.register({
+          name: 'sidebar.footer.action',
+          id: 'dsh-voice-toggle',
+        }, SidebarToggle);
+      });
+
+      // Off-chat fallback pill (hidden whenever composer dock is mounted)
+      slots.inject('shell.overlay', function () {
+        return slots.register({
+          name: 'shell.overlay',
+          id: 'dsh-voice-pill',
+          order: 50,
+        }, FallbackPill);
+      });
+
+      /* ============ fiber lifecycle ============ */
       ctx.effect(function () {
         refreshState().then(function (st) {
           installHotkey();
@@ -647,7 +1437,7 @@ window.__ModuleLoader__.load({
         });
         var poll = ctx.interval(function () {
           refreshState();
-          installHotkey(); // re-read config: hotkey may have been set at runtime
+          installHotkey();
         }, 4000);
         var onGesture = function () { seedPlayCtx(); };
         if (document && typeof document.addEventListener === 'function') {
@@ -656,6 +1446,11 @@ window.__ModuleLoader__.load({
         }
         return function () {
           poll();
+          stopCallTimer();
+          if (animRaf && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(animRaf);
+            animRaf = 0;
+          }
           if (document && typeof document.removeEventListener === 'function') {
             document.removeEventListener('pointerdown', onGesture, true);
             document.removeEventListener('keydown', onGesture, true);
@@ -668,7 +1463,7 @@ window.__ModuleLoader__.load({
         };
       });
 
-      console.log('[dsvm] client half activated');
+      console.log('[dsvm] client half activated (Antigravity live UI)');
     }
 
     exports.apply = apply;

@@ -277,7 +277,7 @@ test('tts.speak → Gemini REST → tts.start/audio/done + speaking/idle states'
   );
   await flush();
   const msgs = outboundFrames(bytesOut).filter((m) => m && typeof m === 'object' && m.type);
-  assert.ok(msgs.some((m) => m.type === 'tts.start' && m.id === 'u1'));
+  assert.ok(msgs.some((m) => m.type === 'tts.start' && m.id === 'u1' && m.text === 'Hello there.'));
   assert.ok(msgs.some((m) => m.type === 'session.state' && m.state === 'speaking'));
   const audio = outboundFrames(bytesOut).filter((m) => m && m.type === 'tts.audio' && m.id === 'u1');
   assert.equal(audio.length, 2);

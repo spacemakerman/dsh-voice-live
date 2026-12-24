@@ -54,6 +54,10 @@ for (const artifact of artifacts) {
     assert.equal(route('Any progress?').verb, 'status');
     assert.equal(route('stop the current thread').verb, 'interrupt');
     assert.equal(route('cancel task called repo audit').threadTitle, 'repo audit');
+    assert.equal(route('стоп').verb, 'interrupt');
+    assert.equal(route('Останови текущую задачу').verb, 'interrupt');
+    assert.equal(route('статус').verb, 'status');
+    assert.equal(route('Что сейчас происходит?').verb, 'status');
   });
 
   test(`${artifact}: ordinary requests remain available to the LLM router`, () => {
