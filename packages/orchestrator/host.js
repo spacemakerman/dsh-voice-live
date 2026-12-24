@@ -1956,6 +1956,7 @@ return {
       voiceName: 'Kore',
       ttsModel: 'gemini-3.8-flash-lite-tts',
       language: 'ru',
+      ttsGenderFilter: 'all',
       sttModel: 'gemini-transcribe-live-1',
       sttLanguage: undefined,
       vadSensitivity: 0.5,
@@ -1970,6 +1971,7 @@ return {
       voiceName: { type: 'string', description: 'Gemini voice: Kore, Puck, Charon, Fenrir, Aoede or Zephyr' },
       ttsModel: { type: 'string', description: 'TTS model: Gemini model id or cartesia:<callable model>' },
       language: { type: 'string', description: 'TTS language: ru, en or auto' },
+      ttsGenderFilter: { type: 'string', description: 'Voice picker gender filter: all, female or male' },
       sttModel: { type: 'string', description: 'Gemini Live transcription model' },
       sttLanguage: { type: 'string', description: 'Optional STT language hint' },
       vadSensitivity: { type: 'number', description: 'Voice activity detection sensitivity 0..1' },
@@ -1995,20 +1997,18 @@ return {
       if (svc) {
         try { v = svc.get('voice'); } catch (e) { v = null; }
       }
-      // DSH 0.3+ exposes schema-backed plugin forms instead of the legacy
-      // namespace register/get API. Keep the client's voice.config RPC usable
-      // there with session-local overrides; GEMINI_* env remains the persistent
-      // provider-selection path until the plugin adopts a modern Config schema.
-      if (!v || typeof v !== 'object') {
-        if (state.voiceOverrides && Object.keys(state.voiceOverrides).length > 0) {
-          v = Object.assign({}, base, state.voiceOverrides);
-        } else {
-          return base;
-        }
+      // Precedence: built-in defaults < legacy settings namespace < persisted
+      // per-user overrides. DSH 0.3 removed the legacy namespace register/get
+      // API, so state.voiceOverrides (restored from voice-mode-settings.json at
+      // startup) is the durable source there.
+      var merged = base;
+      if (v && typeof v === 'object') merged = Object.assign({}, base, v);
+      if (state.voiceOverrides && typeof state.voiceOverrides === 'object') {
+        merged = Object.assign({}, merged, state.voiceOverrides);
       }
       var out = {};
       for (var k of Object.keys(VOICE_DEFAULTS)) {
-        var raw = v[k];
+        var raw = merged[k];
         var def = VOICE_DEFAULTS[k];
         if (typeof def === 'boolean') out[k] = raw === true;
         else if (typeof def === 'number') out[k] = (typeof raw === 'number' && isFinite(raw)) ? raw : def;
@@ -2022,6 +2022,67 @@ return {
         out.ttsModel = 'cartesia:sonic-3.6';
       }
       return out;
+    }
+    function voiceSettingsFilePath() {
+      try {
+        var path = require('node:path');
+        var os = require('node:os');
+        var override = (typeof process !== 'undefined' && process.env && process.env.DSH_VOICE_SETTINGS_PATH) || '';
+        if (override) return String(override);
+        return path.join(os.homedir(), '.dsh', 'voice-mode-settings.json');
+      } catch (e) {
+        return '';
+      }
+    }
+    function loadPersistedVoiceSettings() {
+      try {
+        var fs = require('node:fs');
+        var file = voiceSettingsFilePath();
+        if (!file || !fs.existsSync(file)) return {};
+        var parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        var raw = (parsed && typeof parsed === 'object' && parsed.settings && typeof parsed.settings === 'object')
+          ? parsed.settings : (parsed && typeof parsed === 'object' ? parsed : {});
+        var out = {};
+        for (var key of Object.keys(VOICE_DEFAULTS)) {
+          if (hasOwn(raw, key) && raw[key] !== undefined) out[key] = raw[key];
+        }
+        if (Object.keys(out).length) console.log('[voice.orchestrator] persisted voice settings restored (' + Object.keys(out).length + ' fields)');
+        return out;
+      } catch (err) {
+        console.error('[voice.orchestrator] persisted settings read failed: ' + String(err && err.message || err));
+        return {};
+      }
+    }
+    function savePersistedVoiceSettings(state) {
+      try {
+        var fs = require('node:fs');
+        var path = require('node:path');
+        var file = voiceSettingsFilePath();
+        if (!file) return false;
+        var voice = readVoice(state);
+        var settings = {};
+        for (var key of Object.keys(VOICE_DEFAULTS)) {
+          if (typeof voice[key] !== 'undefined') settings[key] = voice[key];
+        }
+        var payload = JSON.stringify({
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          settings: settings,
+        }, null, 2) + '\n';
+        var dir = path.dirname(file);
+        fs.mkdirSync(dir, { recursive: true });
+        var tmp = file + '.tmp';
+        fs.writeFileSync(tmp, payload, 'utf8');
+        try { fs.renameSync(tmp, file); }
+        catch (renameErr) {
+          fs.writeFileSync(file, payload, 'utf8');
+          try { fs.unlinkSync(tmp); } catch (e) { /* ignore */ }
+        }
+        return true;
+      } catch (err) {
+        console.error('[voice.orchestrator] persisted settings write failed: ' + String(err && err.message || err));
+        return false;
+      }
     }
     function registerSettings(state) {
       var svc = state.svc.settings;
@@ -2186,14 +2247,20 @@ return {
               stopHelper(state);
             }
             applyPowerState(state);
+            savePersistedVoiceSettings(state);
             return Promise.resolve({ ok: true, config: readVoice(state) });
           }
           return svc.update('voice', args.patch).then(function () {
+            // Keep the local durable snapshot in sync with the settings
+            // namespace (otherwise stale restored overrides would mask a later
+            // legacy svc.update result in readVoice).
+            state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, args.patch);
             if (needsRestart && (state.helper.alive || state.helper.starting)) {
               closeConn(state, 1000);
               stopHelper(state);
             }
             applyPowerState(state);
+            savePersistedVoiceSettings(state);
             return { ok: true, config: readVoice(state) };
           }).catch(function (err) {
             return { ok: false, error: { code: 'update_failed', message: String(err && err.message || err) } };
@@ -2366,6 +2433,9 @@ return {
           tts: v.ttsModel || VOICE_DEFAULTS.ttsModel,
           voice: v.voiceName || VOICE_DEFAULTS.voiceName,
           language: v.language || VOICE_DEFAULTS.language,
+        },
+        filters: {
+          gender: v.ttsGenderFilter || VOICE_DEFAULTS.ttsGenderFilter,
         },
         providers: (function () {
           var env = (typeof process !== 'undefined' && process.env) ? process.env : {};
@@ -2578,10 +2648,13 @@ return {
               if (!state.settingsRegistered || !svc || typeof svc.update !== 'function') {
                 state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, { enabled: nextEnabled });
                 applyPowerState(state);
+                savePersistedVoiceSettings(state);
                 return { kind: 'success', text: 'voice ' + (nextEnabled ? 'enabled' : 'powered off') };
               }
               return svc.update('voice', { enabled: nextEnabled }).then(function () {
+                state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, { enabled: nextEnabled });
                 applyPowerState(state);
+                savePersistedVoiceSettings(state);
                 return { kind: 'success', text: 'voice ' + (nextEnabled ? 'enabled' : 'powered off') };
               }).catch(function (err) {
                 return { kind: 'error', text: String(err && err.message || err) };
@@ -2795,6 +2868,8 @@ return {
       tunnel: tunnel,
     };
     var batchDisposers = [];
+    var persistedVoice = loadPersistedVoiceSettings();
+    if (persistedVoice && Object.keys(persistedVoice).length) state.voiceOverrides = persistedVoice;
     registerSettings(state);
     state.voice = readVoice(state);
     state.muted = !state.voice.enabled;

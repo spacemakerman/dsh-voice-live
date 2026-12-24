@@ -619,6 +619,7 @@ window.__ModuleLoader__.load({
             agentProgress: (st.agentProgress && typeof st.agentProgress === 'object') ? st.agentProgress : null,
             chatProgress: (st.chatProgress && typeof st.chatProgress === 'object') ? st.chatProgress : null,
           };
+          if (st.filters && typeof st.filters.gender === 'string') patch.ttsGenderFilter = st.filters.gender;
           var withinLocalGuard = (Date.now() - lastLocalTransitionAt) < 2500;
           if (!withinLocalGuard && cur.phase !== 'connecting') {
             if (play.activeCount > 0) {
@@ -1511,9 +1512,12 @@ window.__ModuleLoader__.load({
                               ttsGenderFilter: g,
                               models: Object.assign({}, store.get().models || {}, { voice: nextList[0].value }),
                             });
-                            switchVoiceConfig({ voiceName: nextList[0].value }, 'Применяю настройки озвучки…');
+                            switchVoiceConfig({ voiceName: nextList[0].value, ttsGenderFilter: g }, 'Применяю настройки озвучки…');
                           } else {
                             store.set({ ttsGenderFilter: g });
+                            // Persist the filter even when the active voice
+                            // already satisfies it (no helper restart needed).
+                            rpc('voice.config.set', { patch: { ttsGenderFilter: g } });
                           }
                         },
                       },

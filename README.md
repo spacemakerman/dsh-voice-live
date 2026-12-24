@@ -94,6 +94,20 @@ While that helper restart/reconnect is in progress the dock shows a neutral
 `dsvm-error-bar` is reserved for actual errors and quota/limit exhaustion
 (`tts.error`, `stt.error`, `error`, and `lastError` paths).
 
+### Persisting selections across restarts
+
+The host stores the effective voice settings in
+`~/.dsh/voice-mode-settings.json` (override for tests:
+`DSH_VOICE_SETTINGS_PATH`). Every successful `voice.config.set` / `/voice
+on|off` saves the whitelisted voice fields: TTS model, voice, voice language
+setting, gender filter, STT model, enabled/fastChat and the other
+`VOICE_DEFAULTS` keys. At startup the file is loaded into `voiceOverrides`
+before `registerSettings`, `readVoice` and helper spawn, so the first helper
+start already uses the previously selected TTS model/voice/language and the UI
+restores the saved picker filters from `voice.state.get` (`models.language`,
+`filters.gender`). The file is written atomically via a `.tmp` rename. It is
+separate from the DSH credentials document and never contains API keys.
+
 ## Requirements
 
 - Node.js **≥ 22** (the helper is dependency-free)

@@ -76,7 +76,7 @@ async function waitFor(fn, label, timeoutMs = 2000) {
 async function createHarness(replies) {
   const logs = [];
   const fakeConsole = { log: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')) };
-  const plugin = new Function('console', '__dirname', hostSource)(fakeConsole, path.join(root, 'packages/orchestrator'));
+  const plugin = new Function('console', '__dirname', 'require', hostSource)(fakeConsole, path.join(root, 'packages/orchestrator'), require);
 
   const helpers = [];
   const subprocess = {
@@ -409,6 +409,74 @@ test('Cartesia voice catalog follows pagination and returns every language (no l
     if (previousKey === undefined) delete process.env.CARTESIA_API_KEY;
     else process.env.CARTESIA_API_KEY = previousKey;
     await h.close();
+  }
+});
+
+test('selected models and filters are persisted and restored into the next host start', async () => {
+  const os = require('node:os');
+  const tmpFile = path.join(os.tmpdir(), 'dsh-voice-settings-test-' + process.pid + '-' + Date.now() + '.json');
+  const previousPath = process.env.DSH_VOICE_SETTINGS_PATH;
+  process.env.DSH_VOICE_SETTINGS_PATH = tmpFile;
+  let h = null;
+  let h2 = null;
+  const voiceId = '7a62541e-5492-410e-95ff-3abd096fce87';
+  try {
+    h = await createHarness([]);
+    const changed = await h.rpc('voice.config.set', {
+      patch: { ttsModel: 'cartesia:sonic-3.6', voiceName: voiceId, language: 'en', ttsGenderFilter: 'male' },
+    });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.config.ttsModel, 'cartesia:sonic-3.6');
+    assert.equal(changed.config.voiceName, voiceId);
+    assert.equal(changed.config.language, 'en');
+    assert.equal(changed.config.ttsGenderFilter, 'male');
+    await waitFor(() => h.helpers.length === 2, 'helper restart after persisted model change');
+
+    assert.equal(fs.existsSync(tmpFile), true, 'settings JSON was written');
+    let saved = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+    assert.equal(saved.version, 1);
+    assert.equal(saved.settings.ttsModel, 'cartesia:sonic-3.6');
+    assert.equal(saved.settings.voiceName, voiceId);
+    assert.equal(saved.settings.language, 'en');
+    assert.equal(saved.settings.ttsGenderFilter, 'male');
+
+    // A filter-only update is persisted immediately and does not need a
+    // helper restart (the filter is a UI choice, not a helper env setting).
+    const filtered = await h.rpc('voice.config.set', { patch: { ttsGenderFilter: 'female' } });
+    assert.equal(filtered.ok, true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(h.helpers.length, 2, 'gender filter change must not restart the helper');
+    saved = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+    assert.equal(saved.settings.ttsGenderFilter, 'female');
+    const stateBefore = await h.rpc('voice.state.get');
+    assert.equal(stateBefore.state.filters.gender, 'female');
+
+    await h.close();
+    h = null;
+
+    // Simulated application relaunch: a fresh host instance reads the file
+    // before it spawns the helper and before any UI RPC arrives.
+    h2 = await createHarness([]);
+    assert.equal(h2.helpers.length, 1);
+    const env = h2.helpers[0].spec.env || {};
+    assert.equal(env.GEMINI_TTS_MODEL, 'cartesia:sonic-3.6');
+    assert.equal(env.GEMINI_VOICE_NAME, voiceId);
+    assert.equal(env.GEMINI_TTS_LANGUAGE, 'en');
+    const restored = await h2.rpc('voice.state.get');
+    assert.equal(restored.state.models.tts, 'cartesia:sonic-3.6');
+    assert.equal(restored.state.models.voice, voiceId);
+    assert.equal(restored.state.models.language, 'en');
+    assert.equal(restored.state.filters.gender, 'female');
+    const cfg = await h2.rpc('voice.config.get');
+    assert.equal(cfg.config.ttsModel, 'cartesia:sonic-3.6');
+    assert.equal(cfg.config.voiceName, voiceId);
+    assert.equal(cfg.config.ttsGenderFilter, 'female');
+  } finally {
+    if (h) await h.close();
+    if (h2) await h2.close();
+    if (previousPath === undefined) delete process.env.DSH_VOICE_SETTINGS_PATH;
+    else process.env.DSH_VOICE_SETTINGS_PATH = previousPath;
+    try { fs.unlinkSync(tmpFile); } catch (e) {}
   }
 });
 
