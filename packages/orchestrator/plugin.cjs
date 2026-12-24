@@ -2163,6 +2163,10 @@ return {
           if (!args || typeof args.patch !== 'object' || args.patch === null) {
             return { ok: false, error: { code: 'bad_args', message: 'patch expected' } };
           }
+          // A deliberate model/voice change supersedes the previous TTS/STT
+          // error; leaving lastError latched would make the client's periodic
+          // refresh flash the old red strip during the neutral switch.
+          state.lastError = '';
           var prevVoice = readVoice(state);
           var needsRestart = (
             (hasOwn(args.patch, 'voiceName') && args.patch.voiceName !== prevVoice.voiceName) ||

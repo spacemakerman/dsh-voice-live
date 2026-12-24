@@ -61,6 +61,7 @@ window.__ModuleLoader__.load({
         chatProgress: null,      // { text, startedAt } — fast voice-chat generation
         activeSessionId: '',     // chat sessionId currently bound to live call
         errorText: '',
+        switchStatus: '',        // neutral non-error notice while a model/voice switch reconnects
         drawerOpen: false,       // expandable settings/threads/history drawer inside dock
         secTtsOpen: true,        // TTS model section (top, expanded by default)
         ttsGenderFilter: 'all',  // 'all' | 'female' | 'male'
@@ -100,6 +101,30 @@ window.__ModuleLoader__.load({
           body: args === undefined ? '{}' : JSON.stringify(args),
         }).then(function (r) { return r.json(); }).catch(function (e) {
           return { ok: false, error: { code: 'network', message: String(e && e.message || e) } };
+        });
+      }
+
+      // Switching the TTS model/voice/language restarts the helper, which
+      // briefly drops the audio socket. Present that as a neutral status
+      // notice (switchStatus -> grey info bar) rather than as an error: the
+      // red danger bar stays reserved for real failures and quota exhaustion.
+      function switchVoiceConfig(patch, notice) {
+        var live = store.get().liveActive;
+        if (live) {
+          markLocal({ errorText: '', switchStatus: notice || 'Переключаю модель…' });
+          rpc('voice.error.clear');
+        }
+        return rpc('voice.config.set', { patch: patch }).then(function (res) {
+          if (!res || !res.ok) {
+            var message = (res && res.error && res.error.message) || 'Не удалось применить настройки озвучки.';
+            store.set({ switchStatus: '', errorText: message });
+            return res;
+          }
+          return res;
+        }, function (err) {
+          var message = 'Не удалось применить настройки озвучки: ' + String(err && err.message || err);
+          store.set({ switchStatus: '', errorText: message });
+          return { ok: false, error: { message: message } };
         });
       }
 
@@ -290,7 +315,15 @@ window.__ModuleLoader__.load({
             resetPlayback();
             if (!net.closedByUs) {
               if (store.get().liveActive) {
-                store.set({ phase: 'connecting', errorText: 'Связь прервалась, переподключаюсь…' });
+                // A model/voice switch intentionally restarts the helper. That
+                // is a neutral transition, not an error: do not put it into
+                // errorText (which renders the red danger strip). Genuine
+                // connection losses keep the red error notice.
+                if (store.get().switchStatus) {
+                  store.set({ phase: 'connecting', errorText: '' });
+                } else {
+                  store.set({ phase: 'connecting', errorText: 'Связь прервалась, переподключаюсь…' });
+                }
               }
               scheduleReconnect();
             } else {
@@ -348,15 +381,15 @@ window.__ModuleLoader__.load({
         var myGen = liveGen;
         if (!store.get().liveActive) return;
         if (store.get().userMuted) {
-          markLocal({ phase: 'ready', errorText: '' });
+          markLocal({ phase: 'ready', errorText: '', switchStatus: '' });
           return;
         }
-        markLocal({ phase: 'connecting', errorText: 'Восстанавливаю голосовое соединение…' });
+        markLocal({ phase: 'connecting' });
         startMic().then(function (okMic) {
           if (myGen !== liveGen || net.ws !== socket) return;
           if (!okMic) {
             if (store.get().liveActive) {
-              markLocal({ phase: 'connecting', errorText: 'Не удалось снова включить микрофон после переподключения.' });
+              markLocal({ phase: 'connecting', errorText: 'Не удалось снова включить микрофон после переподключения.', switchStatus: '' });
             }
             return;
           }
@@ -368,13 +401,13 @@ window.__ModuleLoader__.load({
             if (myGen !== liveGen || net.ws !== socket) return;
             if (!res || !res.ok) {
               var errMsg = (res && res.error && res.error.message) || 'Не удалось возобновить прослушивание';
-              markLocal({ phase: 'connecting', errorText: errMsg });
+              markLocal({ phase: 'connecting', errorText: errMsg, switchStatus: '' });
               // Force ws.onclose -> scheduleReconnect so a transient server
               // rejection retries the whole resume sequence.
               try { socket.close(1011, 'resume failed'); } catch (e) {}
               return;
             }
-            markLocal({ phase: 'listening', partial: '', errorText: '' });
+            markLocal({ phase: 'listening', partial: '', errorText: '', switchStatus: '' });
             refreshThreads();
           });
         });
@@ -551,7 +584,7 @@ window.__ModuleLoader__.load({
             if (typeof st.partial === 'string' && st.partial !== '' && cur.phase === 'listening') {
               patch.partial = st.partial;
             }
-            if (typeof st.lastError === 'string' && st.lastError && !cur.errorText && !cur.userMuted) {
+            if (typeof st.lastError === 'string' && st.lastError && !cur.errorText && !cur.userMuted && !cur.switchStatus) {
               patch.errorText = formatVoiceError('', st.lastError);
             }
           }
@@ -733,6 +766,7 @@ window.__ModuleLoader__.load({
           speakingText: '',
           speakProgress: 0,
           errorText: '',
+          switchStatus: '',
         });
         ensureWaveformLoop();
         var prep = (store.get().powered && store.get().helperReady)
@@ -769,7 +803,7 @@ window.__ModuleLoader__.load({
               markLocal({ liveActive: false, phase: 'ready', errorText: errMsg });
               return;
             }
-            markLocal({ phase: 'listening', partial: '', errorText: '' });
+            markLocal({ phase: 'listening', partial: '', errorText: '', switchStatus: '' });
             refreshThreads();
           });
         });
@@ -789,6 +823,7 @@ window.__ModuleLoader__.load({
           partial: '',
           speakingText: '',
           speakProgress: 0,
+          switchStatus: '',
           phase: store.get().helperReady ? 'ready' : 'disconnected',
         });
       }
@@ -1171,7 +1206,7 @@ window.__ModuleLoader__.load({
           return function () { mo.disconnect(); };
         });
 
-        var visible = s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.drawerOpen || !!s.errorText;
+        var visible = s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.drawerOpen || !!s.errorText || !!s.switchStatus;
         if (!visible) return null;
 
         var pk = phaseKeyOf(s);
@@ -1202,7 +1237,7 @@ window.__ModuleLoader__.load({
         } else if (s.liveActive && s.userMuted) {
           captionNode = el('div', { className: 'dsvm-caption dsvm-caption-muted' }, 'Микрофон на паузе — нажмите на иконку микрофона, чтобы продолжить.');
         } else if (s.phase === 'connecting') {
-          captionNode = el('div', { className: 'dsvm-caption dsvm-caption-muted' }, 'Подключаю Gemini Live и микрофон…');
+          captionNode = el('div', { className: 'dsvm-caption dsvm-caption-muted' }, s.switchStatus ? 'Подключаюсь…' : 'Подключаю Gemini Live и микрофон…');
         } else if (s.liveActive) {
           captionNode = s.partial
             ? el('div', { className: 'dsvm-caption dsvm-caption-live' },
@@ -1312,7 +1347,7 @@ window.__ModuleLoader__.load({
                           nextModels.voice = nextVoice;
                         }
                         store.set({ models: nextModels });
-                        rpc('voice.config.set', { patch: patch });
+                        switchVoiceConfig(patch, 'Переключаю модель…');
                       },
                     },
                       el('option', { value: 'gemini-3.8-flash-lite-tts' }, 'Gemini 3.8 Flash Lite (быстрая)'),
@@ -1353,7 +1388,7 @@ window.__ModuleLoader__.load({
                               ttsGenderFilter: g,
                               models: Object.assign({}, store.get().models || {}, { voice: nextList[0].value }),
                             });
-                            rpc('voice.config.set', { patch: { voiceName: nextList[0].value } });
+                            switchVoiceConfig({ voiceName: nextList[0].value }, 'Применяю настройки озвучки…');
                           } else {
                             store.set({ ttsGenderFilter: g });
                           }
@@ -1371,7 +1406,7 @@ window.__ModuleLoader__.load({
                           var val = e.target && e.target.value;
                           if (!val) return;
                           store.set({ models: Object.assign({}, store.get().models || {}, { language: val }) });
-                          rpc('voice.config.set', { patch: { language: val } });
+                          switchVoiceConfig({ language: val }, 'Применяю настройки озвучки…');
                         },
                       },
                         el('option', { value: 'ru' }, 'Русский (ru)'),
@@ -1389,7 +1424,7 @@ window.__ModuleLoader__.load({
                         var val = e.target && e.target.value;
                         if (!val) return;
                         store.set({ models: Object.assign({}, store.get().models || {}, { voice: val }) });
-                        rpc('voice.config.set', { patch: { voiceName: val } });
+                        switchVoiceConfig({ voiceName: val }, 'Применяю настройки озвучки…');
                       },
                     },
                       filteredVoices.map(function (v) {
@@ -1492,6 +1527,10 @@ window.__ModuleLoader__.load({
               )
             ),
             captionNode,
+            s.switchStatus && !s.errorText ? el('div', { className: 'dsvm-switch-bar', role: 'status', 'aria-live': 'polite' },
+              el('span', { className: 'dsvm-switch-dot', 'aria-hidden': 'true' }),
+              el('span', { className: 'dsvm-switch-text' }, s.switchStatus)
+            ) : null,
             s.errorText ? el('div', { className: 'dsvm-error-bar' },
               el('span', { className: 'dsvm-error-text' }, s.errorText),
               !s.liveActive ? el('button', {
@@ -1876,6 +1915,10 @@ window.__ModuleLoader__.load({
         /* Error inline bar */
         '.dsvm-error-bar{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover-danger,rgba(239,68,68,.12));color:var(--dsw-alias-state-error-primary,#ef4444);font-size:12px;line-height:16px;}',
         '.dsvm-error-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+        /* Neutral inline status (model/voice switch). Never use red/danger tokens here. */
+        '.dsvm-switch-bar{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,#9aa0a6);font-size:12px;line-height:16px;}',
+        '.dsvm-switch-dot{width:6px;height:6px;border-radius:50%;flex:none;background:currentColor;animation:dsvmOrbPulse 1s ease-in-out infinite;}',
+        '.dsvm-switch-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
 
         /* Expandable compact drawer with collapsible accordion sections */
         '.dsvm-drawer{border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));margin-top:2px;padding-top:6px;display:flex;flex-direction:column;gap:4px;max-height:260px;overflow-y:auto;}',

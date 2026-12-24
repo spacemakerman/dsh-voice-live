@@ -81,6 +81,11 @@ DSH credentials file) and `GEMINI_TTS_LANGUAGE` (the drawer's language choice,
 default `ru`) are passed to the helper; the Cartesia request also accepts
 `en` and `auto` (omit the field).
 
+While that helper restart/reconnect is in progress the dock shows a neutral
+`dsvm-switch-bar` notice («Переключаю модель…» on a grey surface). The red
+`dsvm-error-bar` is reserved for actual errors and quota/limit exhaustion
+(`tts.error`, `stt.error`, `error`, and `lastError` paths).
+
 ## Requirements
 
 - Node.js **≥ 22** (the helper is dependency-free)
