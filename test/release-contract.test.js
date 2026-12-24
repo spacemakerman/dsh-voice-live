@@ -168,8 +168,11 @@ test('Antigravity live UI uses native DSH composer dock, trailing call button, a
     const hostCode = read(file);
     assert.match(hostCode, /'voice\.call\.stop':/);
     assert.match(hostCode, /'voice\.listen\.pause':/);
+    assert.match(hostCode, /'voice\.agent\.cancel':/);
     assert.match(hostCode, /'voice\.session\.bind':/);
     assert.match(hostCode, /'voice\.error\.clear':/);
+    assert.match(hostCode, /function releaseThinking\(/);
+    assert.match(hostCode, /ev\.type === 'tool\/call'/);
     assert.match(hostCode, /function isGoodbyePhrase\(transcript\)/);
     assert.match(hostCode, /state\.liveMode = !\(args && args\.mode === 'ptt'\)/);
     assert.match(hostCode, /if \(!st\.liveMode\) st\.queue\.push\('Got it\.', 1\);/);

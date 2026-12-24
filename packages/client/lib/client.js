@@ -57,6 +57,7 @@ window.__ModuleLoader__.load({
         level: 0,                // 0..1 live mic or playback level
         hotkey: '',
         models: { stt: 'gemini-transcribe-live-1', tts: 'gemini-3.8-flash-lite-tts', voice: 'Kore' },
+        agentProgress: null,     // { sessionId, step, tool, text, busy, updatedAt }
         activeSessionId: '',     // chat sessionId currently bound to live call
         errorText: '',
         drawerOpen: false,       // expandable captions/threads drawer inside dock
@@ -446,6 +447,7 @@ window.__ModuleLoader__.load({
             muted: st.muted === true,
             captions: Array.isArray(st.captions) ? st.captions : cur.captions,
             models: (st.models && typeof st.models === 'object') ? st.models : cur.models,
+            agentProgress: (st.agentProgress && typeof st.agentProgress === 'object') ? st.agentProgress : null,
           };
           var withinLocalGuard = (Date.now() - lastLocalTransitionAt) < 2500;
           if (!withinLocalGuard && cur.phase !== 'connecting') {
@@ -454,6 +456,10 @@ window.__ModuleLoader__.load({
             } else if (cur.liveActive) {
               if (st.phase === 'thinking' || st.phase === 'speaking' || st.phase === 'listening') {
                 patch.phase = cur.userMuted && st.phase === 'listening' ? 'ready' : st.phase;
+              } else if (st.phase === 'ready' && cur.phase === 'thinking' && !st.agentProgress) {
+                // Host already exited `thinking` (e.g. empty turn, error, cancel):
+                // return smoothly to listening so the dock never hangs forever.
+                patch.phase = cur.userMuted ? 'ready' : 'listening';
               } else if (st.phase === 'disconnected' && !st.enabled) {
                 patch.liveActive = false;
                 patch.phase = 'disconnected';
@@ -1090,9 +1096,19 @@ window.__ModuleLoader__.load({
         if (s.phase === 'speaking') {
           captionNode = el(SpokenCaption, { text: s.speakingText, progress: s.speakProgress });
         } else if (s.phase === 'thinking') {
+          var progText = (s.agentProgress && s.agentProgress.text) ? s.agentProgress.text : 'Формулирую ответ…';
           captionNode = el('div', { className: 'dsvm-caption dsvm-caption-think' },
             s.lastCommitted ? el('span', { className: 'dsvm-committed' }, s.lastCommitted) : null,
-            el('span', { className: 'dsvm-shimmer' }, 'Формулирую ответ…')
+            el('span', { className: 'dsvm-shimmer' }, progText),
+            el('button', {
+              type: 'button',
+              className: 'dsvm-text-btn',
+              title: 'Остановить текущий шаг агента',
+              onClick: function () {
+                rpc('voice.agent.cancel', { id: sessionId || s.activeSessionId });
+                markLocal({ phase: s.userMuted ? 'ready' : 'listening', agentProgress: null });
+              },
+            }, 'Прервать')
           );
         } else if (s.liveActive && s.userMuted) {
           captionNode = el('div', { className: 'dsvm-caption dsvm-caption-muted' }, 'Микрофон на паузе — нажмите на иконку микрофона, чтобы продолжить.');
@@ -1701,6 +1717,10 @@ window.__ModuleLoader__.load({
           refreshState();
           installHotkey();
         }, 4000);
+        // Poll faster while agent is executing tools so live step/tool progress feels instant.
+        var fastPoll = ctx.interval(function () {
+          if (store.get().phase === 'thinking') refreshState();
+        }, 1200);
         var onGesture = function () { seedPlayCtx(); };
         if (document && typeof document.addEventListener === 'function') {
           document.addEventListener('pointerdown', onGesture, true);
@@ -1708,6 +1728,7 @@ window.__ModuleLoader__.load({
         }
         return function () {
           poll();
+          fastPoll();
           stopCallTimer();
           if (animRaf && typeof cancelAnimationFrame === 'function') {
             cancelAnimationFrame(animRaf);

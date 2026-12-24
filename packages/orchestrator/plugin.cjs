@@ -408,18 +408,24 @@ return {
       var st = this.state;
       var w = st.replyWatch.get(id);
       if (!w) {
-        w = { texts: [], armedAt: Date.now(), msgId: msgId, claimed: false };
+        w = { texts: [], armedAt: Date.now(), msgId: msgId, msgIds: isNonEmptyString(msgId) ? [msgId] : [], claimed: false };
         st.replyWatch.set(id, w);
       } else {
-        w.texts = [];
+        // Keep an already-claimed turn alive when a follow-up voice message arrives
+        // mid-turn instead of silently wiping accumulated reply text.
+        if (!w.claimed) w.texts = [];
         w.armedAt = Date.now();
-        w.claimed = false;
+        if (!Array.isArray(w.msgIds)) w.msgIds = isNonEmptyString(w.msgId) ? [w.msgId] : [];
+        if (isNonEmptyString(msgId) && w.msgIds.indexOf(msgId) < 0) w.msgIds.push(msgId);
       }
       if (isNonEmptyString(msgId)) w.msgId = msgId;
       var armed = w.armedAt;
       ctx.timeout(REPLY_WATCH_MAX_MS).then(function () {
         var cur = st.replyWatch.get(id);
-        if (cur && cur.armedAt === armed) st.replyWatch.delete(id);
+        if (cur && cur.armedAt === armed) {
+          st.replyWatch.delete(id);
+          releaseThinking(st, id, 'reply-timeout');
+        }
       }, function () { /* never rejects */ });
       return w;
     };
@@ -428,17 +434,18 @@ return {
     ThreadManager.prototype.claimReply = function (id, msgId) {
       var w = this.state.replyWatch.get(id);
       if (!w || w.claimed) return;
-      if (w.msgId && msgId && msgId !== w.msgId) return;
+      var known = Array.isArray(w.msgIds) ? w.msgIds : [];
+      if (w.msgId && msgId && msgId !== w.msgId && known.indexOf(msgId) < 0) return;
       w.claimed = true;
       w.texts = [];
     };
     ThreadManager.prototype.claimReplyByMessageId = function (msgId) {
       if (!isNonEmptyString(msgId)) return;
       for (var entry of this.state.replyWatch) {
-        var sid = entry[0];
         var w = entry[1];
         if (!w || w.claimed) continue;
-        if (w.msgId === msgId) {
+        var known = Array.isArray(w.msgIds) ? w.msgIds : [];
+        if (w.msgId === msgId || known.indexOf(msgId) >= 0) {
           w.claimed = true;
           w.texts = [];
           return;
@@ -446,8 +453,38 @@ return {
       }
     };
     ThreadManager.prototype.touchReply = function (id, ev) {
-      var w = this.state.replyWatch.get(id);
+      var st = this.state;
+      var w = st.replyWatch.get(id);
       if (!w || !ev || typeof ev.type !== 'string') return;
+      // Track lightweight live progress (step/tool) so the dock doesn't show a
+      // static "Формулирую ответ…" during long agentic tool loops.
+      if (ev.type === 'tool/call') {
+        var tdata = ev.data || {};
+        var tname = typeof tdata.name === 'string' && tdata.name.length ? tdata.name : '';
+        var tstep = typeof tdata.step === 'number' ? tdata.step : (st.agentProgress && st.agentProgress.step || 0);
+        st.agentProgress = {
+          sessionId: id,
+          step: tstep,
+          tool: tname,
+          text: tname ? ('Вызываю инструмент: ' + tname) : 'Выполняю инструмент…',
+          busy: true,
+          updatedAt: Date.now(),
+        };
+        return;
+      }
+      if (ev.type === 'step/start') {
+        var sdata = ev.data || {};
+        var snum = typeof sdata.step === 'number' ? sdata.step : ((st.agentProgress && st.agentProgress.step || 0) + 1);
+        st.agentProgress = {
+          sessionId: id,
+          step: snum,
+          tool: '',
+          text: 'Выполняю шаг ' + snum + '…',
+          busy: true,
+          updatedAt: Date.now(),
+        };
+        return;
+      }
       // Authoritative claim gate via session/event: DSH 0.3's agent/inbox/claimed
       // omits `payload.agent`, so also confirm claim when our user/message lands
       // in the durable session log.
@@ -456,7 +493,8 @@ return {
         var umsg = udata && udata.message;
         var umid = umsg && typeof umsg.id === 'string' ? umsg.id : '';
         var usrc = umsg && umsg.source && umsg.source.kind;
-        if ((w.msgId && umid === w.msgId) || usrc === 'plugin:voice') {
+        var known = Array.isArray(w.msgIds) ? w.msgIds : [];
+        if ((w.msgId && umid === w.msgId) || known.indexOf(umid) >= 0 || usrc === 'plugin:voice') {
           w.claimed = true;
           w.texts = [];
         }
@@ -465,9 +503,36 @@ return {
       if (!w.claimed) return;
       if (ev.type === 'assistant/message') {
         var t = assistantTextOf(ev);
-        if (isNonEmptyString(t)) w.texts.push(t);
+        if (isNonEmptyString(t)) {
+          w.texts.push(t);
+          st.agentProgress = {
+            sessionId: id,
+            step: (ev.data && typeof ev.data.step === 'number') ? ev.data.step : (st.agentProgress && st.agentProgress.step || 0),
+            tool: '',
+            text: 'Готовлю ответ…',
+            busy: true,
+            updatedAt: Date.now(),
+          };
+        } else if (ev.data && typeof ev.data.step === 'number') {
+          st.agentProgress = {
+            sessionId: id,
+            step: ev.data.step,
+            tool: st.agentProgress && st.agentProgress.tool || '',
+            text: 'Размышляю (шаг ' + ev.data.step + ')…',
+            busy: true,
+            updatedAt: Date.now(),
+          };
+        }
       }
     };
+    function releaseThinking(st, id, reason) {
+      if (st.agentProgress && (!id || st.agentProgress.sessionId === id)) {
+        st.agentProgress = null;
+      }
+      if (st.fsm && st.fsm.phase === 'thinking') {
+        st.fsm.transition((st.listening || st.liveMode) ? 'listening' : (st.conn ? 'ready' : 'disconnected'), reason || 'thinking-done');
+      }
+    }
     ThreadManager.prototype.clearReply = function (id) {
       this.state.replyWatch.delete(id);
     };
@@ -479,6 +544,7 @@ return {
       if (!w) return false;
       if (!w.claimed) return false; // message not consumed yet: keep the watch for the next idle
       st.replyWatch.delete(id);
+      if (st.agentProgress && st.agentProgress.sessionId === id) st.agentProgress = null;
       var text = null;
       for (var i = w.texts.length - 1; i >= 0; i--) {
         var t = sanitizeSpeech(w.texts[i]);
@@ -1782,6 +1848,16 @@ return {
           state.lastError = '';
           return { ok: true };
         },
+        'voice.agent.cancel': function (args) {
+          var targetId = (args && isNonEmptyString(args.id))
+            ? args.id
+            : (state.agentProgress && state.agentProgress.sessionId) || state.boundSessionId || state.conversationId;
+          if (!isNonEmptyString(targetId)) return { ok: false, code: 'no_such_thread' };
+          return state.threads.interrupt(targetId).then(function (r) {
+            releaseThinking(state, targetId, 'agent-cancel');
+            return r;
+          });
+        },
         'voice.tts.say': function (args) {
           if (!args || !isNonEmptyString(args.text)) return { ok: false, error: { code: 'bad_args', message: 'text expected' } };
           state.queue.push(args.text, clampInt(args.priority, 0, 3, 0));
@@ -1978,6 +2054,7 @@ return {
         partial: state.lastPartial || '',
         lastError: state.lastError || '',
         boundSessionId: state.boundSessionId || null,
+        agentProgress: state.agentProgress || null,
         captions: state.captions.recent(50),
         speaking: state.queue.active ? state.queue.active.text : '',
         helper: { running: state.helper.alive, ready: state.helper.ready, pid: state.helper.pid },
@@ -2128,8 +2205,19 @@ return {
           if (status === 'idle') {
             var w = state.replyWatch.get(id);
             if (w) {
-              if (Date.now() - w.armedAt > REPLY_WATCH_MAX_MS) state.replyWatch.delete(id);
-              else state.threads.speakReply(id);
+              if (Date.now() - w.armedAt > REPLY_WATCH_MAX_MS) {
+                state.replyWatch.delete(id);
+                releaseThinking(state, id, 'reply-expired');
+              } else {
+                var spoke = state.threads.speakReply(id);
+                // Guaranteed exit from `thinking` when a turn ends with no text
+                // (tool-only, cancelled, empty reply) or when TTS is unavailable.
+                if (!spoke && w.claimed) {
+                  releaseThinking(state, id, 'empty-reply');
+                }
+              }
+            } else if (state.agentProgress && state.agentProgress.sessionId === id) {
+              releaseThinking(state, id, 'agent-idle');
             }
           }
           var ruStatus = status === 'running' ? 'выполняется' : (status === 'idle' ? 'готова' : status);
@@ -2140,8 +2228,10 @@ return {
         try {
           var id = payload && payload.agent && typeof payload.agent.id === 'string' ? payload.agent.id : null;
           if (!id) return;
-          state.threads.announce(id, 'error', 'Thread "' + threadName(state, id) + '" hit an error');
+          state.threads.announce(id, 'error', 'Задача «' + threadName(state, id) + '» завершилась с ошибкой');
           state.captions.push('error', 'thread error: ' + threadName(state, id));
+          state.replyWatch.delete(id);
+          releaseThinking(state, id, 'agent-error');
         } catch (e) { console.error('[voice.orchestrator] agent/error listener: ' + String(e && e.message || e)); }
       });
       ctx.on('agent/turn-stopping', function (payload) {
@@ -2188,7 +2278,11 @@ return {
           if (!sid) return;
           var w = state.replyWatch.get(sid);
           if (!w) return;
-          if (Date.now() - w.armedAt > REPLY_WATCH_MAX_MS) { state.replyWatch.delete(sid); return; }
+          if (Date.now() - w.armedAt > REPLY_WATCH_MAX_MS) {
+            state.replyWatch.delete(sid);
+            releaseThinking(state, sid, 'watch-expired');
+            return;
+          }
           state.threads.touchReply(sid, event);
         } catch (e) { /* observer must never throw into session publication */ }
       });
@@ -2248,6 +2342,7 @@ return {
       lastPartial: '',
       lastError: '',
       boundSessionId: null,
+      agentProgress: null,
       // The session the voice channel is "in conversation with" (last route_current
       // target). Its replies are spoken bare; other threads get an "On ..." prefix.
       conversationId: null,
