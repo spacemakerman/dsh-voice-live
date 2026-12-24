@@ -66,8 +66,6 @@ window.__ModuleLoader__.load({
       var lastLocalTransitionAt = 0;
       var liveGen = 0;
       var callTimerDisposer = null;
-      var waveBarsRef = [];      // DOM refs for smooth rAF waveform bars (no React churn)
-      var miniWaveBarsRef = [];  // DOM refs for compact button mini-waveform
       var glowTargetRef = null;  // LiveVoiceDock wrapper for audio-reactive aurora glow
       var cardRef = null;        // DSH composer card for ambient lit border
       var animRaf = 0;
@@ -784,80 +782,47 @@ window.__ModuleLoader__.load({
         });
       }
 
-      /* ============ smooth 60fps waveform + word-sync loop ============ */
-      var WAVE_COUNT = 20;
-      var MINI_COUNT = 4;
+      /* ============ smooth 60fps directional aurora + word-sync loop ============ */
       function ensureWaveformLoop() {
         if (animRaf || typeof requestAnimationFrame !== 'function') return;
         var lastWordTick = 0;
+        var smoothEnergy = 0;
         function tick(ts) {
           var st = store.get();
           var active = st.liveActive || st.phase === 'speaking' || st.phase === 'listening' || st.phase === 'connecting' || st.phase === 'thinking';
           if (!active) { animRaf = 0; return; }
-          wavePhase += 0.09;
+          wavePhase += 0.06;
           var useMic = st.phase === 'listening' && !st.userMuted && mic.analyser && mic.freqBuf;
           var usePlay = st.phase === 'speaking' && play.analyser && play.freqBuf;
           var bins = null;
           if (usePlay) { play.analyser.getByteFrequencyData(play.freqBuf); bins = play.freqBuf; }
           else if (useMic) { mic.analyser.getByteFrequencyData(mic.freqBuf); bins = mic.freqBuf; }
 
-          for (var i = 0; i < waveBarsRef.length; i++) {
-            var node = waveBarsRef[i];
-            if (!node) continue;
-            var centerDist = Math.abs(i - (WAVE_COUNT - 1) / 2) / ((WAVE_COUNT - 1) / 2);
-            var env = Math.max(0.28, 1 - centerDist * 0.72);
-            var h = 3;
-            if (st.userMuted && st.phase !== 'speaking') {
-              h = 3;
-            } else if (bins) {
-              var bi = Math.min(bins.length - 1, Math.floor(centerDist * (bins.length * 0.6)));
-              var energy = bins[bi] / 255;
-              h = 3 + Math.round(energy * 21 * env + (energy > 0.05 ? Math.sin(wavePhase + i * 0.6) * 2 : 0));
-            } else if (st.phase === 'connecting' || st.phase === 'thinking') {
-              h = 4 + Math.round((Math.sin(wavePhase * 1.15 - i * 0.42) * 0.5 + 0.5) * 10 * env);
-            } else if (st.phase === 'listening') {
-              var lvl = Math.max(0.08, st.level);
-              h = 3 + Math.round((Math.sin(wavePhase * 1.2 + i * 0.55) * 0.5 + 0.5) * 16 * lvl * env);
-            } else {
-              h = 3;
-            }
-            node.style.height = Math.max(3, Math.min(26, h)) + 'px';
-          }
-
-          for (var m = 0; m < miniWaveBarsRef.length; m++) {
-            var mn = miniWaveBarsRef[m];
-            if (!mn) continue;
-            var mh = 4;
-            if (bins) {
-              var mbi = Math.min(bins.length - 1, m * 2 + 1);
-              mh = 4 + Math.round((bins[mbi] / 255) * 11);
-            } else {
-              mh = 4 + Math.round((Math.sin(wavePhase * 1.3 + m * 1.1) * 0.5 + 0.5) * 8);
-            }
-            mn.style.height = Math.max(4, Math.min(16, mh)) + 'px';
-          }
-
-          var avgEnergy = 0;
+          var rawEnergy = 0;
           if (bins) {
             var eSum = 0;
-            var eCount = Math.min(bins.length, 12);
+            var eCount = Math.min(bins.length, 14);
             for (var eb = 0; eb < eCount; eb++) eSum += bins[eb];
-            avgEnergy = eCount > 0 ? Math.min(1, (eSum / eCount) / 140) : 0;
+            rawEnergy = eCount > 0 ? Math.min(1, (eSum / eCount) / 115) : 0;
           } else if (st.phase === 'listening' && !st.userMuted) {
-            avgEnergy = Math.min(1, st.level * 1.1);
+            rawEnergy = Math.min(1, st.level * 1.25);
           } else if (st.phase === 'thinking' || st.phase === 'connecting') {
-            avgEnergy = 0.28 + 0.16 * (Math.sin(wavePhase * 1.1) * 0.5 + 0.5);
+            rawEnergy = 0.25 + 0.14 * (Math.sin(wavePhase * 1.1) * 0.5 + 0.5);
           } else if (st.phase === 'speaking') {
-            avgEnergy = 0.48 + 0.22 * (Math.sin(wavePhase * 1.4) * 0.5 + 0.5);
+            rawEnergy = 0.42 + 0.2 * (Math.sin(wavePhase * 1.3) * 0.5 + 0.5);
           }
-          var glowVal = (st.userMuted && st.phase !== 'speaking') ? 0.18 : (0.38 + avgEnergy * 0.62);
+          // Smooth attack/release so the light beam breathes organically with voice volume.
+          smoothEnergy += (rawEnergy - smoothEnergy) * (rawEnergy > smoothEnergy ? 0.32 : 0.12);
+          var glowVal = (st.userMuted && st.phase !== 'speaking') ? 0.14 : (0.32 + smoothEnergy * 0.68);
+          var glowScale = (0.94 + smoothEnergy * 0.28).toFixed(3);
           if (glowTargetRef && glowTargetRef.style) {
             glowTargetRef.style.setProperty('--dsvm-glow', glowVal.toFixed(3));
-            glowTargetRef.style.setProperty('--dsvm-energy', avgEnergy.toFixed(3));
+            glowTargetRef.style.setProperty('--dsvm-energy', smoothEnergy.toFixed(3));
+            glowTargetRef.style.setProperty('--dsvm-scale', glowScale);
           }
           if (cardRef && cardRef.style) {
             cardRef.style.setProperty('--dsvm-glow', glowVal.toFixed(3));
-            cardRef.style.setProperty('--dsvm-energy', avgEnergy.toFixed(3));
+            cardRef.style.setProperty('--dsvm-energy', smoothEnergy.toFixed(3));
           }
 
           // Update word-by-word highlight progress (~20Hz) synced to AudioContext.
@@ -1046,18 +1011,7 @@ window.__ModuleLoader__.load({
         var label = phaseLabelOf(s);
         var glowPhase = pk;
 
-        var bars = [];
-        for (var i = 0; i < WAVE_COUNT; i++) {
-          (function (idx) {
-            bars.push(el('span', {
-              key: idx,
-              className: 'dsvm-wbar',
-              ref: function (n) { waveBarsRef[idx] = n; },
-            }));
-          })(i);
-        }
-
-        // Caption block — prominent Antigravity-style typography
+        // Caption block — prominent Antigravity-style typography (no bar graph)
         var captionNode = null;
         if (s.phase === 'speaking') {
           captionNode = el(SpokenCaption, { text: s.speakingText, progress: s.speakProgress });
@@ -1162,7 +1116,7 @@ window.__ModuleLoader__.load({
                 el('span', { className: 'dsvm-status-label' }, label),
                 s.liveActive ? el('span', { className: 'dsvm-timer' }, formatDuration(s.callElapsedSec)) : null
               ),
-              el('div', { className: 'dsvm-wave dsvm-wave-' + pk, 'aria-hidden': 'true' }, bars),
+              el('div', { className: 'dsvm-spacer', 'aria-hidden': 'true' }),
               el('div', { className: 'dsvm-actions' },
                 s.phase === 'speaking' ? el('button', {
                   type: 'button',
@@ -1234,74 +1188,98 @@ window.__ModuleLoader__.load({
           if (sessionId && s.liveActive) bindActiveSession(sessionId);
         }, [sessionId, s.liveActive]);
 
-        // Attach to DSH InputBar trailing toolbar so our button occupies the
-        // exact far-right Send button slot when the draft is empty and hides
-        // automatically while typing (or when Stop/Sending is active).
-        // Also marks the enclosing composer card for Antigravity ambient glow.
+        // Force LiveCallButton to the exact far-right edge (Send button spot)
+        // using inline flex ordering and `display: contents` on intermediate
+        // wrappers so neither DSH CSS Module specificity nor slot wrappers can
+        // keep it left of the model selector.
         React.useEffect(function () {
           var btn = btnRef.current;
           if (!btn || typeof MutationObserver !== 'function') return;
 
-          function isSendOrStopButton(el) {
-            if (!el || el.tagName !== 'BUTTON' || el === btn || el.classList.contains('dsvm-call-btn')) return false;
-            if (el.hasAttribute('aria-busy') || el.hasAttribute('data-sending')) return true;
-            var al = (el.getAttribute('aria-label') || '').toLowerCase();
+          function isSendOrStopButton(node) {
+            if (!node || node.tagName !== 'BUTTON' || node === btn || node.classList.contains('dsvm-call-btn')) return false;
+            if (node.hasAttribute('aria-busy') || node.hasAttribute('data-sending')) return true;
+            var al = (node.getAttribute('aria-label') || '').toLowerCase();
             if (/отправ|останов|продолж|send|stop|continue/.test(al)) return true;
             return false;
           }
           function findSendBtn(container) {
-            var kids = container.children;
-            for (var i = 0; i < kids.length; i++) {
-              if (isSendOrStopButton(kids[i])) return kids[i];
+            if (!container || !container.children) return null;
+            for (var i = 0; i < container.children.length; i++) {
+              if (isSendOrStopButton(container.children[i])) return container.children[i];
             }
             return null;
           }
 
-          // Walk up until parent is the real InputBar `.trailing` containing Send/Stop.
-          // NOTE: Do NOT match the model picker button inside `standardControls`.
-          var slotItem = btn;
-          var std = btn.parentElement;
-          while (std && std.parentElement) {
-            if (findSendBtn(std.parentElement)) break;
-            slotItem = std;
-            std = std.parentElement;
+          var chain = [];
+          var cur = btn.parentElement;
+          while (cur && cur.parentElement && chain.length < 6) {
+            if (findSendBtn(cur.parentElement)) break;
+            chain.push(cur);
+            cur = cur.parentElement;
           }
+          var std = cur;
           var trailing = std && std.parentElement;
           if (!trailing || !std || !findSendBtn(trailing)) return;
 
-          // Locate the enclosing InputBar card (row parent -> card).
+          // Locate the enclosing InputBar card for ambient directional glow.
           var card = trailing.parentElement && trailing.parentElement.parentElement;
           if (card) { cardRef = card; }
 
-          std.setAttribute('data-dsvm-std', '1');
-          slotItem.setAttribute('data-dsvm-slot-item', '1');
-          trailing.setAttribute('data-dsvm-trailing', '1');
-
-          var markSiblings = function () {
-            var kids = std.children;
-            for (var i = 0; i < kids.length; i++) {
-              if (kids[i] !== slotItem && !kids[i].hasAttribute('data-dsvm-model-item')) {
-                kids[i].setAttribute('data-dsvm-model-item', '1');
-              }
-            }
-          };
-
           var sync = function () {
-            markSiblings();
+            // Unwrap slot wrappers + standardControls (unless hidden by DSH) so btn
+            // participates directly in `.trailing` flex ordering.
+            var stdHidden = !!std.hidden;
+            if (!stdHidden) std.style.setProperty('display', 'contents', 'important');
+            else std.style.removeProperty('display');
+
+            for (var ci = 0; ci < chain.length; ci++) {
+              chain[ci].style.setProperty('display', 'contents', 'important');
+            }
+
+            // Order model picker left (1), activity/Send/Stop middle (5), voice btn far right (99).
+            var modelAnchor = chain.length ? chain[chain.length - 1] : btn;
+            for (var si = 0; si < std.children.length; si++) {
+              var sk = std.children[si];
+              if (sk === modelAnchor) continue;
+              sk.style.setProperty('order', '1', 'important');
+            }
+
             var hasEnabledAction = false;
             var hasDisabledSend = false;
-            var kids = trailing.children;
-            for (var i = 0; i < kids.length; i++) {
-              var b = kids[i];
-              if (!isSendOrStopButton(b)) continue;
-              var isSending = b.hasAttribute('data-sending');
-              if (!b.disabled || isSending) hasEnabledAction = true;
-              else hasDisabledSend = true;
+            var sendNodes = [];
+            for (var ti = 0; ti < trailing.children.length; ti++) {
+              var tk = trailing.children[ti];
+              if (tk === std) continue;
+              tk.style.setProperty('order', '5', 'important');
+              if (isSendOrStopButton(tk)) {
+                sendNodes.push(tk);
+                var isSending = tk.hasAttribute('data-sending');
+                if (!tk.disabled || isSending) hasEnabledAction = true;
+                else hasDisabledSend = true;
+              }
             }
+
             var emptyDraft = hasDisabledSend && !hasEnabledAction;
             var st = store.get();
-            trailing.setAttribute('data-dsvm-empty', emptyDraft ? '1' : '0');
-            trailing.setAttribute('data-dsvm-live', st.liveActive ? '1' : '0');
+            btn.style.setProperty('order', '99', 'important');
+            btn.style.setProperty('margin-left', '0', 'important');
+
+            if (emptyDraft) {
+              // Empty draft: hide disabled Send arrow, show Live Voice in its exact spot.
+              for (var hi = 0; hi < sendNodes.length; hi++) {
+                sendNodes[hi].style.setProperty('display', 'none', 'important');
+              }
+              btn.style.removeProperty('display');
+            } else {
+              // Typing or generating: restore Send/Stop; hide voice btn unless call is active.
+              for (var ri = 0; ri < sendNodes.length; ri++) {
+                sendNodes[ri].style.removeProperty('display');
+              }
+              if (st.liveActive) btn.style.removeProperty('display');
+              else btn.style.setProperty('display', 'none', 'important');
+            }
+
             if (card) {
               if (st.liveActive || st.phase === 'speaking' || st.phase === 'connecting') {
                 card.setAttribute('data-dsvm-card-live', phaseKeyOf(st));
@@ -1325,11 +1303,16 @@ window.__ModuleLoader__.load({
           return function () {
             unsub();
             mo.disconnect();
-            trailing.removeAttribute('data-dsvm-trailing');
-            trailing.removeAttribute('data-dsvm-empty');
-            trailing.removeAttribute('data-dsvm-live');
-            std.removeAttribute('data-dsvm-std');
-            slotItem.removeAttribute('data-dsvm-slot-item');
+            std.style.removeProperty('display');
+            for (var ci = 0; ci < chain.length; ci++) chain[ci].style.removeProperty('display');
+            btn.style.removeProperty('order');
+            btn.style.removeProperty('margin-left');
+            btn.style.removeProperty('display');
+            for (var si = 0; si < std.children.length; si++) std.children[si].style.removeProperty('order');
+            for (var ti = 0; ti < trailing.children.length; ti++) {
+              trailing.children[ti].style.removeProperty('order');
+              if (isSendOrStopButton(trailing.children[ti])) trailing.children[ti].style.removeProperty('display');
+            }
             if (card) {
               card.removeAttribute('data-dsvm-card-live');
               card.style.removeProperty('--dsvm-glow');
@@ -1351,18 +1334,6 @@ window.__ModuleLoader__.load({
           content = IconSpinner(16);
         } else if (active && s.userMuted && s.phase !== 'speaking') {
           content = IconMicOff(15);
-        } else if (active) {
-          var mbars = [];
-          for (var i = 0; i < MINI_COUNT; i++) {
-            (function (idx) {
-              mbars.push(el('span', {
-                key: idx,
-                className: 'dsvm-mbar',
-                ref: function (n) { miniWaveBarsRef[idx] = n; },
-              }));
-            })(i);
-          }
-          content = el('span', { className: 'dsvm-mbars', 'aria-hidden': 'true' }, mbars);
         } else {
           content = IconWave(16);
         }
@@ -1472,112 +1443,105 @@ window.__ModuleLoader__.load({
         /* Shared typography & reset */
         '.dsvm-dock-wrap,.dsvm-call-btn,.dsvm-sidebar-btn,.dsvm-float-pill{font-family:var(--dsw-font-family,inherit);box-sizing:border-box;}',
 
-        /* Composer Live Call Button (colored accent, far-right edge replacing Send when empty) */
-        '.dsvm-call-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px;padding:0;border:0;border-radius:999px;corner-shape:round;background:linear-gradient(135deg,var(--dsw-alias-button-info-fill,#4d6bfe),#6b85ff);color:var(--dsw-alias-label-on-color,#fff);box-shadow:0 2px 10px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 35%,transparent);cursor:pointer;transition:background-color .16s ease,color .16s ease,box-shadow .2s ease,transform .12s ease;}',
+        /* Composer Live Call Button — Monochrome White (idle) / DeepSeek Blue (active) */
+        '.dsvm-call-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px;padding:0;border:0.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:999px;corner-shape:round;background:#ffffff;color:#151821;box-shadow:0 1px 4px rgba(0,0,0,.12);cursor:pointer;transition:background-color .16s ease,color .16s ease,box-shadow .2s ease,transform .12s ease;}',
         '.dsvm-call-btn svg{width:16px;height:16px;flex:none;display:block;}',
-        '.dsvm-call-btn:hover{background:linear-gradient(135deg,var(--dsw-alias-button-info-hover,#5d78ff),#7c94ff);box-shadow:0 3px 14px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 50%,transparent);transform:translateY(-0.5px);}',
+        '.dsvm-call-btn:hover{background:#f1f5ff;box-shadow:0 2px 10px rgba(77,107,254,.22);transform:translateY(-0.5px);}',
         '.dsvm-call-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px;}',
-        '.dsvm-call-active{background:linear-gradient(135deg,var(--dsw-alias-button-info-fill,#4d6bfe),#38bdf8);color:var(--dsw-alias-label-on-color,#fff);box-shadow:0 0 16px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 52%,transparent);}',
-        '.dsvm-call-active:hover{background:linear-gradient(135deg,var(--dsw-alias-button-info-hover,#5d78ff),#60a5fa);color:var(--dsw-alias-label-on-color,#fff);}',
-        '.dsvm-call-connecting{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.18));color:var(--dsw-alias-state-business-primary,#4d6bfe);box-shadow:none;}',
-        '.dsvm-call-connecting:hover{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.26));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
-        '.dsvm-call-listening{background:linear-gradient(135deg,#18a957,#eab308);color:#fff;box-shadow:0 0 0 0 color-mix(in srgb,#22c55e 48%,transparent);animation:dsvmCallRipple 1.8s ease-out infinite;}',
-        '.dsvm-call-listening:hover{background:linear-gradient(135deg,#22c55e,#facc15);color:#fff;}',
-        '.dsvm-call-thinking{background:linear-gradient(135deg,#f59e0b,#6366f1);color:#fff;box-shadow:0 0 14px rgba(245,158,11,.38);}',
-        '.dsvm-call-thinking:hover{background:linear-gradient(135deg,#fbbf24,#818cf8);color:#fff;}',
-        '.dsvm-call-muted{background:var(--dsw-specific-selector,rgba(128,128,128,.22));color:var(--dsw-alias-label-secondary,#81858c);box-shadow:none;}',
+        '.dsvm-call-active{border-color:transparent;background:var(--dsw-alias-button-info-fill,#4d6bfe);color:#ffffff;box-shadow:0 0 16px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 45%,transparent);}',
+        '.dsvm-call-active:hover{background:var(--dsw-alias-button-info-hover,#5d78ff);color:#ffffff;}',
+        '.dsvm-call-connecting{border-color:transparent;background:color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 20%,transparent);color:var(--dsw-alias-state-business-primary,#4d6bfe);box-shadow:none;}',
+        '.dsvm-call-connecting:hover{background:color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 28%,transparent);}',
+        '.dsvm-call-listening{background:var(--dsw-alias-button-info-fill,#4d6bfe);color:#ffffff;box-shadow:0 0 0 0 color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 45%,transparent);animation:dsvmCallRipple 1.9s ease-out infinite;}',
+        '.dsvm-call-thinking{background:var(--dsw-alias-button-info-fill,#4d6bfe);color:#ffffff;opacity:.92;}',
+        '.dsvm-call-muted{border-color:var(--dsw-alias-border-l2,rgba(128,128,128,.22));background:var(--dsw-specific-selector,rgba(128,128,128,.22));color:var(--dsw-alias-label-secondary,#81858c);box-shadow:none;}',
         '.dsvm-call-muted:hover{background:var(--dsw-alias-interactive-bg-hover-solid,rgba(128,128,128,.3));}',
-        '@keyframes dsvmCallRipple{0%{box-shadow:0 0 0 0 color-mix(in srgb,#22c55e 45%,transparent)}70%{box-shadow:0 0 0 8px transparent}100%{box-shadow:0 0 0 0 transparent}}',
+        '@keyframes dsvmCallRipple{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 45%,transparent)}70%{box-shadow:0 0 0 8px transparent}100%{box-shadow:0 0 0 0 transparent}}',
 
-        /* Antigravity slot swap: occupy exact far-right Send slot when draft is empty;
-           hide while user types (unless a live call is active). */
-        '[data-dsvm-trailing] > [data-dsvm-std]:not([hidden]){display:contents;}',
-        '[data-dsvm-trailing] [data-dsvm-model-item]{order:1;}',
-        '[data-dsvm-trailing] > :not([data-dsvm-std]){order:5;}',
-        '[data-dsvm-trailing] [data-dsvm-slot-item]{order:99;margin-left:0;}',
-        '[data-dsvm-trailing][data-dsvm-empty="1"] > button:not(.dsvm-call-btn):disabled:not([data-sending]){display:none!important;}',
-        '[data-dsvm-trailing][data-dsvm-empty="0"][data-dsvm-live="0"] [data-dsvm-slot-item]{display:none!important;}',
+        /* Directional monochrome white (left: user) / DeepSeek blue (right: AI) halo on composer card */
+        '[data-dsvm-card-live]{transition:box-shadow .35s ease;--dsvm-glow:0.45;}',
+        'body[data-ds-dark-theme] [data-dsvm-card-live="listening"]{box-shadow:0 0 0 1px rgba(255,255,255,calc(0.18 + var(--dsvm-glow)*0.24)),-14px 4px 36px rgba(255,255,255,calc(0.08 + var(--dsvm-glow)*0.16)),0 6px 28px rgba(77,107,254,0.08)!important;}',
+        'body:not([data-ds-dark-theme]) [data-dsvm-card-live="listening"]{box-shadow:0 0 0 1px color-mix(in srgb,var(--dsw-alias-state-business-primary,#4d6bfe) 28%,transparent),-10px 4px 26px rgba(100,116,139,calc(0.12 + var(--dsvm-glow)*0.14))!important;}',
+        '[data-dsvm-card-live="speaking"]{box-shadow:0 0 0 1px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) calc(30% + var(--dsvm-glow)*32%),transparent),14px 6px 38px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) calc(18% + var(--dsvm-glow)*24%),transparent)!important;}',
+        '[data-dsvm-card-live="thinking"],[data-dsvm-card-live="connecting"]{box-shadow:0 0 0 1px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 26%,transparent),0 6px 30px color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 14%,transparent)!important;}',
 
-        /* Antigravity iridescent glow halo around the composer card during live call */
-        '[data-dsvm-card-live]{transition:box-shadow .35s ease,border-color .35s ease;--dsvm-glow:0.45;}',
-        '[data-dsvm-card-live="listening"]{box-shadow:0 0 0 1px rgba(212,186,62,calc(0.28 + var(--dsvm-glow)*0.32)),0 6px 32px rgba(186,162,48,calc(0.16 + var(--dsvm-glow)*0.22)),0 0 56px rgba(34,197,94,calc(0.08 + var(--dsvm-glow)*0.16))!important;}',
-        '[data-dsvm-card-live="speaking"]{box-shadow:0 0 0 1px rgba(77,148,255,calc(0.32 + var(--dsvm-glow)*0.35)),0 6px 36px rgba(37,99,235,calc(0.22 + var(--dsvm-glow)*0.28)),0 0 60px rgba(56,189,248,calc(0.10 + var(--dsvm-glow)*0.18))!important;}',
-        '[data-dsvm-card-live="thinking"],[data-dsvm-card-live="connecting"]{box-shadow:0 0 0 1px rgba(114,137,255,calc(0.28 + var(--dsvm-glow)*0.28)),0 6px 32px rgba(99,102,241,calc(0.18 + var(--dsvm-glow)*0.22))!important;}',
-
-        /* Mini equalizer inside composer call button */
-        '.dsvm-mbars{display:inline-flex;align-items:center;gap:2px;height:16px;}',
-        '.dsvm-mbar{width:2.2px;height:5px;border-radius:999px;background:currentColor;transition:height 60ms linear;}',
-
-        /* Docked Live Voice Panel — Antigravity-style glass card with flowing aurora glow */
-        '.dsvm-dock-wrap{box-sizing:border-box;flex:none;position:relative;z-index:2;width:calc(100% - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,912px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));margin:0 auto 4px;padding:0 var(--dsh-composer-dock-inset,8px);--dsvm-glow:0.45;--dsvm-energy:0.2;animation:dsvmDockIn .2s cubic-bezier(.2,.8,.2,1);}',
+        /* Docked Live Voice Panel — Monochrome White + DeepSeek Blue glass card */
+        '.dsvm-dock-wrap{box-sizing:border-box;flex:none;position:relative;z-index:2;width:calc(100% - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,912px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));margin:0 auto 4px;padding:0 var(--dsh-composer-dock-inset,8px);--dsvm-glow:0.42;--dsvm-energy:0.2;--dsvm-scale:1;animation:dsvmDockIn .2s cubic-bezier(.2,.8,.2,1);}',
         '@keyframes dsvmDockIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}',
-        '.dsvm-dock-panel{position:relative;isolation:isolate;overflow:hidden;width:100%;box-sizing:border-box;border-radius:var(--dsw-radius-lg,18px);padding:10px 14px 12px;display:flex;flex-direction:column;gap:8px;color:var(--dsw-alias-label-primary,#e8eaed);box-shadow:0 8px 28px rgba(0,0,0,.22);}',
+        '.dsvm-dock-panel{position:relative;isolation:isolate;overflow:hidden;width:100%;box-sizing:border-box;border-radius:var(--dsw-radius-lg,18px);padding:10px 14px 12px;display:flex;flex-direction:column;gap:8px;color:var(--dsw-alias-label-primary,#e8eaed);box-shadow:0 8px 28px rgba(0,0,0,.16);}',
         '.dsvm-dock-panel::before{content:"";position:absolute;inset:0;z-index:-2;border-radius:inherit;background:var(--dsw-specific-menu,rgba(22,24,30,.92));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(20px));pointer-events:none;}',
         '.dsvm-dock-panel::after{content:"";position:absolute;inset:0;z-index:1;border:0.5px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-radius:inherit;pointer-events:none;}',
 
-        /* Iridescent flowing aurora layers (Antigravity live voice glow) */
-        '.dsvm-aurora,.dsvm-aurora-2{position:absolute;inset:-20% -15% -40%;z-index:-1;pointer-events:none;border-radius:inherit;filter:blur(34px);opacity:calc(var(--dsvm-glow,0.45)*0.85);transition:background .6s ease,opacity .25s ease;will-change:transform,opacity;}',
-        '.dsvm-aurora{animation:dsvmAuroraDriftA 6.5s ease-in-out infinite alternate;}',
-        '.dsvm-aurora-2{animation:dsvmAuroraDriftB 8.2s ease-in-out infinite alternate;opacity:calc(var(--dsvm-glow,0.45)*0.6);}',
-        '@keyframes dsvmAuroraDriftA{0%{transform:translate3d(-12%,10%,0) scale(1)}50%{transform:translate3d(6%,2%,0) scale(1.08)}100%{transform:translate3d(14%,12%,0) scale(0.98)}}',
-        '@keyframes dsvmAuroraDriftB{0%{transform:translate3d(12%,16%,0) scale(1.02)}50%{transform:translate3d(-8%,6%,0) scale(1.1)}100%{transform:translate3d(-14%,14%,0) scale(0.96)}}',
-        '[data-dsvm-phase="listening"] .dsvm-aurora{background:radial-gradient(60% 75% at 50% 95%,rgba(234,179,8,.58),rgba(34,197,94,.26) 45%,transparent 75%);}',
-        '[data-dsvm-phase="listening"] .dsvm-aurora-2{background:radial-gradient(50% 65% at 32% 95%,rgba(163,230,53,.42),rgba(250,204,21,.2) 50%,transparent 78%);}',
-        '[data-dsvm-phase="speaking"] .dsvm-aurora{background:radial-gradient(62% 78% at 50% 95%,rgba(59,130,246,.72),rgba(56,189,248,.34) 46%,transparent 76%);}',
-        '[data-dsvm-phase="speaking"] .dsvm-aurora-2{background:radial-gradient(52% 68% at 68% 95%,rgba(99,102,241,.5),rgba(14,165,233,.28) 50%,transparent 78%);}',
-        '[data-dsvm-phase="thinking"] .dsvm-aurora,[data-dsvm-phase="connecting"] .dsvm-aurora{background:radial-gradient(60% 75% at 50% 95%,rgba(99,102,241,.55),rgba(77,107,254,.3) 48%,transparent 76%);}',
-        '[data-dsvm-phase="thinking"] .dsvm-aurora-2,[data-dsvm-phase="connecting"] .dsvm-aurora-2{background:radial-gradient(52% 66% at 38% 95%,rgba(56,189,248,.42),rgba(168,85,247,.25) 50%,transparent 78%);}',
-        '[data-dsvm-phase="muted"] .dsvm-aurora,[data-dsvm-phase="muted"] .dsvm-aurora-2{background:radial-gradient(50% 60% at 50% 95%,rgba(148,163,184,.22),transparent 75%);opacity:.35;}',
-        '[data-dsvm-phase="error"] .dsvm-aurora{background:radial-gradient(55% 70% at 50% 95%,rgba(239,68,68,.38),transparent 75%);}',
+        /* Directional background light beam:
+           User speaking (listening) => WHITE beam shifted LEFT, scaling with mic volume
+           AI speaking (speaking)    => DeepSeek BLUE beam shifted RIGHT, scaling with TTS volume */
+        '.dsvm-aurora,.dsvm-aurora-2{position:absolute;inset:-24% -16% -46%;z-index:-1;pointer-events:none;border-radius:inherit;filter:blur(36px);will-change:transform,opacity;transition:background .55s ease,opacity .22s ease;}',
+        '.dsvm-aurora{opacity:calc(var(--dsvm-glow,0.42)*0.92);transform:scale(var(--dsvm-scale,1));}',
+        '.dsvm-aurora-2{opacity:calc(var(--dsvm-glow,0.42)*0.55);transform:scale(var(--dsvm-scale,1));}',
+
+        /* Dark theme: crisp white glow LEFT for user, DeepSeek blue glow RIGHT for AI */
+        'body[data-ds-dark-theme] [data-dsvm-phase="listening"] .dsvm-aurora{background:radial-gradient(54% 78% at 18% 92%,rgba(255,255,255,.52),rgba(226,232,240,.22) 45%,transparent 76%);animation:dsvmBeamLeft 5s ease-in-out infinite alternate;}',
+        'body[data-ds-dark-theme] [data-dsvm-phase="listening"] .dsvm-aurora-2{background:radial-gradient(46% 62% at 30% 95%,rgba(255,255,255,.26),rgba(77,107,254,.10) 55%,transparent 78%);animation:dsvmBeamLeft 6.5s ease-in-out infinite alternate-reverse;}',
+        /* Light theme: soft cool mist/slate beam LEFT for user so it stays visible on white */
+        'body:not([data-ds-dark-theme]) [data-dsvm-phase="listening"] .dsvm-aurora{background:radial-gradient(54% 78% at 18% 92%,rgba(148,163,184,.40),rgba(203,213,225,.24) 48%,transparent 78%);animation:dsvmBeamLeft 5s ease-in-out infinite alternate;}',
+        'body:not([data-ds-dark-theme]) [data-dsvm-phase="listening"] .dsvm-aurora-2{background:radial-gradient(42% 60% at 28% 95%,rgba(77,107,254,.16),transparent 76%);animation:dsvmBeamLeft 6.5s ease-in-out infinite alternate-reverse;}',
+
+        /* AI speaking: signature DeepSeek blue shifted RIGHT on both themes */
+        '[data-dsvm-phase="speaking"] .dsvm-aurora{background:radial-gradient(56% 80% at 82% 92%,color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 72%,transparent),color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 28%,transparent) 48%,transparent 78%);animation:dsvmBeamRight 4.6s ease-in-out infinite alternate;}',
+        '[data-dsvm-phase="speaking"] .dsvm-aurora-2{background:radial-gradient(44% 66% at 68% 95%,rgba(147,197,253,.38),color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 18%,transparent) 52%,transparent 78%);animation:dsvmBeamRight 6.2s ease-in-out infinite alternate-reverse;}',
+
+        /* Thinking / Connecting: calm centered white ↔ DeepSeek blue shimmer */
+        '[data-dsvm-phase="thinking"] .dsvm-aurora,[data-dsvm-phase="connecting"] .dsvm-aurora{background:radial-gradient(58% 76% at 50% 94%,color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 46%,transparent),transparent 76%);animation:dsvmBeamCenter 5.8s ease-in-out infinite alternate;}',
+        'body[data-ds-dark-theme] [data-dsvm-phase="thinking"] .dsvm-aurora-2,body[data-ds-dark-theme] [data-dsvm-phase="connecting"] .dsvm-aurora-2{background:radial-gradient(44% 64% at 44% 94%,rgba(255,255,255,.22),transparent 74%);animation:dsvmBeamCenter 7.2s ease-in-out infinite alternate-reverse;}',
+        'body:not([data-ds-dark-theme]) [data-dsvm-phase="thinking"] .dsvm-aurora-2,body:not([data-ds-dark-theme]) [data-dsvm-phase="connecting"] .dsvm-aurora-2{background:radial-gradient(44% 64% at 44% 94%,rgba(148,163,184,.24),transparent 74%);animation:dsvmBeamCenter 7.2s ease-in-out infinite alternate-reverse;}',
+
+        '[data-dsvm-phase="muted"] .dsvm-aurora,[data-dsvm-phase="muted"] .dsvm-aurora-2{background:radial-gradient(50% 60% at 50% 95%,rgba(148,163,184,.16),transparent 75%);opacity:.3;}',
+        '[data-dsvm-phase="error"] .dsvm-aurora{background:radial-gradient(55% 70% at 50% 95%,rgba(239,68,68,.28),transparent 75%);}',
         '[data-dsvm-phase="error"] .dsvm-aurora-2{opacity:0;}',
 
-        /* Top strip: 3-dot indicator + label + timer | live waveform | controls + End pill */
+        '@keyframes dsvmBeamLeft{0%{translate:-5% 4%}100%{translate:6% -2%}}',
+        '@keyframes dsvmBeamRight{0%{translate:5% 4%}100%{translate:-6% -2%}}',
+        '@keyframes dsvmBeamCenter{0%{translate:-10% 3%}100%{translate:10% -1%}}',
+
+        /* Top strip: 3-dot indicator + label + timer | clean spacer | controls + End pill */
         '.dsvm-dock-head{display:flex;align-items:center;gap:12px;min-height:30px;}',
         '.dsvm-status-group{display:flex;align-items:center;gap:8px;flex:none;min-width:0;}',
+        '.dsvm-spacer{flex:1;min-width:12px;}',
         '.dsvm-dots{display:inline-flex;align-items:center;gap:3px;flex:none;}',
         '.dsvm-dot-p{width:4px;height:4px;border-radius:50%;background:var(--dsw-alias-state-business-primary,#4d6bfe);opacity:.85;}',
-        '.dsvm-dots-listening .dsvm-dot-p{background:#eab308;animation:dsvmDotBounce 1.1s ease-in-out infinite;}',
-        '.dsvm-dots-speaking .dsvm-dot-p{background:#38bdf8;animation:dsvmDotBounce .85s ease-in-out infinite;}',
-        '.dsvm-dots-thinking .dsvm-dot-p,.dsvm-dots-connecting .dsvm-dot-p{background:#818cf8;animation:dsvmDotBounce 1s ease-in-out infinite;}',
+        '.dsvm-dots-listening .dsvm-dot-p{background:var(--dsw-alias-label-primary,#fff);animation:dsvmDotBounce 1.1s ease-in-out infinite;}',
+        '.dsvm-dots-speaking .dsvm-dot-p{background:var(--dsw-alias-state-business-primary,#4d6bfe);animation:dsvmDotBounce .85s ease-in-out infinite;}',
+        '.dsvm-dots-thinking .dsvm-dot-p,.dsvm-dots-connecting .dsvm-dot-p{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4d6bfe) 70%,var(--dsw-alias-label-primary,#fff));animation:dsvmDotBounce 1s ease-in-out infinite;}',
         '.dsvm-dots-muted .dsvm-dot-p{background:var(--dsw-alias-label-caption,#81858c);animation:none;}',
         '.dsvm-dots-error .dsvm-dot-p{background:var(--dsw-alias-state-error-primary,#ef4444);animation:none;}',
         '.dsvm-dots .dsvm-dot-p:nth-child(2){animation-delay:.16s;}',
         '.dsvm-dots .dsvm-dot-p:nth-child(3){animation-delay:.32s;}',
         '@keyframes dsvmDotBounce{0%,100%{transform:translateY(0);opacity:.55}50%{transform:translateY(-2px);opacity:1}}',
         '.dsvm-orb{width:8px;height:8px;border-radius:50%;flex:none;background:var(--dsw-alias-state-idle-primary,#6b7280);transition:background-color .16s ease;}',
-        '.dsvm-orb-connecting,.dsvm-orb-speaking{background:#38bdf8;animation:dsvmOrbPulse 1s ease-in-out infinite;}',
-        '.dsvm-orb-listening{background:#eab308;animation:dsvmOrbPulse 1.3s ease-in-out infinite;}',
-        '.dsvm-orb-thinking{background:#818cf8;animation:dsvmOrbPulse 1s ease-in-out infinite;}',
+        '.dsvm-orb-connecting,.dsvm-orb-speaking,.dsvm-orb-thinking{background:var(--dsw-alias-state-business-primary,#4d6bfe);animation:dsvmOrbPulse 1s ease-in-out infinite;}',
+        '.dsvm-orb-listening{background:var(--dsw-alias-label-primary,#fff);animation:dsvmOrbPulse 1.3s ease-in-out infinite;}',
         '.dsvm-orb-muted{background:var(--dsw-alias-label-caption,#81858c);}',
         '.dsvm-orb-error{background:var(--dsw-alias-state-error-primary,#ef4444);}',
         '@keyframes dsvmOrbPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.28);opacity:.65}}',
         '.dsvm-status-label{font-size:13px;font-weight:600;line-height:18px;color:var(--dsw-alias-label-primary,inherit);white-space:nowrap;}',
         '.dsvm-timer{font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary,#9aa0a6);font-variant-numeric:tabular-nums;white-space:nowrap;}',
 
-        /* 20-bar symmetrical live waveform */
-        '.dsvm-wave{flex:1;display:flex;align-items:center;justify-content:center;gap:2.5px;height:26px;min-width:60px;overflow:hidden;color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
-        '.dsvm-wave-listening{color:#facc15;}',
-        '.dsvm-wave-thinking{color:#818cf8;}',
-        '.dsvm-wave-speaking{color:#38bdf8;}',
-        '.dsvm-wave-muted,.dsvm-wave-ready,.dsvm-wave-disconnected,.dsvm-wave-error{color:var(--dsw-alias-label-caption,#81858c);opacity:.45;}',
-        '.dsvm-wbar{width:2.5px;height:3px;border-radius:999px;background:currentColor;opacity:.88;transition:height 55ms linear;}',
-
-        /* Inline controls + Antigravity End pill */
+        /* Inline controls + clean monochrome End pill */
         '.dsvm-actions{display:flex;align-items:center;gap:6px;flex:none;}',
-        '.dsvm-vsep{width:1px;height:16px;background:var(--dsw-alias-border-l2,rgba(255,255,255,.16));margin:0 2px;}',
-        '.dsvm-end-pill{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 11px;border:0;border-radius:999px;background:#cf3a3a;color:#fff;font-size:12.5px;font-weight:600;cursor:pointer;transition:background-color .14s ease,transform .12s ease;}',
-        '.dsvm-end-pill:hover{background:#e04646;}',
+        '.dsvm-vsep{width:1px;height:16px;background:var(--dsw-alias-border-l2,rgba(128,128,128,.22));margin:0 2px;}',
+        '.dsvm-end-pill{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 11px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2));border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.16));color:var(--dsw-alias-label-primary,inherit);font-size:12.5px;font-weight:600;cursor:pointer;transition:background-color .14s ease,color .14s ease,border-color .14s ease;}',
+        '.dsvm-end-pill:hover{background:var(--dsw-alias-button-info-fill,#4d6bfe);border-color:transparent;color:#fff;}',
         '.dsvm-end-pill svg{width:12px;height:12px;flex:none;}',
-        '.dsvm-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:999px;corner-shape:round;background:color-mix(in srgb,var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14)) 100%,transparent);color:var(--dsw-alias-label-secondary,#9aa0a6);cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
+        '.dsvm-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:999px;corner-shape:round;background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-secondary,#9aa0a6);cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
         '.dsvm-icon-btn:hover{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.24));color:var(--dsw-alias-label-primary,inherit);}',
         '.dsvm-icon-btn-sm{width:22px;height:22px;background:transparent;}',
         '.dsvm-icon-btn-active{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.22));color:var(--dsw-alias-label-primary,inherit);}',
-        '.dsvm-icon-btn-muted{color:#f59e0b;}',
-        '.dsvm-btn-interrupt{color:#38bdf8;}',
-        '.dsvm-btn-interrupt:hover{background:rgba(56,189,248,.18);color:#7dd3fc;}',
+        '.dsvm-icon-btn-muted{color:var(--dsw-alias-label-caption,#81858c);opacity:.72;}',
+        '.dsvm-btn-interrupt{color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-btn-interrupt:hover{background:color-mix(in srgb,var(--dsw-alias-button-info-fill,#4d6bfe) 18%,transparent);color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
         '.dsvm-btn-end:hover{background:var(--dsw-alias-interactive-bg-hover-danger,rgba(239,68,68,.15));color:var(--dsw-alias-state-error-primary,#ef4444);}',
 
-        /* Live transcript & Antigravity word-by-word highlighting */
+        /* Live transcript & Antigravity word-by-word highlighting (monochrome + DeepSeek blue) */
         '.dsvm-caption{font-size:14.5px;line-height:22px;padding:4px 2px 6px;max-height:120px;overflow-y:auto;word-break:break-word;font-weight:450;}',
         '.dsvm-caption-live{color:var(--dsw-alias-label-primary,inherit);}',
         '.dsvm-caption-muted{color:var(--dsw-alias-label-tertiary,#9aa0a6);font-size:13.5px;font-weight:400;}',
@@ -1586,11 +1550,11 @@ window.__ModuleLoader__.load({
         '.dsvm-committed{color:var(--dsw-alias-label-primary,inherit);}',
         '.dsvm-shimmer{color:var(--dsw-alias-label-tertiary,#9aa0a6);animation:dsvmShimmer 1.4s ease-in-out infinite;}',
         '@keyframes dsvmShimmer{0%,100%{opacity:.55}50%{opacity:1}}',
-        '.dsvm-caret{display:inline-block;width:2px;height:14px;margin-left:3px;vertical-align:-2px;border-radius:1px;background:#eab308;animation:dsvmBlink .95s steps(1) infinite;}',
+        '.dsvm-caret{display:inline-block;width:2px;height:14px;margin-left:3px;vertical-align:-2px;border-radius:1px;background:var(--dsw-alias-label-primary,#fff);animation:dsvmBlink .95s steps(1) infinite;}',
         '@keyframes dsvmBlink{0%,50%{opacity:1}51%,100%{opacity:0}}',
         '.dsvm-word{transition:color .09s ease;}',
         '.dsvm-word-done{color:var(--dsw-alias-label-primary,inherit);font-weight:500;}',
-        '.dsvm-word-now{color:#7dd3fc;font-weight:600;}',
+        '.dsvm-word-now{color:var(--dsw-alias-state-business-primary,#4d6bfe);font-weight:600;}',
         '.dsvm-word-next{color:var(--dsw-alias-label-caption,#81858c);font-weight:400;}',
 
         /* Error inline bar */
@@ -1605,7 +1569,7 @@ window.__ModuleLoader__.load({
         '.dsvm-hist-list{display:flex;flex-direction:column;gap:3px;}',
         '.dsvm-hist-row{display:flex;align-items:baseline;gap:6px;font-size:12px;line-height:16px;}',
         '.dsvm-hist-role{flex:none;font-size:10.5px;font-weight:500;min-width:40px;color:var(--dsw-alias-label-caption,#81858c);}',
-        '.dsvm-hist-transcript .dsvm-hist-role{color:var(--dsw-alias-state-success-primary,#18a957);}',
+        '.dsvm-hist-transcript .dsvm-hist-role{color:var(--dsw-alias-label-primary,inherit);}',
         '.dsvm-hist-tts .dsvm-hist-role{color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
         '.dsvm-hist-error .dsvm-hist-role,.dsvm-hist-error .dsvm-hist-text{color:var(--dsw-alias-state-error-primary,#ef4444);}',
         '.dsvm-hist-text{flex:1;min-width:0;color:var(--dsw-alias-label-secondary,inherit);word-break:break-word;}',
@@ -1626,8 +1590,8 @@ window.__ModuleLoader__.load({
         '.dsvm-sidebar-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-secondary,#9aa0a6);cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
         '.dsvm-sidebar-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,inherit);}',
         '.dsvm-sidebar-off{opacity:.48;}',
-        '.dsvm-sidebar-live{color:var(--dsw-alias-state-success-primary,#18a957);opacity:1;}',
-        '.dsvm-sidebar-dot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-success-primary,#18a957);}',
+        '.dsvm-sidebar-live{color:var(--dsw-alias-state-business-primary,#4d6bfe);opacity:1;}',
+        '.dsvm-sidebar-dot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-business-primary,#4d6bfe);}',
 
         /* Off-chat compact fallback pill */
         '.dsvm-float-pill{position:fixed;right:18px;bottom:18px;z-index:9999;display:flex;align-items:center;gap:8px;padding:6px 8px 6px 12px;border-radius:999px;background:var(--dsw-specific-menu,rgba(36,38,44,.92));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(14px));border:0.5px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));color:var(--dsw-alias-label-primary,#e8eaed);box-shadow:0 6px 20px rgba(0,0,0,.22);font-size:12.5px;}',

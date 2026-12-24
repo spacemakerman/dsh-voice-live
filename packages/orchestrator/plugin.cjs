@@ -428,14 +428,42 @@ return {
     ThreadManager.prototype.claimReply = function (id, msgId) {
       var w = this.state.replyWatch.get(id);
       if (!w || w.claimed) return;
-      if (w.msgId && msgId !== w.msgId) return;
+      if (w.msgId && msgId && msgId !== w.msgId) return;
       w.claimed = true;
       w.texts = [];
     };
+    ThreadManager.prototype.claimReplyByMessageId = function (msgId) {
+      if (!isNonEmptyString(msgId)) return;
+      for (var entry of this.state.replyWatch) {
+        var sid = entry[0];
+        var w = entry[1];
+        if (!w || w.claimed) continue;
+        if (w.msgId === msgId) {
+          w.claimed = true;
+          w.texts = [];
+          return;
+        }
+      }
+    };
     ThreadManager.prototype.touchReply = function (id, ev) {
       var w = this.state.replyWatch.get(id);
-      if (!w || !w.claimed) return;
-      if (ev && ev.type === 'assistant/message') {
+      if (!w || !ev || typeof ev.type !== 'string') return;
+      // Authoritative claim gate via session/event: DSH 0.3's agent/inbox/claimed
+      // omits `payload.agent`, so also confirm claim when our user/message lands
+      // in the durable session log.
+      if (!w.claimed && ev.type === 'user/message') {
+        var udata = ev.data;
+        var umsg = udata && udata.message;
+        var umid = umsg && typeof umsg.id === 'string' ? umsg.id : '';
+        var usrc = umsg && umsg.source && umsg.source.kind;
+        if ((w.msgId && umid === w.msgId) || usrc === 'plugin:voice') {
+          w.claimed = true;
+          w.texts = [];
+        }
+        return;
+      }
+      if (!w.claimed) return;
+      if (ev.type === 'assistant/message') {
         var t = assistantTextOf(ev);
         if (isNonEmptyString(t)) w.texts.push(t);
       }
@@ -744,9 +772,15 @@ return {
       return !!e && e.watching === true;
     };
     ThreadManager.prototype.announce = function (id, kind, text) {
-      // process-wide event announcements: priority 2, throttled >= 8s per session
+      // process-wide event announcements: priority 2, throttled >= 8s per session.
+      // Never speak background thread chatter during an active live call (burns
+      // Gemini TTS quota and reads status boilerplate instead of the real reply).
       var st = this.state;
       if (!this.watching(id)) return false;
+      if (st.liveMode) {
+        st.captions.push('status', text);
+        return false;
+      }
       if (!st.voice.enabled || st.muted || !st.voice.autoSpeakReports) return false;
       var now = Date.now();
       var last = this.lastSpoke.get(id) || {};
@@ -1582,7 +1616,7 @@ return {
       sttLanguage: undefined,
       vadSensitivity: 0.5,
       dailyCreditCap: undefined,
-      autoSpeakReports: true,
+      autoSpeakReports: false,
       hotkey: '',
     };
     var VOICE_TYPES = {
@@ -2071,7 +2105,8 @@ return {
               else state.threads.speakReply(id);
             }
           }
-          state.threads.announce(id, 'status', 'Thread "' + threadName(state, id) + '" is ' + status);
+          var ruStatus = status === 'running' ? 'выполняется' : (status === 'idle' ? 'готова' : status);
+          state.threads.announce(id, 'status', 'Задача «' + threadName(state, id) + '» ' + ruStatus);
         } catch (e) { console.error('[voice.orchestrator] agent/status listener: ' + String(e && e.message || e)); }
       });
       ctx.on('agent/error', function (payload) {
@@ -2136,13 +2171,13 @@ return {
       // //   the loop pulls the queued message into a turn.
       ctx.on('agent/inbox/claimed', function (payload) {
         try {
-          var agent = payload && payload.agent;
-          var id = agent && typeof agent.id === 'string' ? agent.id : null;
-          if (!id) return;
-          var m = payload.message;
+          var m = payload && payload.message;
           var msgId = m && typeof m.id === 'string' ? m.id : null;
           if (!msgId) return;
-          state.threads.claimReply(id, msgId);
+          var agent = payload && payload.agent;
+          var id = agent && typeof agent.id === 'string' ? agent.id : null;
+          if (id) state.threads.claimReply(id, msgId);
+          else state.threads.claimReplyByMessageId(msgId);
         } catch (e) { /* observer never throws */ }
       });
     }
