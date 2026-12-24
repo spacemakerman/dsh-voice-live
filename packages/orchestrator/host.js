@@ -787,16 +787,21 @@ return {
     ThreadManager.prototype.statusSummary = function () {
       var rows = this.rows();
       var running = 0, idle = 0;
+      var titled = [];
       for (var i = 0; i < rows.length; i++) {
         if (rows[i].status === 'running') running++;
         else if (rows[i].status === 'idle') idle++;
+        if (isNonEmptyString(rows[i].title) && rows[i].title.indexOf('session-') !== 0 && titled.length < 3) {
+          titled.push('«' + rows[i].title + '»');
+        }
       }
-      if (rows.length === 0) return 'No threads yet.';
-      var names = rows.slice(0, 3).map(function (r) { return '"' + (r.title || r.id) + '" ' + r.status; });
-      var tail = rows.length > 3 ? ' and ' + (rows.length - 3) + ' more' : '';
-      var text = rows.length + ' thread' + (rows.length === 1 ? '' : 's') + ' live' +
-        (running ? ', ' + running + ' running' : '') + (idle ? ', ' + idle + ' idle' : '') + ': ' + names.join(', ') + tail;
-      return text.slice(0, 500);
+      if (rows.length === 0) return 'Активных чатов пока нет.';
+      var parts = [];
+      if (running) parts.push('выполняется ' + running);
+      if (idle) parts.push('в ожидании ' + idle);
+      var summary = 'Всего чатов: ' + rows.length + (parts.length ? ' (' + parts.join(', ') + ')' : '') + '.';
+      if (titled.length) summary += ' Последние: ' + titled.join(', ') + '.';
+      return summary.slice(0, 400);
     };
 
     /* ================================================================== *
@@ -941,6 +946,13 @@ return {
       }
       var llm = st.svc.llm;
       var model = currentModel(st.svc);
+      // In continuous live voice chat, send ordinary speech directly to the
+      // open chat (route_current) so conversational follow-ups never get
+      // hijacked into thread-status dumps or waste extra router LLM latency.
+      if (st.liveMode) {
+        recordRoute(st, 'live-direct', 'route_current', null, startedAt, null);
+        return this.execute(transcript, { verb: 'route_current', text: transcript });
+      }
       // Degraded mode is explicit in captions/diagnostics; the target method
       // supplies its own single acknowledgement, avoiding "Working" + "Got it".
       if (!llm || !model.provider) {
@@ -1402,7 +1414,11 @@ return {
       if (type === 'stt.error') {
         var sttMsg = 'speech error: ' + String(obj.code || 'stt') + ' ' + String(obj.message || '');
         state.captions.push('error', sttMsg);
-        state.lastError = String(obj.message || obj.code || 'STT error').slice(0, 300);
+        var sttRaw = String(obj.message || obj.code || 'STT error').slice(0, 300);
+        // Idle 1008 abort happens when mic is paused; don't latch it as a hard host error.
+        if (!/The operation was aborted/i.test(sttRaw)) {
+          state.lastError = sttRaw;
+        }
         if (obj.code !== 'stt_net') {
           state.listening = false;
           state.liveMode = false;
@@ -1436,7 +1452,9 @@ return {
         return;
       }
       if (type === 'error') {
-        state.captions.push('error', String(obj.message || 'voice error' + (obj.code ? ' [' + obj.code + ']' : '')));
+        var errDetail = String(obj.message || 'voice error' + (obj.code ? ' [' + obj.code + ']' : ''));
+        state.captions.push('error', errDetail);
+        state.lastError = errDetail.slice(0, 300);
         return;
       }
     }
@@ -1723,6 +1741,15 @@ return {
           if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
           tunnel.sendJson({ type: 'listen.stop' });
           state.fsm.transition('ready', 'rpc-listen-stop');
+          return { ok: true };
+        },
+        'voice.listen.pause': function () {
+          // Pause STT upstream while keeping the live call & bound session alive.
+          state.listening = false;
+          state.lastPartial = '';
+          if (!state.conn || state.conn.closed) return { ok: true };
+          tunnel.sendJson({ type: 'listen.stop' });
+          state.fsm.transition('ready', 'rpc-listen-pause');
           return { ok: true };
         },
         'voice.call.stop': function () {

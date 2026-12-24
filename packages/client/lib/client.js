@@ -66,6 +66,11 @@ window.__ModuleLoader__.load({
       var lastLocalTransitionAt = 0;
       var liveGen = 0;
       var callTimerDisposer = null;
+      var IDLE_WARN_MS = 3 * 60 * 1000;   // 3 min silence -> spoken check-in
+      var IDLE_DROP_MS = 2 * 60 * 1000;   // +2 min after check-in -> auto hang-up
+      var idleLastActivityAt = 0;
+      var idleWarnedAt = 0;
+      var idleNotice = '';
       var glowTargetRef = null;  // LiveVoiceDock wrapper for audio-reactive aurora glow
       var cardRef = null;        // DSH composer card for ambient lit border
       var animRaf = 0;
@@ -107,18 +112,71 @@ window.__ModuleLoader__.load({
         return problems;
       }
 
-      /* ============ call duration timer ============ */
+      function markActivity() {
+        idleLastActivityAt = Date.now();
+        idleWarnedAt = 0;
+        if (idleNotice) {
+          idleNotice = '';
+          if (store.get().errorText === 'Лайв-чат отключён из-за неактивности.') {
+            store.set({ errorText: '' });
+          }
+        }
+      }
+      function formatVoiceError(code, rawMessage) {
+        var msg = String(rawMessage || code || '').trim();
+        var lower = (String(code || '') + ' ' + msg).toLowerCase();
+        if (
+          /429|resource_exhausted|quota|rate.?limit|too many requests|per.?day|per.?minute|exceeded.*limit/.test(lower)
+        ) {
+          return 'Достигнут лимит запросов или квоты модели Gemini. Подождите немного или смените TTS-модель в меню (≡).';
+        }
+        if (
+          /token|credit|balance|billing|insufficient|payment|fund|depleted/.test(lower)
+        ) {
+          return 'Закончились токены или квота аккаунта модели. Проверьте баланс/тариф API или выберите другую модель.';
+        }
+        if (
+          /tts_auth|stt_auth|api[ _-]?key|unauthenticated|permission_denied|401|403/.test(lower)
+        ) {
+          return 'Ошибка доступа к Gemini API (проверьте GEMINI_API_KEY / GOOGLE_API_KEY).';
+        }
+        if (/the operation was aborted|1008/.test(lower)) {
+          return 'Соединение с Gemini Live сброшено, переподключаюсь…';
+        }
+        return msg || 'Неизвестная ошибка голосового модуля';
+      }
+
+      /* ============ call duration + inactivity monitor ============ */
       function startCallTimer() {
         stopCallTimer();
         var started = Date.now();
+        idleLastActivityAt = started;
+        idleWarnedAt = 0;
         store.set({ callStartedAt: started, callElapsedSec: 0 });
         callTimerDisposer = ctx.interval(function () {
-          if (!store.get().liveActive) { stopCallTimer(); return; }
-          store.set({ callElapsedSec: Math.max(0, Math.floor((Date.now() - started) / 1000)) });
+          var st = store.get();
+          if (!st.liveActive) { stopCallTimer(); return; }
+          var now = Date.now();
+          store.set({ callElapsedSec: Math.max(0, Math.floor((now - started) / 1000)) });
+          // Only warn when waiting on the user (not while muted, thinking, or speaking).
+          if (st.userMuted || st.phase !== 'listening') return;
+          if (!idleWarnedAt && now - idleLastActivityAt >= IDLE_WARN_MS) {
+            idleWarnedAt = now;
+            var checkInText = 'Вы ещё здесь? Если нет, я отключусь через пару минут.';
+            store.set({ lastCommitted: '', partial: '', speakingText: checkInText, speakProgress: 0 });
+            rpc('voice.tts.say', { text: checkInText, priority: 1 });
+          } else if (idleWarnedAt && now - idleWarnedAt >= IDLE_DROP_MS) {
+            idleNotice = 'Лайв-чат отключён из-за неактивности.';
+            endLiveLocal();
+            store.set({ errorText: idleNotice });
+            rpc('voice.call.stop');
+          }
         }, 1000);
       }
       function stopCallTimer() {
         if (callTimerDisposer) { try { callTimerDisposer(); } catch (e) {} callTimerDisposer = null; }
+        idleLastActivityAt = 0;
+        idleWarnedAt = 0;
         store.set({ callStartedAt: 0, callElapsedSec: 0 });
       }
       function formatDuration(sec) {
@@ -251,6 +309,7 @@ window.__ModuleLoader__.load({
         speakSync.active = false;
         speakSync.duration = 0;
         if (st.liveActive && !st.userMuted) {
+          if (!idleWarnedAt) markActivity();
           markLocal({ phase: 'listening', speakingText: '', speakProgress: 0 });
           if (!mic.stream) startMic();
         } else if (st.liveActive && st.userMuted) {
@@ -280,10 +339,12 @@ window.__ModuleLoader__.load({
             }
             break;
           case 'stt.partial':
+            markActivity();
             if (store.get().phase === 'speaking') bargeIn();
             store.set({ partial: typeof msg.text === 'string' ? msg.text : '', errorText: '' });
             break;
           case 'stt.committed':
+            markActivity();
             markLocal({
               lastCommitted: msg.text || '',
               partial: '',
@@ -292,9 +353,10 @@ window.__ModuleLoader__.load({
             });
             break;
           case 'stt.error': {
-            var sttDetail = String(msg.message || msg.code || 'ошибка распознавания');
+            if (store.get().userMuted && msg.code === 'stt_net') break; // expected idle close while paused
+            var friendlyStt = formatVoiceError(msg.code, msg.message);
             if (msg.code === 'stt_net') {
-              store.set({ errorText: 'STT: переподключение… (' + sttDetail + ')' });
+              store.set({ errorText: friendlyStt });
             } else {
               stopMic();
               stopCallTimer();
@@ -302,7 +364,7 @@ window.__ModuleLoader__.load({
                 liveActive: false,
                 userMuted: false,
                 phase: 'ready',
-                errorText: 'Ошибка микрофона / STT: ' + sttDetail,
+                errorText: friendlyStt,
               });
             }
             break;
@@ -336,14 +398,14 @@ window.__ModuleLoader__.load({
           case 'tts.error': {
             mic.suppress = false; // playback pipeline failed: never stay muted
             resetPlayback();
-            var ttsMsg = String(msg.message || msg.code || 'ошибка синтеза речи');
-            store.set({ errorText: 'Озвучка недоступна: ' + ttsMsg });
+            var friendlyTts = formatVoiceError(msg.code, msg.message);
+            store.set({ errorText: 'Озвучка недоступна: ' + friendlyTts });
             resumeListeningAfterSpeech();
             break;
           }
           case 'error':
             console.error('[dsvm]', msg.code, msg.message);
-            if (msg.message) store.set({ errorText: String(msg.message) });
+            if (msg.message) store.set({ errorText: formatVoiceError(msg.code, msg.message) });
             break;
           default:
             break;
@@ -405,8 +467,8 @@ window.__ModuleLoader__.load({
             if (typeof st.partial === 'string' && st.partial !== '' && cur.phase === 'listening') {
               patch.partial = st.partial;
             }
-            if (typeof st.lastError === 'string' && st.lastError && !cur.errorText) {
-              patch.errorText = st.lastError;
+            if (typeof st.lastError === 'string' && st.lastError && !cur.errorText && !cur.userMuted) {
+              patch.errorText = formatVoiceError('', st.lastError);
             }
           }
           store.set(patch);
@@ -655,19 +717,31 @@ window.__ModuleLoader__.load({
         if (!st.liveActive) return;
         seedPlayCtx();
         if (!st.userMuted) {
-          store.set({ userMuted: true, level: 0 });
+          store.set({ userMuted: true, level: 0, errorText: '' });
           stopMic();
+          // Cleanly pause upstream STT so Gemini Live doesn't abort the idle WS after 30s.
+          rpc('voice.listen.pause');
           if (st.phase === 'listening') markLocal({ phase: 'ready' });
         } else {
-          store.set({ userMuted: false });
+          markActivity();
+          store.set({ userMuted: false, errorText: '' });
           if (play.activeCount <= 0) {
             markLocal({ phase: 'listening' });
-            startMic();
+            startMic().then(function (ok) {
+              if (ok && store.get().liveActive && !store.get().userMuted) {
+                rpc('voice.listen.start', {
+                  mode: 'live',
+                  commit: 'vad',
+                  sessionId: store.get().activeSessionId || '',
+                });
+              }
+            });
           }
         }
       }
       function interruptSpeech() {
         seedPlayCtx();
+        markActivity();
         bargeIn();
         rpc('voice.error.clear');
         resumeListeningAfterSpeech();
@@ -1030,8 +1104,12 @@ window.__ModuleLoader__.load({
                 s.partial,
                 el('span', { className: 'dsvm-caret' }))
             : el('div', { className: 'dsvm-caption dsvm-caption-muted' },
-                s.lastCommitted ? el('span', { className: 'dsvm-last-dim' }, s.lastCommitted + ' · ') : null,
-                'Говорите — я слушаю…');
+                s.speakingText
+                  ? s.speakingText
+                  : [
+                      s.lastCommitted ? el('span', { key: 'l', className: 'dsvm-last-dim' }, s.lastCommitted + ' · ') : null,
+                      'Говорите — я слушаю…',
+                    ]);
         }
 
         var drawerNode = null;
@@ -1354,22 +1432,6 @@ window.__ModuleLoader__.load({
         }, content);
       }
 
-      /* ============ Sidebar footer power button ============ */
-      function SidebarToggle() {
-        var s = useStore();
-        var off = s.powered === false || (!s.powered && s.phase === 'disconnected');
-        return el('button', {
-          type: 'button',
-          className: 'dsvm-sidebar-btn' + (off ? ' dsvm-sidebar-off' : '') + (s.liveActive ? ' dsvm-sidebar-live' : ''),
-          title: off ? 'Включить голосовой движок' : 'Выключить голосовой движок',
-          'aria-label': off ? 'Включить голосовой движок' : 'Выключить голосовой движок',
-          onClick: function () { s.powered ? powerOff() : powerOn(); },
-        },
-          el('span', { className: 'dsvm-sidebar-icon' }, off ? IconMicOff(15) : IconMic(15)),
-          s.liveActive ? el('span', { className: 'dsvm-sidebar-dot' }) : null
-        );
-      }
-
       /* ============ Off-chat fallback pill (ONLY when dock is not mounted) ============ */
       function FallbackPill() {
         var s = useStore();
@@ -1441,7 +1503,7 @@ window.__ModuleLoader__.load({
       }
       insertCss([
         /* Shared typography & reset */
-        '.dsvm-dock-wrap,.dsvm-call-btn,.dsvm-sidebar-btn,.dsvm-float-pill{font-family:var(--dsw-font-family,inherit);box-sizing:border-box;}',
+        '.dsvm-dock-wrap,.dsvm-call-btn,.dsvm-float-pill{font-family:var(--dsw-font-family,inherit);box-sizing:border-box;}',
 
         /* Composer Live Call Button — Monochrome White (idle) / DeepSeek Blue (active) */
         '.dsvm-call-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px;padding:0;border:0.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:999px;corner-shape:round;background:#ffffff;color:#151821;box-shadow:0 1px 4px rgba(0,0,0,.12);cursor:pointer;transition:background-color .16s ease,color .16s ease,box-shadow .2s ease,transform .12s ease;}',
@@ -1586,13 +1648,6 @@ window.__ModuleLoader__.load({
         '.dsvm-text-btn:hover{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.22));}',
         '.dsvm-hotkey-chip{font-size:10.5px;padding:1px 6px;border-radius:6px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));color:var(--dsw-alias-label-tertiary,#9aa0a6);}',
 
-        /* Sidebar power icon button */
-        '.dsvm-sidebar-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-secondary,#9aa0a6);cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
-        '.dsvm-sidebar-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,inherit);}',
-        '.dsvm-sidebar-off{opacity:.48;}',
-        '.dsvm-sidebar-live{color:var(--dsw-alias-state-business-primary,#4d6bfe);opacity:1;}',
-        '.dsvm-sidebar-dot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-business-primary,#4d6bfe);}',
-
         /* Off-chat compact fallback pill */
         '.dsvm-float-pill{position:fixed;right:18px;bottom:18px;z-index:9999;display:flex;align-items:center;gap:8px;padding:6px 8px 6px 12px;border-radius:999px;background:var(--dsw-specific-menu,rgba(36,38,44,.92));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(14px));border:0.5px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));color:var(--dsw-alias-label-primary,#e8eaed);box-shadow:0 6px 20px rgba(0,0,0,.22);font-size:12.5px;}',
         '.dsvm-float-label{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
@@ -1617,7 +1672,7 @@ window.__ModuleLoader__.load({
         }, LiveVoiceDock);
       });
 
-      // Live Call button right in the composer trailing toolbar (next to model & send)
+      // Live Call button right in the composer trailing toolbar (replaces Send when empty)
       slots.inject('conversation.input.right', function () {
         return slots.register({
           name: 'conversation.input.right',
@@ -1625,14 +1680,6 @@ window.__ModuleLoader__.load({
           order: 10,
           inject: function (sessionId) { return { sessionId: sessionId || '' }; },
         }, LiveCallButton);
-      });
-
-      // Subtle sidebar footer power toggle
-      slots.inject('sidebar.footer.action', function () {
-        return slots.register({
-          name: 'sidebar.footer.action',
-          id: 'dsh-voice-toggle',
-        }, SidebarToggle);
       });
 
       // Off-chat fallback pill (hidden whenever composer dock is mounted)

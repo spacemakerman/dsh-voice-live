@@ -6,14 +6,13 @@
   the engine if off, connects WS, acquires mic, binds active `sessionId`, starts continuous
   listening) or cleanly ends the active call.
 - `conversation.input.dock` `dsh-voice-dock` (order 50): docked live voice panel directly
-  above the composer card using DSH's glass dock tokens (`--dsw-specific-menu`,
-  `--dsw-menu-backdrop-filter`, `--dsw-alias-border-l2`). Hidden while idle. Shows status orb,
-  label, call timer, 20-bar real-time waveform (`AnalyserNode` on mic & playback),
-  Antigravity-style word-by-word synced caption during TTS, inline Mute / Interrupt /
-  History & Threads drawer / End Call controls, and inline error banner.
-- `sidebar.footer.action` `dsh-voice-toggle`: crisp SVG mic power toggle with live dot.
+  above the composer card in monochrome white / DeepSeek brand blue with directional
+  background glow (left white = user speech, right blue = AI speech), word-by-word synced
+  caption, inline Mute (pauses upstream STT cleanly), Interrupt, History/Models drawer
+  (includes engine power toggle), and Stop pill. Hidden while idle.
 - `shell.overlay` `dsh-voice-pill` (order 50): compact fallback pill rendered ONLY when
   a live call/error is active and no composer dock is currently mounted (e.g. non-chat pages).
+  The legacy `sidebar.footer.action` mic button has been removed.
 
 ## States & protocol
 - Host FSM: `disconnected | ready | listening | thinking | speaking` (+ client `connecting`
