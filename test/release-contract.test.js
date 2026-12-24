@@ -25,17 +25,25 @@ test('host source and shipped wrapper preserve initial thread delivery', () => {
   }
 });
 
-test('HTTP RPC requires same-origin JSON requests in both host artifacts', () => {
+test('HTTP RPC accepts Electron-forwarded loopback requests but still requires same-origin JSON otherwise', () => {
   for (const file of ['packages/orchestrator/host.js', 'packages/orchestrator/plugin.cjs']) {
     const code = read(file);
     assert.match(code, /code: 'origin_denied'/);
     assert.match(code, /code: 'loopback_required'/);
     assert.match(code, /code: 'loopback_host_required'/);
     assert.match(code, /function isLoopbackHost\(value\)/);
-    assert.match(code, /if \(!origin \|\|/);
+    assert.match(code, /var electronForwarded = !origin && !fetchSite;/);
+    assert.match(code, /if \(!electronForwarded && \(!origin \|\|/);
     assert.match(code, /fetchSite !== 'same-origin'/);
     assert.match(code, /contentType\.indexOf\('application\/json'\) !== 0/);
   }
+});
+
+test('desktop client uses the injected DSH transport host for its voice WebSocket', () => {
+  const code = read('packages/client/lib/client.js');
+  assert.match(code, /globalThis\.__DSH_TRANSPORT__/);
+  assert.match(code, /transport\.streamBaseUrl/);
+  assert.match(code, /new WebSocket\(voiceWsUrl\(res\.token\)\)/);
 });
 
 test('browser bundle loads and exports the Cordis client face', () => {

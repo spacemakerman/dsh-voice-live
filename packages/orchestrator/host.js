@@ -1754,7 +1754,13 @@ return {
       }
       var origin = String(headers.origin || '');
       var fetchSite = String(headers['sec-fetch-site'] || '').toLowerCase();
-      if (!origin || (origin !== 'http://' + host && origin !== 'https://' + host)) {
+      // DSH Desktop proxies dsh-app://app requests through Electron's main
+      // process: it strips Origin/Sec-Fetch-Site and replaces the private host
+      // session cookie before the request reaches this already-authenticated
+      // loopback route. Allow exactly that headerless shape; browser-originated
+      // requests still have to carry a same-origin Origin below.
+      var electronForwarded = !origin && !fetchSite;
+      if (!electronForwarded && (!origin || (origin !== 'http://' + host && origin !== 'https://' + host))) {
         reply(403, { ok: false, error: { code: 'origin_denied', message: 'same-origin request required' } });
         return;
       }

@@ -103,3 +103,16 @@ from one local dependency. The client registration id is changed from
 `deepseek-voice-mode-ui` to the bundle package name `deepseek-voice-mode`; its
 browser UI and audio pipeline are otherwise untouched. `plugin.cjs` is a
 verbatim wrapper regenerated from `host.js`.
+
+## G5. DSH Desktop `dsh-app://app` transport
+
+DSH Desktop serves the renderer from the custom origin `dsh-app://app`, not
+from the loopback HTTP port. Electron's main process forwards `dsh-app://app/`
+requests to the owned Host with its private session cookie, and strips
+`Origin` / `Sec-Fetch-Site` while doing so. The host's voice RPC accepts that
+headerless shape because DSH's authentication gate has already run; ordinary
+browser requests still require the same-origin Origin header. The Desktop page
+advertises `window.__DSH_TRANSPORT__.streamBaseUrl` (`http://127.0.0.1:<port>`);
+the client uses it for the voice WebSocket, and Electron's main process adds
+the session cookie to the loopback upgrade. Plain Web deployments continue to
+use relative RPC URLs and `location.host`.

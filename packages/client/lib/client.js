@@ -73,6 +73,22 @@ window.__ModuleLoader__.load({
       function wsSend(obj) {
         if (net.ws && net.ws.readyState === 1) { try { net.ws.send(JSON.stringify(obj)); } catch (e) {} }
       }
+      // DSH Desktop serves the page from dsh-app://app/ (host "app" is not a
+      // network address). Its injected transport advertises the real loopback
+      // host; Electron's main process adds the private auth cookie to this
+      // WS://127.0.0.1 request. Plain Web-hosted DSH keeps using location.host.
+      function voiceWsUrl(token) {
+        var transport = globalThis.__DSH_TRANSPORT__;
+        if (transport && typeof transport.streamBaseUrl === 'string' && transport.streamBaseUrl) {
+          try {
+            var base = new URL(transport.streamBaseUrl);
+            var scheme = base.protocol === 'https:' ? 'wss:' : 'ws:';
+            return scheme + '//' + base.host + '/__dsh-voice/ws?t=' + encodeURIComponent(token);
+          } catch (e) {}
+        }
+        var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+        return proto + location.host + '/__dsh-voice/ws?t=' + encodeURIComponent(token);
+      }
       // Resolve once the audio WS is open (or false after 4s timeout).
       function wsReady() {
         if (net.ws && net.ws.readyState === 1) return Promise.resolve(true);
@@ -93,9 +109,8 @@ window.__ModuleLoader__.load({
         net.closedByUs = false;
         rpc('voice.handshake').then(function (res) {
           if (!res || !res.ok || !res.token) { scheduleReconnect(); return; }
-          var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
           var ws;
-          try { ws = new WebSocket(proto + location.host + '/__dsh-voice/ws?t=' + res.token); }
+          try { ws = new WebSocket(voiceWsUrl(res.token)); }
           catch (e) { scheduleReconnect(); return; }
           net.ws = ws;
           net.helloToken = res.token;

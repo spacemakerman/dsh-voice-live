@@ -63,6 +63,12 @@ from one package.
    key: the plugin reuses `GOOGLE_API_KEY` automatically. In the sidebar you
    should now see the voice controls; the default voice is `Kore`.
 
+In DSH Desktop the renderer runs on the internal `dsh-app://app` origin. The
+client uses the transport's advertised loopback URL for its audio WebSocket,
+and the host accepts Electron's authenticated forwarded RPC requests. After a
+local source change that touches the host/client, fully restart the Desktop
+app so both halves reload from the bundle.
+
 ### Through the CLI
 
 1. Clone the fork and note its absolute path (`<ABS>`).
