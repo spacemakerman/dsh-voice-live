@@ -56,6 +56,7 @@ window.__ModuleLoader__.load({
         speakProgress: 0,        // 0..1 synchronized with AudioContext playback
         level: 0,                // 0..1 live mic or playback level
         hotkey: '',
+        models: { stt: 'gemini-transcribe-live-1', tts: 'gemini-3.8-flash-lite-tts', voice: 'Kore' },
         activeSessionId: '',     // chat sessionId currently bound to live call
         errorText: '',
         drawerOpen: false,       // expandable captions/threads drawer inside dock
@@ -382,6 +383,7 @@ window.__ModuleLoader__.load({
             helperReady: !!(st.helper && st.helper.running && st.helper.ready),
             muted: st.muted === true,
             captions: Array.isArray(st.captions) ? st.captions : cur.captions,
+            models: (st.models && typeof st.models === 'object') ? st.models : cur.models,
           };
           var withinLocalGuard = (Date.now() - lastLocalTransitionAt) < 2500;
           if (!withinLocalGuard && cur.phase !== 'connecting') {
@@ -927,10 +929,16 @@ window.__ModuleLoader__.load({
       }
       function IconSpinner(size) {
         return el('svg', {
-          viewBox: '0 0 16 16', width: size || 16, height: size || 16, fill: 'none', className: 'dsvm-spin', 'aria-hidden': 'true',
+          viewBox: '0 0 16 16',
+          width: size || 16,
+          height: size || 16,
+          fill: 'none',
+          className: 'dsvm-spin',
+          style: { width: (size || 16) + 'px', height: (size || 16) + 'px', flex: 'none' },
+          'aria-hidden': 'true',
         }, [
-          el('circle', { key: 'bg', cx: 8, cy: 8, r: 6, stroke: 'currentColor', strokeOpacity: 0.25, strokeWidth: 1.8 }),
-          el('path', { key: 'arc', d: 'M8 2a6 6 0 0 1 6 6', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' }),
+          el('circle', { key: 'bg', cx: 8, cy: 8, r: 5.5, fill: 'none', stroke: 'currentColor', strokeOpacity: 0.28, strokeWidth: 1.8 }),
+          el('path', { key: 'arc', d: 'M8 2.5a5.5 5.5 0 0 1 5.5 5.5', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' }),
         ]);
       }
 
@@ -973,6 +981,7 @@ window.__ModuleLoader__.load({
       function LiveVoiceDock(props) {
         var s = useStore();
         var sessionId = props && props.sessionId ? String(props.sessionId) : '';
+        var wrapRef = React.useRef(null);
         React.useEffect(function () {
           store.set({ dockCount: store.get().dockCount + 1 });
           if (sessionId) bindActiveSession(sessionId);
@@ -985,6 +994,25 @@ window.__ModuleLoader__.load({
             ensureWaveformLoop();
           }
         }, [s.liveActive, s.phase]);
+        // Compensate negative margin-bottom from preceding QueueDock so panels
+        // stack cleanly with zero overlap above InputBar.
+        React.useEffect(function () {
+          var node = wrapRef.current;
+          if (!node || typeof getComputedStyle !== 'function') return;
+          var syncGap = function () {
+            var prev = node.previousElementSibling;
+            if (!prev) { node.style.marginTop = ''; return; }
+            var mb = parseFloat(getComputedStyle(prev).marginBottom || '0');
+            if (isFinite(mb) && mb < 0) node.style.marginTop = (-mb + 2) + 'px';
+            else node.style.marginTop = '';
+          };
+          syncGap();
+          var parent = node.parentElement;
+          if (!parent || typeof MutationObserver !== 'function') return;
+          var mo = new MutationObserver(syncGap);
+          mo.observe(parent, { childList: true });
+          return function () { mo.disconnect(); };
+        });
 
         var visible = s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.drawerOpen || !!s.errorText;
         if (!visible) return null;
@@ -1057,17 +1085,40 @@ window.__ModuleLoader__.load({
               threadRows
             ) : null,
             el('div', { className: 'dsvm-drawer-footer' },
-              el('button', {
-                type: 'button',
-                className: 'dsvm-text-btn',
-                onClick: function () { s.powered ? powerOff() : powerOn(); },
-              }, s.powered ? 'Выключить голосовой движок' : 'Включить голосовой движок'),
-              s.hotkey ? el('span', { className: 'dsvm-hotkey-chip' }, s.hotkey) : null
+              el('div', { className: 'dsvm-model-row' },
+                el('span', { className: 'dsvm-model-label' }, 'TTS:'),
+                el('select', {
+                  className: 'dsvm-model-select',
+                  value: (s.models && s.models.tts) || 'gemini-3.8-flash-lite-tts',
+                  onChange: function (e) {
+                    var val = e.target && e.target.value;
+                    if (!val) return;
+                    store.set({ models: Object.assign({}, store.get().models || {}, { tts: val }) });
+                    rpc('voice.config.set', { patch: { ttsModel: val } });
+                  },
+                },
+                  el('option', { value: 'gemini-3.8-flash-lite-tts' }, '3.8 Flash Lite (быстрая)'),
+                  el('option', { value: 'gemini-3.8-flash-tts' }, '3.8 Flash (качество)'),
+                  el('option', { value: 'gemini-3.1-flash-tts-preview' }, '3.1 Flash Preview')
+                )
+              ),
+              el('div', { className: 'dsvm-drawer-footer-actions' },
+                el('button', {
+                  type: 'button',
+                  className: 'dsvm-text-btn',
+                  onClick: function () { s.powered ? powerOff() : powerOn(); },
+                }, s.powered ? 'Выключить движок' : 'Включить движок'),
+                s.hotkey ? el('span', { className: 'dsvm-hotkey-chip' }, s.hotkey) : null
+              ),
+              el('div', { className: 'dsvm-model-meta' },
+                'STT: ' + ((s.models && s.models.stt) || 'gemini-transcribe-live-1') +
+                ' · Голос: ' + ((s.models && s.models.voice) || 'Kore')
+              )
             )
           );
         }
 
-        return el('div', { className: 'dsvm-dock-wrap', 'data-dsvm-phase': pk },
+        return el('div', { className: 'dsvm-dock-wrap', ref: wrapRef, 'data-dsvm-phase': pk },
           el('div', { className: 'dsvm-dock-panel' },
             el('div', { className: 'dsvm-dock-head' },
               el('div', { className: 'dsvm-status-group' },
@@ -1137,22 +1188,95 @@ window.__ModuleLoader__.load({
         );
       }
 
-      /* ============ Composer Live Call Button (conversation.input.right) ============ */
+      /* ============ Composer Live Call Button (Antigravity: replaces Send when draft empty) ============ */
       function LiveCallButton(props) {
         var s = useStore();
         var sessionId = props && props.sessionId ? String(props.sessionId) : '';
+        var btnRef = React.useRef(null);
         React.useEffect(function () {
           if (sessionId && s.liveActive) bindActiveSession(sessionId);
         }, [sessionId, s.liveActive]);
 
+        // Attach to DSH InputBar trailing toolbar so our button occupies the
+        // exact right-hand Send button slot when the draft is empty and hides
+        // automatically while typing (or when Stop/Sending is active).
+        React.useEffect(function () {
+          var btn = btnRef.current;
+          if (!btn || typeof MutationObserver !== 'function') return;
+          // Walk up to standardControls (contains right + model) and trailing (also contains Send/Stop).
+          var slotItem = btn;
+          var std = btn.parentElement;
+          while (std && std.parentElement) {
+            var next = std.parentElement;
+            if (next.querySelector && next.querySelector(':scope > button:not(.dsvm-call-btn)')) {
+              break;
+            }
+            slotItem = std;
+            std = next;
+          }
+          var trailing = std && std.parentElement;
+          if (!trailing || !std) return;
+
+          std.setAttribute('data-dsvm-std', '1');
+          slotItem.setAttribute('data-dsvm-slot-item', '1');
+          trailing.setAttribute('data-dsvm-trailing', '1');
+
+          // Mark non-voice siblings inside standardControls (the model picker) so they stay left.
+          var markSiblings = function () {
+            var kids = std.children;
+            for (var i = 0; i < kids.length; i++) {
+              if (kids[i] !== slotItem && !kids[i].hasAttribute('data-dsvm-model-item')) {
+                kids[i].setAttribute('data-dsvm-model-item', '1');
+              }
+            }
+          };
+
+          var sync = function () {
+            markSiblings();
+            var directBtns = trailing.querySelectorAll(':scope > button:not(.dsvm-call-btn)');
+            var hasEnabledAction = false;
+            var hasDisabledSend = false;
+            for (var i = 0; i < directBtns.length; i++) {
+              var b = directBtns[i];
+              var isSending = b.hasAttribute('data-sending');
+              if (!b.disabled || isSending) hasEnabledAction = true;
+              else hasDisabledSend = true;
+            }
+            // Also check if user typed anything inside the nearest composer card editor.
+            var emptyDraft = hasDisabledSend && !hasEnabledAction;
+            trailing.setAttribute('data-dsvm-empty', emptyDraft ? '1' : '0');
+            trailing.setAttribute('data-dsvm-live', store.get().liveActive ? '1' : '0');
+          };
+
+          sync();
+          var mo = new MutationObserver(sync);
+          mo.observe(trailing, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['disabled', 'data-sending', 'hidden'],
+          });
+          var unsub = subscribe(sync);
+          return function () {
+            unsub();
+            mo.disconnect();
+            trailing.removeAttribute('data-dsvm-trailing');
+            trailing.removeAttribute('data-dsvm-empty');
+            trailing.removeAttribute('data-dsvm-live');
+            std.removeAttribute('data-dsvm-std');
+            slotItem.removeAttribute('data-dsvm-slot-item');
+          };
+        }, []);
+
         var pk = phaseKeyOf(s);
         var active = s.liveActive;
+        var connecting = s.phase === 'connecting';
         var tip = active
           ? ('Завершить лайв-чат' + (s.hotkey ? ' (' + s.hotkey + ')' : ''))
           : ('Начать голосовой лайв-чат' + (s.hotkey ? ' (' + s.hotkey + ')' : ''));
 
         var content;
-        if (s.phase === 'connecting') {
+        if (connecting) {
           content = IconSpinner(16);
         } else if (active && s.userMuted && s.phase !== 'speaking') {
           content = IconMicOff(15);
@@ -1172,13 +1296,18 @@ window.__ModuleLoader__.load({
           content = IconWave(16);
         }
 
+        var cls = 'dsvm-call-btn';
+        if (connecting) cls += ' dsvm-call-connecting';
+        else if (active) cls += ' dsvm-call-active dsvm-call-' + pk;
+
         return el('button', {
+          ref: btnRef,
           type: 'button',
-          className: 'dsvm-call-btn' + (active ? ' dsvm-call-active dsvm-call-' + pk : '') + (s.phase === 'connecting' ? ' dsvm-call-connecting' : ''),
+          className: cls,
           title: tip,
           'aria-label': tip,
           'aria-pressed': active ? 'true' : 'false',
-          onMouseDown: function (e) { e.preventDefault(); }, // keep composer focus stable
+          onMouseDown: function (e) { e.preventDefault(); },
           onClick: function () { toggleLive(sessionId); },
         }, content);
       }
@@ -1274,11 +1403,13 @@ window.__ModuleLoader__.load({
 
         /* Composer Live Call Button (32x32 matches DSH InputBar .add / .primary) */
         '.dsvm-call-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px;padding:0;border:0;border-radius:999px;corner-shape:round;background:transparent;color:var(--dsw-alias-label-secondary,#81858c);cursor:pointer;transition:background-color .14s ease,color .14s ease,box-shadow .18s ease,transform .12s ease;}',
+        '.dsvm-call-btn svg{width:16px;height:16px;flex:none;display:block;}',
         '.dsvm-call-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,currentColor);}',
         '.dsvm-call-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:1px;}',
-        '.dsvm-call-connecting{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.14));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
         '.dsvm-call-active{background:var(--dsw-alias-button-info-fill,#4d6bfe);color:var(--dsw-alias-label-on-color,#fff);}',
         '.dsvm-call-active:hover{background:var(--dsw-alias-button-info-hover,#3b5af0);color:var(--dsw-alias-label-on-color,#fff);}',
+        '.dsvm-call-connecting{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.16));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
+        '.dsvm-call-connecting:hover{background:var(--dsw-alias-state-business-tertiary,rgba(77,107,254,.24));color:var(--dsw-alias-state-business-primary,#4d6bfe);}',
         '.dsvm-call-listening{background:var(--dsw-alias-state-success-primary,#18a957);color:var(--dsw-alias-label-on-color,#fff);box-shadow:0 0 0 0 color-mix(in srgb,var(--dsw-alias-state-success-primary,#18a957) 42%,transparent);animation:dsvmCallRipple 1.8s ease-out infinite;}',
         '.dsvm-call-listening:hover{background:var(--dsw-alias-state-success-secondary,#22c55e);color:var(--dsw-alias-label-on-color,#fff);}',
         '.dsvm-call-thinking{background:var(--dsw-alias-state-warn-primary,#f59e0b);color:var(--dsw-alias-label-on-color,#fff);}',
@@ -1287,16 +1418,25 @@ window.__ModuleLoader__.load({
         '.dsvm-call-muted:hover{background:var(--dsw-alias-interactive-bg-hover-solid,rgba(128,128,128,.28));}',
         '@keyframes dsvmCallRipple{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--dsw-alias-state-success-primary,#18a957) 45%,transparent)}70%{box-shadow:0 0 0 7px transparent}100%{box-shadow:0 0 0 0 transparent}}',
 
+        /* Antigravity slot swap: occupy Send button spot when draft is empty;
+           hide while user types (unless a live call is active). */
+        '[data-dsvm-trailing] > [data-dsvm-std]:not([hidden]){display:contents;}',
+        '[data-dsvm-trailing] [data-dsvm-model-item]{order:1;}',
+        '[data-dsvm-trailing] > :not([data-dsvm-std]){order:5;}',
+        '[data-dsvm-trailing] [data-dsvm-slot-item]{order:99;}',
+        '[data-dsvm-trailing][data-dsvm-empty="1"] > button:not(.dsvm-call-btn):disabled:not([data-sending]){display:none!important;}',
+        '[data-dsvm-trailing][data-dsvm-empty="0"][data-dsvm-live="0"] [data-dsvm-slot-item]{display:none!important;}',
+
         /* Mini equalizer inside composer call button */
         '.dsvm-mbars{display:inline-flex;align-items:center;gap:2px;height:16px;}',
         '.dsvm-mbar{width:2.2px;height:5px;border-radius:999px;background:currentColor;transition:height 60ms linear;}',
 
-        /* Docked Live Voice Panel — exact geometry & glass surface of DSH QueueDock */
-        '.dsvm-dock-wrap{box-sizing:border-box;flex:none;width:calc(100% - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,912px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));margin:0 auto calc(0px - var(--dsh-composer-stack-gap,0px) - 3px);padding:0 var(--dsh-composer-dock-inset,8px);animation:dsvmDockIn .18s cubic-bezier(.2,.8,.2,1);}',
+        /* Docked Live Voice Panel — clean standalone glass card above composer */
+        '.dsvm-dock-wrap{box-sizing:border-box;flex:none;position:relative;z-index:2;width:calc(100% - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-side-clearance,16px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));max-width:calc(var(--dsh-composer-card-max-width,912px) - var(--dsh-composer-dock-inset,8px) - var(--dsh-composer-dock-inset,8px));margin:0 auto 2px;padding:0 var(--dsh-composer-dock-inset,8px);animation:dsvmDockIn .18s cubic-bezier(.2,.8,.2,1);}',
         '@keyframes dsvmDockIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}',
-        '.dsvm-dock-panel{position:relative;isolation:isolate;overflow:hidden;width:100%;border-radius:var(--dsw-radius-lg,16px) var(--dsw-radius-lg,16px) 0 0;padding:8px 12px 10px;display:flex;flex-direction:column;gap:6px;color:var(--dsw-alias-label-primary,#e8eaed);}',
-        '.dsvm-dock-panel::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu,rgba(40,42,48,.88));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(16px));pointer-events:none;}',
-        '.dsvm-dock-panel::after{content:"";position:absolute;inset:0;border:0.5px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-bottom:none;border-radius:inherit;pointer-events:none;}',
+        '.dsvm-dock-panel{position:relative;isolation:isolate;overflow:hidden;width:100%;box-sizing:border-box;border-radius:var(--dsw-radius-lg,16px);padding:8px 12px 9px;display:flex;flex-direction:column;gap:6px;color:var(--dsw-alias-label-primary,#e8eaed);box-shadow:0 4px 18px rgba(0,0,0,.18);}',
+        '.dsvm-dock-panel::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu,rgba(40,42,48,.92));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(16px));pointer-events:none;}',
+        '.dsvm-dock-panel::after{content:"";position:absolute;inset:0;border:0.5px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));border-radius:inherit;pointer-events:none;}',
 
         /* Top strip: orb + label + timer | live waveform | controls */
         '.dsvm-dock-head{display:flex;align-items:center;gap:12px;min-height:28px;}',
@@ -1366,7 +1506,12 @@ window.__ModuleLoader__.load({
         '.dsvm-thread-row{display:flex;align-items:center;gap:6px;font-size:12px;padding:2px 0;}',
         '.dsvm-thread-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
         '.dsvm-thread-badge{font-size:10px;padding:1px 6px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.16));color:var(--dsw-alias-label-tertiary,#9aa0a6);}',
-        '.dsvm-drawer-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.14));}',
+        '.dsvm-drawer-footer{display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.14));}',
+        '.dsvm-drawer-footer-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;}',
+        '.dsvm-model-row{display:flex;align-items:center;gap:6px;font-size:11.5px;}',
+        '.dsvm-model-label{color:var(--dsw-alias-label-tertiary,#9aa0a6);flex:none;}',
+        '.dsvm-model-select{flex:1;min-width:0;height:24px;padding:0 6px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-specific-selector,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,inherit);font-size:11.5px;outline:none;cursor:pointer;}',
+        '.dsvm-model-meta{font-size:10.5px;color:var(--dsw-alias-label-caption,#81858c);}',
         '.dsvm-text-btn{padding:3px 8px;border:0;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,inherit);font-size:11.5px;cursor:pointer;}',
         '.dsvm-text-btn:hover{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.22));}',
         '.dsvm-hotkey-chip{font-size:10.5px;padding:1px 6px;border-radius:6px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));color:var(--dsw-alias-label-tertiary,#9aa0a6);}',

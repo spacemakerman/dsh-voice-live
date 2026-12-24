@@ -24,7 +24,7 @@
  */
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const DEFAULT_MODEL = 'gemini-3.8-flash-tts';
+const DEFAULT_MODEL = 'gemini-3.8-flash-lite-tts';
 const DEFAULT_VOICE_NAME = 'Kore';
 const SUPPORTED_VOICES = Object.freeze(['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Zephyr']);
 const DEFAULT_SAMPLE_RATE = 24000;

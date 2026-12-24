@@ -110,7 +110,7 @@ test('Gemini provider defaults and credential name are identical in source and s
     assert.match(code, /var REF_KEY_FALLBACK = 'GOOGLE_API_KEY';/);
     assert.match(code, /credentials\.resolve\(REF_KEY_FALLBACK\)/);
     assert.match(code, /voiceName: 'Kore'/);
-    assert.match(code, /ttsModel: 'gemini-3\.8-flash-tts'/);
+    assert.match(code, /ttsModel: 'gemini-3\.8-flash-lite-tts'/);
     assert.match(code, /sttModel: 'gemini-transcribe-live-1'/);
     assert.match(code, /helperEnv\.GEMINI_VOICE_NAME/);
     assert.match(code, /helperEnv\.GEMINI_TTS_MODEL/);
@@ -168,5 +168,28 @@ test('Antigravity live UI uses native DSH composer dock, trailing call button, a
     assert.match(hostCode, /function isGoodbyePhrase\(transcript\)/);
     assert.match(hostCode, /state\.liveMode = !\(args && args\.mode === 'ptt'\)/);
     assert.match(hostCode, /if \(!st\.liveMode\) st\.queue\.push\('Got it\.', 1\);/);
+  }
+});
+
+test('host uses DSH format v4 producer-owned message source and valid RFC6455 64-bit WS frame headers', () => {
+  for (const file of ['packages/orchestrator/host.js', 'packages/orchestrator/plugin.cjs']) {
+    const code = read(file);
+    assert.match(code, /source:\s*\{\s*kind:\s*'plugin:voice'\s*\}/);
+    assert.doesNotMatch(code, /source:\s*\{\s*kind:\s*'plugin',\s*plugin:\s*'voice'\s*\}/);
+
+    const match = code.match(/function wrapWsTextFrame\(payload\) \{([\s\S]*?)\n    \}/);
+    assert.ok(match, `${file}: missing wrapWsTextFrame`);
+    const sandbox = { Uint8Array };
+    vm.runInNewContext(`this.wrap = function (payload) {${match[1]}\n};`, sandbox);
+    const bigLen = 233840; // typical gemini-3.8-flash-lite-tts WAV base64 size
+    const bigPayload = new Uint8Array(bigLen);
+    bigPayload[0] = 0x7b;
+    const frame = sandbox.wrap(bigPayload);
+    assert.equal(frame.length, 10 + bigLen, `${file}: 64-bit frame header must be 10 bytes`);
+    assert.equal(frame[0], 0x81);
+    assert.equal(frame[1], 127);
+    const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    assert.equal(view.getUint32(2, false), 0);
+    assert.equal(view.getUint32(6, false), bigLen);
   }
 });

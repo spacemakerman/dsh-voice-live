@@ -365,7 +365,9 @@ return {
         id: this.mintMessageId(),
         role: 'user',
         content: [{ type: 'text', text: text }],
-        source: { kind: 'plugin', plugin: 'voice' },
+        // DSH session format v4 rejects retired { kind: 'plugin', plugin }
+        // wrappers; producer-owned kinds use the canonical "plugin:<name>" form.
+        source: { kind: 'plugin:voice' },
       };
     };
     ThreadManager.prototype.isLive = function (id) {
@@ -1306,11 +1308,14 @@ return {
           (len >> 8) & 0xFF, len & 0xFF,
         ]);
       } else {
+        // RFC 6455 extended 64-bit payload length (8 bytes big-endian).
+        // Previously wrote only 7 bytes shifted left by 16 bits, breaking every
+        // TTS WAV frame >= 64 KiB and causing the browser to drop the WS.
         header = new Uint8Array([
           0x81, 127,
-          (len / 0x100000000) & 0xFF, (len / 0x1000000) & 0xFF,
-          (len / 0x10000) & 0xFF, (len / 0x100) & 0xFF, len & 0xFF,
-          0, 0,
+          0, 0, 0, 0,
+          (len >>> 24) & 0xFF, (len >>> 16) & 0xFF,
+          (len >>> 8) & 0xFF, len & 0xFF,
         ]);
       }
       var out = new Uint8Array(header.length + len);
@@ -1566,7 +1571,7 @@ return {
       enabled: true,
       mode: 'ptt',
       voiceName: 'Kore',
-      ttsModel: 'gemini-3.8-flash-tts',
+      ttsModel: 'gemini-3.8-flash-lite-tts',
       sttModel: 'gemini-transcribe-live-1',
       sttLanguage: undefined,
       vadSensitivity: 0.5,
@@ -1745,12 +1750,26 @@ return {
           if (!args || typeof args.patch !== 'object' || args.patch === null) {
             return { ok: false, error: { code: 'bad_args', message: 'patch expected' } };
           }
+          var prevVoice = readVoice(state);
+          var needsRestart = (
+            (hasOwn(args.patch, 'voiceName') && args.patch.voiceName !== prevVoice.voiceName) ||
+            (hasOwn(args.patch, 'ttsModel') && args.patch.ttsModel !== prevVoice.ttsModel) ||
+            (hasOwn(args.patch, 'sttModel') && args.patch.sttModel !== prevVoice.sttModel)
+          );
           if (!state.settingsRegistered || !svc || typeof svc.update !== 'function') {
             state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, args.patch);
+            if (needsRestart && state.helper.alive) {
+              closeConn(state, 1000);
+              stopHelper(state);
+            }
             applyPowerState(state);
             return Promise.resolve({ ok: true, config: readVoice(state) });
           }
           return svc.update('voice', args.patch).then(function () {
+            if (needsRestart && state.helper.alive) {
+              closeConn(state, 1000);
+              stopHelper(state);
+            }
             applyPowerState(state);
             return { ok: true, config: readVoice(state) };
           }).catch(function (err) {
@@ -1883,6 +1902,7 @@ return {
       req.on('error', function () { if (!done) { done = true; try { res.destroy(); } catch (e) { /* ignore */ } } });
     }
     function snapshotState(state) {
+      var v = state.voice || readVoice(state);
       return {
         phase: state.fsm.phase,
         muted: state.muted,
@@ -1894,9 +1914,14 @@ return {
         captions: state.captions.recent(50),
         speaking: state.queue.active ? state.queue.active.text : '',
         helper: { running: state.helper.alive, ready: state.helper.ready, pid: state.helper.pid },
+        models: {
+          stt: v.sttModel || VOICE_DEFAULTS.sttModel,
+          tts: v.ttsModel || VOICE_DEFAULTS.ttsModel,
+          voice: v.voiceName || VOICE_DEFAULTS.voiceName,
+        },
         threads: state.threads.rows().length,
-        enabled: state.voice.enabled,
-        mode: state.voice.mode,
+        enabled: v.enabled,
+        mode: v.mode,
         router: state.routeDiag,
       };
     }

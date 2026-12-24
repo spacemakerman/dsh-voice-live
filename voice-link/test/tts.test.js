@@ -85,7 +85,7 @@ test('chunkText splits at sentence boundaries and handles CJK/oversized text', (
 test('buildTtsUrl targets Gemini generateContent and supports custom models', () => {
   assert.equal(
     buildTtsUrl(),
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent'
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:generateContent'
   );
   assert.equal(
     buildTtsUrl({ modelId: 'models/gemini-3.1-flash-tts-preview' }),
