@@ -81,6 +81,14 @@ DSH credentials file) and `GEMINI_TTS_LANGUAGE` (the drawer's language choice,
 default `ru`) are passed to the helper; the Cartesia request also accepts
 `en` and `auto` (omit the field).
 
+The voice picker is populated from Cartesia's live `GET /voices` catalog: the
+host follows every `next_page` (100 voices per page; currently 1037 voices in
+44+ languages) and never sends a `language=` query. The old five-voice Russian
+list is only an offline fallback while the catalog loads or if the request
+fails. In the drawer «Авто (все голоса)» shows all languages; `ru` / `en`
+narrow the picker locally and the gender filter applies on top. The catalog is
+cached in memory for 5 minutes (`voice.tts.voices` RPC).
+
 While that helper restart/reconnect is in progress the dock shows a neutral
 `dsvm-switch-bar` notice («Переключаю модель…» on a grey surface). The red
 `dsvm-error-bar` is reserved for actual errors and quota/limit exhaustion

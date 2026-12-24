@@ -50,6 +50,8 @@ return {
     var VOICE_CHAT_OUTPUT_TOKENS = 360;    // keep voice replies short and quick
     var VOICE_CHAT_HISTORY_TURNS = 8;      // last N user/assistant exchanges kept in memory
     var VOICE_CHAT_MAX_INPUT_CHARS = 4000; // guard against pasted documents over voice
+    var CARTESIA_VOICES_TTL_MS = 5 * 60 * 1000; // cached Cartesia voice catalog lifetime
+    var CARTESIA_VOICES_VERSION = '2026-08-14'; // /voices pagination API version
     var HELPER_READY_TIMEOUT_MS = 5000;
     var REPLY_WATCH_MAX_MS = 20 * 60 * 1000; // absolute lifetime of one reply watch
     var REPLY_MAX_CHARS = 1100;              // spoken reply length cap (TTS)
@@ -143,6 +145,29 @@ return {
     }
     function isNonEmptyString(v) {
       return typeof v === 'string' && v.length > 0;
+    }
+    // Cartesia key: environment first, then the DSH credentials document.
+    // Shared by helper spawn and the host-side voice catalog lookup so both
+    // paths always use the same credential source.
+    function readCartesiaApiKey() {
+      try {
+        if (typeof process !== 'undefined' && process.env && process.env.CARTESIA_API_KEY) {
+          var envKey = String(process.env.CARTESIA_API_KEY).trim();
+          if (envKey) return envKey;
+        }
+      } catch (e) { /* ignore */ }
+      try {
+        var _fs = require('node:fs');
+        var _os = require('node:os');
+        var _path = require('node:path');
+        var _cp = _path.join(_os.homedir(), '.dsh', '.credentials.yaml');
+        if (_fs.existsSync(_cp)) {
+          var _ct = _fs.readFileSync(_cp, 'utf8');
+          var _m = _ct.match(/^\s*CARTESIA_API_KEY\s*:\s*["']?([^"'\r\n]+)["']?/m);
+          if (_m && _m[1]) return _m[1].trim();
+        }
+      } catch (e) { /* ignore */ }
+      return '';
     }
 
     /* ================================================================== *
@@ -1478,22 +1503,8 @@ return {
         // exported before `dsh web` still work while explicit settings win.
         var helperEnv = {};
         if (keyValue) helperEnv.GEMINI_API_KEY = keyValue;
-        try {
-          var _env = process.env || {};
-          if (_env.CARTESIA_API_KEY && String(_env.CARTESIA_API_KEY).trim()) {
-            helperEnv.CARTESIA_API_KEY = String(_env.CARTESIA_API_KEY).trim();
-          } else {
-            var _fs = require('node:fs');
-            var _os = require('node:os');
-            var _path = require('node:path');
-            var _cp = _path.join(_os.homedir(), '.dsh', '.credentials.yaml');
-            if (_fs.existsSync(_cp)) {
-              var _ct = _fs.readFileSync(_cp, 'utf8');
-              var _m = _ct.match(/^\s*CARTESIA_API_KEY\s*:\s*["']?([^"'\r\n]+)["']?/m);
-              if (_m && _m[1]) helperEnv.CARTESIA_API_KEY = _m[1].trim();
-            }
-          }
-        } catch (_) { /* ignore */ }
+        var cartesiaKey = readCartesiaApiKey();
+        if (cartesiaKey) helperEnv.CARTESIA_API_KEY = cartesiaKey;
         if (isNonEmptyString(state.voice.voiceName) && state.voice.voiceName !== VOICE_DEFAULTS.voiceName) {
           helperEnv.GEMINI_VOICE_NAME = state.voice.voiceName;
         }
@@ -2188,6 +2199,27 @@ return {
             return { ok: false, error: { code: 'update_failed', message: String(err && err.message || err) } };
           });
         },
+        'voice.tts.voices': function (args) {
+          var provider = args && typeof args.provider === 'string' ? args.provider : '';
+          var model = args && typeof args.model === 'string' ? args.model : '';
+          if (provider !== 'cartesia' && model.indexOf('cartesia:') !== 0) {
+            return { ok: true, provider: provider || 'gemini', voices: [], total: 0, cached: false };
+          }
+          return fetchCartesiaVoices(state, !!(args && args.refresh)).then(function (result) {
+            return {
+              ok: true,
+              provider: 'cartesia',
+              voices: result.voices,
+              total: result.voices.length,
+              cached: result.cached,
+            };
+          }, function (err) {
+            return {
+              ok: false,
+              error: { code: 'voices_unavailable', message: String(err && err.message || err) },
+            };
+          });
+        },
         'voice.diag.ping': function () {
           return {
             ok: true,
@@ -2364,6 +2396,101 @@ return {
         mode: v.mode,
         router: state.routeDiag,
       };
+    }
+
+    /* ================================================================== *
+     * 14b. Cartesia voice catalog (all available voices, all languages)
+     * ================================================================== */
+    function normalizeCartesiaGender(gender) {
+      var g = typeof gender === 'string' ? gender.trim().toLowerCase() : '';
+      if (g === 'feminine' || g === 'female') return 'female';
+      if (g === 'masculine' || g === 'male') return 'male';
+      if (g === 'gender_neutral' || g === 'neutral') return 'neutral';
+      return '';
+    }
+    function cartesiaVoiceLanguage(voice) {
+      if (voice && typeof voice.language === 'string' && voice.language.trim()) {
+        return voice.language.trim().toLowerCase();
+      }
+      // Newer API shape: exact locale lives in accents[].locale.
+      if (voice && Array.isArray(voice.accents)) {
+        for (var i = 0; i < voice.accents.length; i++) {
+          var a = voice.accents[i];
+          if (a && typeof a.locale === 'string' && a.locale.length) {
+            return a.locale.split('-')[0].toLowerCase();
+          }
+        }
+      }
+      return '';
+    }
+    function normalizeCartesiaVoice(voice) {
+      if (!voice || typeof voice !== 'object' || typeof voice.id !== 'string' || !voice.id) return null;
+      var name = (typeof voice.name === 'string' && voice.name.trim()) ? voice.name.trim() : voice.id;
+      return {
+        id: voice.id,
+        name: name,
+        language: cartesiaVoiceLanguage(voice),
+        gender: normalizeCartesiaGender(voice.gender),
+      };
+    }
+    // Fetch the whole voice library, not a single language page: the product
+    // filter used to show only the five hard-coded Russian voices. GET /voices
+    // is paginated (100/page, 1037 voices at the time of writing), so follow
+    // next_page to return every available voice with language + gender.
+    function fetchCartesiaVoices(state, refresh) {
+      var now = Date.now();
+      if (!refresh && state.voiceCatalog && now - state.voiceCatalog.ts < CARTESIA_VOICES_TTL_MS) {
+        return Promise.resolve({ voices: state.voiceCatalog.voices, cached: true });
+      }
+      var key = readCartesiaApiKey();
+      if (!key) return Promise.reject(new Error('CARTESIA_API_KEY is not configured'));
+      if (typeof fetch !== 'function') return Promise.reject(new Error('fetch is not available'));
+      var items = [];
+      var seen = {};
+      var seenCursors = {};
+      var pages = 0;
+      function fetchPage(cursor) {
+        pages += 1;
+        var url = 'https://api.cartesia.ai/voices?limit=100' +
+          (cursor ? '&starting_after=' + encodeURIComponent(cursor) : '');
+        return fetch(url, {
+          method: 'GET',
+          headers: { 'X-API-Key': key, 'Cartesia-Version': CARTESIA_VOICES_VERSION },
+        }).then(function (res) {
+          if (!res.ok) {
+            return res.text().then(function (txt) {
+              throw new Error('Cartesia voices HTTP ' + res.status + ': ' + String(txt || '').slice(0, 240));
+            });
+          }
+          return res.json();
+        }).then(function (body) {
+          var data = Array.isArray(body) ? body : (body && Array.isArray(body.data) ? body.data : []);
+          for (var i = 0; i < data.length; i++) {
+            var v = normalizeCartesiaVoice(data[i]);
+            if (v && !seen[v.id]) {
+              seen[v.id] = true;
+              items.push(v);
+            }
+          }
+          var next = body && typeof body.next_page === 'string' ? body.next_page : '';
+          if (body && body.has_more && next && !seenCursors[next] && pages < 50) {
+            seenCursors[next] = true;
+            return fetchPage(next);
+          }
+          items.sort(function (a, b) {
+            var la = a.language || 'zz';
+            var lb = b.language || 'zz';
+            if (la !== lb) return la < lb ? -1 : 1;
+            var na = a.name.toLowerCase();
+            var nb = b.name.toLowerCase();
+            if (na === nb) return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+            return na < nb ? -1 : 1;
+          });
+          state.voiceCatalog = { ts: Date.now(), voices: items };
+          return { voices: items, cached: false };
+        });
+      }
+      return fetchPage(null);
     }
 
     /* ================================================================== *
@@ -2641,6 +2768,7 @@ return {
       agentProgress: null,
       chatProgress: null,
       chatDiag: null,
+      voiceCatalog: null,
       // The session the voice channel is "in conversation with" (last route_current
       // target). Its replies are spoken bare; other threads get an "On ..." prefix.
       conversationId: null,

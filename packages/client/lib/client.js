@@ -57,6 +57,9 @@ window.__ModuleLoader__.load({
         level: 0,                // 0..1 live mic or playback level
         hotkey: '',
         models: { stt: 'gemini-transcribe-live-1', tts: 'gemini-3.8-flash-lite-tts', voice: 'Kore' },
+        ttsVoices: null,          // full Cartesia catalog: [{id,name,language,gender}] (null = not loaded yet)
+        ttsVoicesLoading: false,
+        ttsVoicesError: '',
         agentProgress: null,     // { sessionId, step, tool, text, busy, updatedAt }
         chatProgress: null,      // { text, startedAt } — fast voice-chat generation
         activeSessionId: '',     // chat sessionId currently bound to live call
@@ -125,6 +128,61 @@ window.__ModuleLoader__.load({
           var message = 'Не удалось применить настройки озвучки: ' + String(err && err.message || err);
           store.set({ switchStatus: '', errorText: message });
           return { ok: false, error: { message: message } };
+        });
+      }
+
+      // Load the complete Cartesia voice library through the host RPC. The
+      // host reads the API key server-side, follows /voices pagination (100
+      // per page) and returns all languages; no `language=` query is sent.
+      // Filtering happens locally in the drawer, so «Авто» shows every voice.
+      function loadTtsVoices(refresh) {
+        if (store.get().ttsVoicesLoading) return Promise.resolve(null);
+        store.set({ ttsVoicesLoading: true, ttsVoicesError: '' });
+        return rpc('voice.tts.voices', {
+          provider: 'cartesia',
+          model: (store.get().models && store.get().models.tts) || '',
+          refresh: !!refresh,
+        }).then(function (res) {
+          if (!res || !res.ok) {
+            var message = (res && res.error && res.error.message) || 'Не удалось загрузить голоса Cartesia.';
+            store.set({ ttsVoicesLoading: false, ttsVoicesError: message });
+            return null;
+          }
+          var voices = Array.isArray(res.voices) ? res.voices.filter(function (v) {
+            return v && typeof v.id === 'string' && v.id.length;
+          }).map(function (v) {
+            return {
+              id: v.id,
+              name: (typeof v.name === 'string' && v.name.trim()) ? v.name.trim() : v.id,
+              language: typeof v.language === 'string' ? v.language : '',
+              gender: typeof v.gender === 'string' ? v.gender : '',
+            };
+          }) : [];
+          store.set({ ttsVoicesLoading: false, ttsVoices: voices, ttsVoicesError: '' });
+          // If the filter was changed while the catalog was still loading,
+          // reconcile the active voice with the now-visible (filtered) list.
+          var stNow = store.get();
+          var curModel = (stNow.models && stNow.models.tts) || '';
+          if (voices.length && curModel.indexOf('cartesia:') === 0) {
+            var langNow = (stNow.models && stNow.models.language) || 'ru';
+            var gNow = stNow.ttsGenderFilter || 'all';
+            var pool = voices;
+            if (langNow !== 'auto') {
+              pool = pool.filter(function (v) {
+                var l = String(v.language || '').toLowerCase();
+                return !l || l === langNow || l.indexOf(langNow + '-') === 0;
+              });
+            }
+            if (gNow !== 'all') pool = pool.filter(function (v) { return v.gender === gNow; });
+            var curVoice = (stNow.models && stNow.models.voice) || '';
+            var hasVoice = pool.some(function (v) { return v.id === curVoice; });
+            if (!hasVoice && pool.length) {
+              var picked = pool[0].id;
+              store.set({ models: Object.assign({}, stNow.models || {}, { voice: picked }) });
+              switchVoiceConfig({ voiceName: picked }, 'Применяю настройки озвучки…');
+            }
+          }
+          return voices;
         });
       }
 
@@ -557,6 +615,7 @@ window.__ModuleLoader__.load({
             muted: st.muted === true,
             captions: Array.isArray(st.captions) ? st.captions : cur.captions,
             models: (st.models && typeof st.models === 'object') ? st.models : cur.models,
+            providers: (st.providers && typeof st.providers === 'object') ? st.providers : cur.providers,
             agentProgress: (st.agentProgress && typeof st.agentProgress === 'object') ? st.agentProgress : null,
             chatProgress: (st.chatProgress && typeof st.chatProgress === 'object') ? st.chatProgress : null,
           };
@@ -1186,6 +1245,15 @@ window.__ModuleLoader__.load({
             ensureWaveformLoop();
           }
         }, [s.liveActive, s.phase]);
+        // Preload the Cartesia voice catalog once (when the provider is
+        // configured). The host fetches every page of /voices, so selecting
+        // «Авто» can list voices of all languages instead of the old
+        // five-voice Russian-only stub.
+        React.useEffect(function () {
+          if (s.providers && s.providers.cartesia && s.ttsVoices === null && !s.ttsVoicesLoading && !s.ttsVoicesError) {
+            loadTtsVoices(false);
+          }
+        }, [s.providers && s.providers.cartesia, s.drawerOpen]);
         // Compensate negative margin-bottom from preceding QueueDock so panels
         // stack cleanly with zero overlap above InputBar.
         React.useEffect(function () {
@@ -1309,21 +1377,53 @@ window.__ModuleLoader__.load({
                   { value: 'Charon', label: 'Charon (мужской)', gender: 'male' },
                   { value: 'Fenrir', label: 'Fenrir (мужской)', gender: 'male' }
                 ];
-                var cartesiaVoices = [
-                  { value: '7a62541e-5492-410e-95ff-3abd096fce87', label: 'Natalia (женский)', gender: 'female' },
-                  { value: '25b7aaa6-1670-42dc-b791-419322400803', label: 'Daria (женский)', gender: 'female' },
-                  { value: '064b17af-d36b-4bfb-b003-be07dba1b649', label: 'Tatiana (женский)', gender: 'female' },
-                  { value: '1e4176b1-3db9-44d6-a601-4fe68b041942', label: 'Sergei (мужской)', gender: 'male' },
-                  { value: '069ff31a-5524-4945-a403-f746ee617507', label: 'Alexei (мужской)', gender: 'male' }
+                // These five Russian voices are only an offline fallback
+                // while the complete Cartesia catalog is loading / unavailable.
+                // The real list comes from voice.tts.voices (all languages).
+                var cartesiaFallbackVoices = [
+                  { value: '7a62541e-5492-410e-95ff-3abd096fce87', label: 'Natalia (RU, женский)', gender: 'female', language: 'ru' },
+                  { value: '25b7aaa6-1670-42dc-b791-419322400803', label: 'Daria (RU, женский)', gender: 'female', language: 'ru' },
+                  { value: '064b17af-d36b-4bfb-b003-be07dba1b649', label: 'Tatiana (RU, женский)', gender: 'female', language: 'ru' },
+                  { value: '1e4176b1-3db9-44d6-a601-4fe68b041942', label: 'Sergei (RU, мужской)', gender: 'male', language: 'ru' },
+                  { value: '069ff31a-5524-4945-a403-f746ee617507', label: 'Alexei (RU, мужской)', gender: 'male', language: 'ru' }
                 ];
+                var cartesiaCatalogVoices = [];
+                if (Array.isArray(s.ttsVoices)) {
+                  for (var vi = 0; vi < s.ttsVoices.length; vi++) {
+                    var cv = s.ttsVoices[vi];
+                    if (!cv || typeof cv.id !== 'string' || !cv.id) continue;
+                    var cl = String(cv.language || '').toLowerCase();
+                    var cg = cv.gender === 'female' ? 'женский' : (cv.gender === 'male' ? 'мужской' : (cv.gender === 'neutral' ? 'нейтральный' : ''));
+                    var cmeta = [];
+                    if (cl) cmeta.push(cl.toUpperCase());
+                    if (cg) cmeta.push(cg);
+                    var cname = (typeof cv.name === 'string' && cv.name) ? cv.name : cv.id;
+                    cartesiaCatalogVoices.push({
+                      value: cv.id,
+                      label: cname + (cmeta.length ? ' (' + cmeta.join(', ') + ')' : ''),
+                      gender: cv.gender || '',
+                      language: cl,
+                    });
+                  }
+                }
+                var voiceCatalogReady = cartesiaCatalogVoices.length > 0;
+                var cartesiaVoices = voiceCatalogReady ? cartesiaCatalogVoices : cartesiaFallbackVoices;
                 var allVoices = isCartesia ? cartesiaVoices : geminiVoices;
                 var genderFilter = s.ttsGenderFilter || 'all';
-                var filteredVoices = genderFilter === 'all'
-                  ? allVoices
-                  : allVoices.filter(function (v) { return v.gender === genderFilter; });
+                var languageFilter = (s.models && s.models.language) || 'ru';
+                var applyVoiceFilters = function (pool, g, lang) {
+                  var langPool = pool;
+                  if (isCartesia && lang !== 'auto' && voiceCatalogReady) {
+                    langPool = pool.filter(function (v) {
+                      return !v.language || v.language === lang || v.language.indexOf(lang + '-') === 0;
+                    });
+                  }
+                  return g === 'all' ? langPool : langPool.filter(function (v) { return v.gender === g; });
+                };
+                var filteredVoices = applyVoiceFilters(allVoices, genderFilter, languageFilter);
                 var currentVoice = (s.models && s.models.voice) || (allVoices[0] ? allVoices[0].value : 'Kore');
                 var hasCurrent = filteredVoices.some(function (v) { return v.value === currentVoice; });
-                var effectiveVoice = hasCurrent ? currentVoice : (filteredVoices[0] ? filteredVoices[0].value : (allVoices[0] ? allVoices[0].value : 'Kore'));
+                var effectiveVoice = hasCurrent ? currentVoice : (filteredVoices[0] ? filteredVoices[0].value : '');
                 return el('div', { className: 'dsvm-acc-body' },
                   el('div', { className: 'dsvm-model-row' },
                     el('span', { className: 'dsvm-model-label' }, 'Модель'),
@@ -1335,19 +1435,29 @@ window.__ModuleLoader__.load({
                         if (!val) return;
                         var nextIsCartesia = val.indexOf('cartesia:') === 0;
                         var nextPool = nextIsCartesia ? cartesiaVoices : geminiVoices;
-                        var g = store.get().ttsGenderFilter || 'all';
-                        var nextFiltered = g === 'all' ? nextPool : nextPool.filter(function (v) { return v.gender === g; });
+                        var stNow = store.get();
+                        var g = stNow.ttsGenderFilter || 'all';
+                        var langNow = (stNow.models && stNow.models.language) || 'ru';
+                        var nextLangPool = nextPool;
+                        if (nextIsCartesia && langNow !== 'auto' && voiceCatalogReady) {
+                          nextLangPool = nextPool.filter(function (v) {
+                            return !v.language || v.language === langNow || v.language.indexOf(langNow + '-') === 0;
+                          });
+                        }
+                        var nextFiltered = g === 'all' ? nextLangPool : nextLangPool.filter(function (v) { return v.gender === g; });
+                        if (!nextFiltered.length) nextFiltered = nextPool;
                         var nextVoice = (nextFiltered[0] && nextFiltered[0].value) || (nextPool[0] && nextPool[0].value) || 'Kore';
-                        var curVoice = (store.get().models && store.get().models.voice) || '';
+                        var curVoice = (stNow.models && stNow.models.voice) || '';
                         var keepVoice = nextPool.some(function (v) { return v.value === curVoice; });
                         var patch = { ttsModel: val };
-                        var nextModels = Object.assign({}, store.get().models || {}, { tts: val });
+                        var nextModels = Object.assign({}, stNow.models || {}, { tts: val });
                         if (!keepVoice) {
                           patch.voiceName = nextVoice;
                           nextModels.voice = nextVoice;
                         }
                         store.set({ models: nextModels });
                         switchVoiceConfig(patch, 'Переключаю модель…');
+                        if (nextIsCartesia && !voiceCatalogReady) loadTtsVoices(false);
                       },
                     },
                       el('option', { value: 'gemini-3.8-flash-lite-tts' }, 'Gemini 3.8 Flash Lite (быстрая)'),
@@ -1369,6 +1479,19 @@ window.__ModuleLoader__.load({
                         : null
                     )
                   ),
+                  isCartesia && s.ttsVoicesLoading ? el('div', { className: 'dsvm-model-meta' }, 'Загружаю все голоса Cartesia…') : null,
+                  isCartesia && s.ttsVoicesError ? el('div', { className: 'dsvm-model-meta' },
+                    'Не удалось загрузить голоса: ' + String(s.ttsVoicesError).slice(0, 180) + ' ',
+                    el('button', {
+                      type: 'button',
+                      className: 'dsvm-text-btn',
+                      onClick: function () { loadTtsVoices(true); },
+                    }, 'Повторить')
+                  ) : null,
+                  isCartesia && voiceCatalogReady ? el('div', { className: 'dsvm-model-meta' },
+                    'Голосов: ' + filteredVoices.length + ' из ' + allVoices.length + ' · ' +
+                    (languageFilter === 'auto' ? 'все языки' : String(languageFilter).toUpperCase())
+                  ) : null,
                   el('div', { className: 'dsvm-model-row' },
                     el('span', { className: 'dsvm-model-label' }, 'Фильтр'),
                     el('div', { style: { display: 'flex', gap: '6px', flex: '1', minWidth: '0' } },
@@ -1378,10 +1501,10 @@ window.__ModuleLoader__.load({
                         value: genderFilter,
                         onChange: function (e) {
                           var g = (e.target && e.target.value) || 'all';
-                          var nextList = g === 'all'
-                            ? allVoices
-                            : allVoices.filter(function (v) { return v.gender === g; });
-                          var cur = (store.get().models && store.get().models.voice) || 'Kore';
+                          var stNow = store.get();
+                          var langNow = (stNow.models && stNow.models.language) || 'ru';
+                          var nextList = applyVoiceFilters(allVoices, g, langNow);
+                          var cur = (stNow.models && stNow.models.voice) || 'Kore';
                           var keep = nextList.some(function (v) { return v.value === cur; });
                           if (!keep && nextList[0]) {
                             store.set({
@@ -1405,13 +1528,26 @@ window.__ModuleLoader__.load({
                         onChange: function (e) {
                           var val = e.target && e.target.value;
                           if (!val) return;
-                          store.set({ models: Object.assign({}, store.get().models || {}, { language: val }) });
-                          switchVoiceConfig({ language: val }, 'Применяю настройки озвучки…');
+                          var stNow = store.get();
+                          var nextModels = Object.assign({}, stNow.models || {}, { language: val });
+                          var patch = { language: val };
+                          if (isCartesia && voiceCatalogReady) {
+                            var nextList = applyVoiceFilters(allVoices, stNow.ttsGenderFilter || 'all', val);
+                            var cur = nextModels.voice || '';
+                            var keep = nextList.some(function (v) { return v.value === cur; });
+                            if (!keep && nextList[0]) {
+                              nextModels.voice = nextList[0].value;
+                              patch.voiceName = nextList[0].value;
+                            }
+                          }
+                          store.set({ models: nextModels });
+                          switchVoiceConfig(patch, 'Применяю настройки озвучки…');
+                          if (isCartesia && !voiceCatalogReady) loadTtsVoices(false);
                         },
                       },
                         el('option', { value: 'ru' }, 'Русский (ru)'),
                         el('option', { value: 'en' }, 'English (en)'),
-                        el('option', { value: 'auto' }, 'Авто')
+                        el('option', { value: 'auto' }, 'Авто (все голоса)')
                       )
                     )
                   ),
@@ -1427,9 +1563,11 @@ window.__ModuleLoader__.load({
                         switchVoiceConfig({ voiceName: val }, 'Применяю настройки озвучки…');
                       },
                     },
-                      filteredVoices.map(function (v) {
-                        return el('option', { key: v.value, value: v.value }, v.label);
-                      })
+                      filteredVoices.length
+                        ? filteredVoices.map(function (v) {
+                            return el('option', { key: v.value, value: v.value }, v.label);
+                          })
+                        : el('option', { value: '' }, 'Нет голосов под фильтр')
                     ),
                     el('button', {
                       type: 'button',

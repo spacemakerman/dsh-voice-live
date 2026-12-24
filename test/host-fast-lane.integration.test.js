@@ -9,6 +9,7 @@ const { EventEmitter } = require('node:events');
 
 const root = path.resolve(__dirname, '..');
 const hostSource = fs.readFileSync(path.join(root, 'packages/orchestrator/host.js'), 'utf8');
+const realFetch = globalThis.fetch.bind(globalThis);
 
 function makeTunnelRecord(payload) {
   const body = Buffer.from(JSON.stringify(payload), 'utf8');
@@ -162,7 +163,7 @@ async function createHarness(replies) {
   const base = 'http://127.0.0.1:' + server.address().port;
 
   async function rpc(method, args) {
-    const response = await fetch(base + '/__dsh-voice/rpc/' + method, {
+    const response = await realFetch(base + '/__dsh-voice/rpc/' + method, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: base },
       body: JSON.stringify(args === undefined ? {} : args),
@@ -347,6 +348,68 @@ test('changing the TTS language restarts the helper and is reported in state', a
     state = await h.rpc('voice.state.get');
     assert.equal(state.state.models.language, 'en');
   } finally { await h.close(); }
+});
+
+test('Cartesia voice catalog follows pagination and returns every language (no language query)', async () => {
+  const previousKey = process.env.CARTESIA_API_KEY;
+  const previousFetch = globalThis.fetch;
+  const h = await createHarness([]);
+  const calls = [];
+  try {
+    process.env.CARTESIA_API_KEY = 'test-cartesia-key';
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      calls.push({ url: u, headers: init && init.headers });
+      if (!u.startsWith('https://api.cartesia.ai/voices?')) throw new Error('unexpected URL ' + u);
+      if (u.indexOf('language=') >= 0) throw new Error('voice catalog must not filter by language');
+      if (init.headers['X-API-Key'] !== 'test-cartesia-key') throw new Error('missing API key header');
+      let body;
+      if (u.indexOf('starting_after=') < 0) {
+        body = {
+          data: [
+            { id: 'v-ru', name: 'Natalia', language: 'ru', gender: 'feminine' },
+            { id: 'v-en', name: 'Skylar', language: 'en', gender: 'feminine' },
+            { id: 'v-en-2', name: 'Daniel', language: 'en', gender: 'masculine' },
+          ],
+          has_more: true,
+          next_page: 'cursor-2',
+        };
+      } else {
+        assert.ok(u.indexOf('starting_after=cursor-2') >= 0);
+        body = {
+          data: [
+            { id: 'v-de', name: 'Anna', language: 'de', gender: 'feminine' },
+            { id: 'v-pt', name: 'Camila', gender: 'feminine', accents: [{ locale: 'pt-BR' }] },
+          ],
+          has_more: false,
+          next_page: null,
+        };
+      }
+      return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    };
+
+    const res = await h.rpc('voice.tts.voices', { provider: 'cartesia', model: 'cartesia:sonic-3.6' });
+    assert.equal(res.ok, true);
+    assert.equal(res.provider, 'cartesia');
+    assert.equal(res.total, 5);
+    assert.equal(res.cached, false);
+    assert.equal(calls.length, 2, 'both catalog pages are fetched');
+    assert.deepEqual(res.voices.map((v) => v.id), ['v-de', 'v-en-2', 'v-en', 'v-pt', 'v-ru']);
+    assert.equal(res.voices.find((v) => v.id === 'v-pt').language, 'pt');
+    assert.equal(res.voices.find((v) => v.id === 'v-en').gender, 'female');
+    assert.equal(res.voices.find((v) => v.id === 'v-en-2').gender, 'male');
+
+    const cached = await h.rpc('voice.tts.voices', { provider: 'cartesia' });
+    assert.equal(cached.ok, true);
+    assert.equal(cached.cached, true);
+    assert.equal(cached.total, 5);
+    assert.equal(calls.length, 2, 'voice catalog is cached between RPC calls');
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousKey === undefined) delete process.env.CARTESIA_API_KEY;
+    else process.env.CARTESIA_API_KEY = previousKey;
+    await h.close();
+  }
 });
 
 test('client reconnection retries when a restarting helper is not ready yet and resumes live audio', () => {
