@@ -61,7 +61,10 @@ window.__ModuleLoader__.load({
         chatProgress: null,      // { text, startedAt } — fast voice-chat generation
         activeSessionId: '',     // chat sessionId currently bound to live call
         errorText: '',
-        drawerOpen: false,       // expandable captions/threads drawer inside dock
+        drawerOpen: false,       // expandable settings/threads/history drawer inside dock
+        secTtsOpen: true,        // TTS model section (top, expanded by default)
+        secThreadsOpen: true,    // Threads section (middle, collapsible)
+        secHistoryOpen: false,   // Dialogue history section (bottom, collapsed by default)
         dockCount: 0,            // how many conversation.input.dock instances are mounted
       });
 
@@ -994,6 +997,11 @@ window.__ModuleLoader__.load({
           el('path', { key: '3', d: 'M3 11.5h5' }),
         ]);
       }
+      function IconChevron(open, size) {
+        return svg('0 0 16 16', size || 13, [
+          el('path', { key: '1', d: 'M6 4l4 4-4 4' }),
+        ], 'dsvm-chev' + (open ? ' dsvm-chev-open' : ''));
+      }
       function IconSkip(size) {
         return svg('0 0 16 16', size || 14, [
           el('path', { key: '1', d: 'M3.5 3.8l6 4.2-6 4.2z', fill: 'currentColor', stroke: 'none' }),
@@ -1154,45 +1162,79 @@ window.__ModuleLoader__.load({
               }, IconStop(11))
             );
           });
+          function accordionHead(title, count, isOpen, onToggle) {
+            return el('button', {
+              type: 'button',
+              className: 'dsvm-acc-head',
+              'aria-expanded': isOpen ? 'true' : 'false',
+              onClick: onToggle,
+            },
+              el('span', { className: 'dsvm-drawer-label' }, title),
+              count !== null && count !== undefined
+                ? el('span', { className: 'dsvm-acc-count' }, String(count))
+                : null,
+              el('span', { className: 'dsvm-acc-spacer' }),
+              el('span', { className: 'dsvm-acc-toggle', title: isOpen ? 'Свернуть' : 'Развернуть' },
+                IconChevron(isOpen, 13))
+            );
+          }
           drawerNode = el('div', { className: 'dsvm-drawer' },
+            // 1. TTS model & engine settings (top)
             el('div', { className: 'dsvm-drawer-section' },
-              el('div', { className: 'dsvm-drawer-label' }, 'История диалога'),
-              capRows.length ? el('div', { className: 'dsvm-hist-list' }, capRows) : el('div', { className: 'dsvm-drawer-empty' }, 'Пока пусто')
-            ),
-            threadRows.length ? el('div', { className: 'dsvm-drawer-section' },
-              el('div', { className: 'dsvm-drawer-label' }, 'Активные треды'),
-              threadRows
-            ) : null,
-            el('div', { className: 'dsvm-drawer-footer' },
-              el('div', { className: 'dsvm-model-row' },
-                el('span', { className: 'dsvm-model-label' }, 'TTS:'),
-                el('select', {
-                  className: 'dsvm-model-select',
-                  value: (s.models && s.models.tts) || 'gemini-3.8-flash-lite-tts',
-                  onChange: function (e) {
-                    var val = e.target && e.target.value;
-                    if (!val) return;
-                    store.set({ models: Object.assign({}, store.get().models || {}, { tts: val }) });
-                    rpc('voice.config.set', { patch: { ttsModel: val } });
+              accordionHead('TTS-модель', null, s.secTtsOpen, function () {
+                store.set({ secTtsOpen: !store.get().secTtsOpen });
+              }),
+              s.secTtsOpen ? el('div', { className: 'dsvm-acc-body' },
+                el('div', { className: 'dsvm-model-row' },
+                  el('span', { className: 'dsvm-model-label' }, 'Модель:'),
+                  el('select', {
+                    className: 'dsvm-model-select',
+                    value: (s.models && s.models.tts) || 'gemini-3.8-flash-lite-tts',
+                    onChange: function (e) {
+                      var val = e.target && e.target.value;
+                      if (!val) return;
+                      store.set({ models: Object.assign({}, store.get().models || {}, { tts: val }) });
+                      rpc('voice.config.set', { patch: { ttsModel: val } });
+                    },
                   },
-                },
-                  el('option', { value: 'gemini-3.8-flash-lite-tts' }, '3.8 Flash Lite (быстрая)'),
-                  el('option', { value: 'gemini-3.8-flash-tts' }, '3.8 Flash (качество)'),
-                  el('option', { value: 'gemini-3.1-flash-tts-preview' }, '3.1 Flash Preview')
+                    el('option', { value: 'gemini-3.8-flash-lite-tts' }, '3.8 Flash Lite (быстрая)'),
+                    el('option', { value: 'gemini-3.8-flash-tts' }, '3.8 Flash (качество)'),
+                    el('option', { value: 'gemini-3.1-flash-tts-preview' }, '3.1 Flash Preview'),
+                    el('option', { value: 'gemini-2.5-flash-preview-tts' }, '2.5 Flash Preview (ранняя)'),
+                    el('option', { value: 'gemini-2.5-pro-preview-tts' }, '2.5 Pro Preview (ранняя)')
+                  )
+                ),
+                el('div', { className: 'dsvm-drawer-footer-actions' },
+                  el('button', {
+                    type: 'button',
+                    className: 'dsvm-text-btn',
+                    onClick: function () { s.powered ? powerOff() : powerOn(); },
+                  }, s.powered ? 'Выключить движок' : 'Включить движок'),
+                  s.hotkey ? el('span', { className: 'dsvm-hotkey-chip' }, s.hotkey) : null
+                ),
+                el('div', { className: 'dsvm-model-meta' },
+                  'STT: ' + ((s.models && s.models.stt) || 'gemini-transcribe-live-1') +
+                  ' · Голос: ' + ((s.models && s.models.voice) || 'Kore')
                 )
-              ),
-              el('div', { className: 'dsvm-drawer-footer-actions' },
-                el('button', {
-                  type: 'button',
-                  className: 'dsvm-text-btn',
-                  onClick: function () { s.powered ? powerOff() : powerOn(); },
-                }, s.powered ? 'Выключить движок' : 'Включить движок'),
-                s.hotkey ? el('span', { className: 'dsvm-hotkey-chip' }, s.hotkey) : null
-              ),
-              el('div', { className: 'dsvm-model-meta' },
-                'STT: ' + ((s.models && s.models.stt) || 'gemini-transcribe-live-1') +
-                ' · Голос: ' + ((s.models && s.models.voice) || 'Kore')
-              )
+              ) : null
+            ),
+            // 2. Active threads (middle)
+            el('div', { className: 'dsvm-drawer-section dsvm-acc-sep' },
+              accordionHead('Активные треды', threadRows.length, s.secThreadsOpen, function () {
+                store.set({ secThreadsOpen: !store.get().secThreadsOpen });
+              }),
+              s.secThreadsOpen ? el('div', { className: 'dsvm-acc-body' },
+                threadRows.length ? threadRows : el('div', { className: 'dsvm-drawer-empty' }, 'Активных тредов нет')
+              ) : null
+            ),
+            // 3. Dialogue history (bottom, collapsed by default)
+            el('div', { className: 'dsvm-drawer-section dsvm-acc-sep' },
+              accordionHead('История диалога', capRows.length, s.secHistoryOpen, function () {
+                store.set({ secHistoryOpen: !store.get().secHistoryOpen });
+              }),
+              s.secHistoryOpen ? el('div', { className: 'dsvm-acc-body' },
+                capRows.length ? el('div', { className: 'dsvm-hist-list' }, capRows) : el('div', { className: 'dsvm-drawer-empty' }, 'Пока пусто')
+              ) : null
             )
           );
         }
@@ -1644,9 +1686,18 @@ window.__ModuleLoader__.load({
         '.dsvm-error-bar{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover-danger,rgba(239,68,68,.12));color:var(--dsw-alias-state-error-primary,#ef4444);font-size:12px;line-height:16px;}',
         '.dsvm-error-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
 
-        /* Expandable compact drawer inside the dock */
-        '.dsvm-drawer{border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));margin-top:2px;padding-top:8px;display:flex;flex-direction:column;gap:8px;max-height:200px;overflow-y:auto;}',
-        '.dsvm-drawer-section{display:flex;flex-direction:column;gap:3px;}',
+        /* Expandable compact drawer with collapsible accordion sections */
+        '.dsvm-drawer{border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));margin-top:2px;padding-top:6px;display:flex;flex-direction:column;gap:4px;max-height:260px;overflow-y:auto;}',
+        '.dsvm-drawer-section{display:flex;flex-direction:column;gap:4px;}',
+        '.dsvm-acc-sep{border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.12));padding-top:4px;}',
+        '.dsvm-acc-head{display:flex;align-items:center;gap:6px;width:100%;padding:4px 4px;border:0;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:inherit;cursor:pointer;text-align:left;transition:background-color .12s ease;}',
+        '.dsvm-acc-head:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));}',
+        '.dsvm-acc-count{font-size:10px;line-height:14px;padding:0 5px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.16));color:var(--dsw-alias-label-tertiary,#9aa0a6);font-variant-numeric:tabular-nums;}',
+        '.dsvm-acc-spacer{flex:1;}',
+        '.dsvm-acc-toggle{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;color:var(--dsw-alias-label-tertiary,#9aa0a6);}',
+        '.dsvm-chev{transition:transform .16s ease;}',
+        '.dsvm-chev-open{transform:rotate(90deg);}',
+        '.dsvm-acc-body{display:flex;flex-direction:column;gap:6px;padding:2px 4px 4px;}',
         '.dsvm-drawer-label{font-size:11px;font-weight:500;text-transform:uppercase;letter-spacing:.03em;color:var(--dsw-alias-label-caption,#81858c);}',
         '.dsvm-drawer-empty{font-size:12px;color:var(--dsw-alias-label-caption,#81858c);padding:2px 0;}',
         '.dsvm-hist-list{display:flex;flex-direction:column;gap:3px;}',
