@@ -63,6 +63,8 @@ window.__ModuleLoader__.load({
         errorText: '',
         drawerOpen: false,       // expandable settings/threads/history drawer inside dock
         secTtsOpen: true,        // TTS model section (top, expanded by default)
+        ttsGenderFilter: 'all',  // 'all' | 'female' | 'male'
+        providers: { gemini: true, cartesia: true, elevenlabs: false },
         secThreadsOpen: false,   // Threads section (middle, collapsed by default)
         secHistoryOpen: false,   // Dialogue history section (bottom, collapsed by default)
         dockCount: 0,            // how many conversation.input.dock instances are mounted
@@ -192,7 +194,11 @@ window.__ModuleLoader__.load({
       }
 
       /* ============ WebSocket session (audio leg) ============ */
-      var net = { ws: null, backoffMs: 500, closedByUs: false, pingDisposer: null, waiters: [], helloToken: '' };
+      var net = {
+        ws: null, backoffMs: 500, closedByUs: false, pingDisposer: null, waiters: [], helloToken: '',
+        autoResume: false,     // next successful open is a reconnect during an active live call
+        reconnectPending: false,
+      };
       function wsSend(obj) {
         if (net.ws && net.ws.readyState === 1) {
           try { net.ws.send(JSON.stringify(obj)); } catch (e) {}
@@ -266,6 +272,10 @@ window.__ModuleLoader__.load({
             net.pingDisposer = ctx.interval(function () {
               wsSend({ type: 'ping', ts: Date.now() });
             }, 10000);
+            if (net.autoResume) {
+              net.autoResume = false;
+              if (store.get().liveActive) resumeLiveAfterReconnect(ws);
+            }
           };
           ws.onmessage = function (ev) {
             var msg = null;
@@ -273,6 +283,7 @@ window.__ModuleLoader__.load({
             handleServer(msg);
           };
           ws.onclose = function () {
+            if (net.ws !== ws) return;
             if (net.pingDisposer) { net.pingDisposer(); net.pingDisposer = null; }
             net.ws = null;
             stopMic();
@@ -291,6 +302,8 @@ window.__ModuleLoader__.load({
       }
       function disconnectWs() {
         net.closedByUs = true;
+        net.autoResume = false;
+        net.reconnectPending = false;
         resolveWaiters(false);
         if (net.pingDisposer) { net.pingDisposer(); net.pingDisposer = null; }
         if (net.ws) { try { net.ws.close(1000, 'power off'); } catch (e) {} net.ws = null; }
@@ -299,13 +312,72 @@ window.__ModuleLoader__.load({
       }
       function scheduleReconnect() {
         if (!store.get().liveActive) store.set({ phase: 'disconnected' });
+        if (net.reconnectPending) return;
+        net.reconnectPending = true;
         var delay = net.backoffMs;
         net.backoffMs = Math.min(net.backoffMs * 2, 8000);
+        var myGen = liveGen;
         ctx.timeout(function () {
+          net.reconnectPending = false;
+          if (myGen !== liveGen || !store.get().liveActive || net.closedByUs) return;
+          if (net.ws && (net.ws.readyState === 0 || net.ws.readyState === 1)) return;
           refreshState().then(function (st) {
-            if (st && st.helperReady) connectWs();
+            if (myGen !== liveGen || !store.get().liveActive || net.closedByUs) return;
+            if (net.ws && (net.ws.readyState === 0 || net.ws.readyState === 1)) return;
+            if (st && st.helperReady) {
+              // connectWs itself is also used for the initial startLive(true)
+              // call; only reconnect attempts resume an already active call.
+              net.autoResume = true;
+              connectWs();
+            } else {
+              // The replacement helper can take longer than one backoff tick
+              // to spawn (model change restarts it). Keep retrying instead of
+              // giving up after the first not-ready poll.
+              scheduleReconnect();
+            }
           });
         }, delay);
+      }
+
+      // Called from ws.onopen only after an automatic reconnect. The server
+      // side has already torn down the old helper on a model/config change, so
+      // the new WebSocket must re-open the audio leg explicitly: restart the
+      // microphone tap and send voice.listen.start again. Without this the dock
+      // stayed in «Подключение…» forever even though the socket was healthy.
+      function resumeLiveAfterReconnect(socket) {
+        var myGen = liveGen;
+        if (!store.get().liveActive) return;
+        if (store.get().userMuted) {
+          markLocal({ phase: 'ready', errorText: '' });
+          return;
+        }
+        markLocal({ phase: 'connecting', errorText: 'Восстанавливаю голосовое соединение…' });
+        startMic().then(function (okMic) {
+          if (myGen !== liveGen || net.ws !== socket) return;
+          if (!okMic) {
+            if (store.get().liveActive) {
+              markLocal({ phase: 'connecting', errorText: 'Не удалось снова включить микрофон после переподключения.' });
+            }
+            return;
+          }
+          return rpc('voice.listen.start', {
+            mode: 'live',
+            commit: 'vad',
+            sessionId: store.get().activeSessionId || '',
+          }).then(function (res) {
+            if (myGen !== liveGen || net.ws !== socket) return;
+            if (!res || !res.ok) {
+              var errMsg = (res && res.error && res.error.message) || 'Не удалось возобновить прослушивание';
+              markLocal({ phase: 'connecting', errorText: errMsg });
+              // Force ws.onclose -> scheduleReconnect so a transient server
+              // rejection retries the whole resume sequence.
+              try { socket.close(1011, 'resume failed'); } catch (e) {}
+              return;
+            }
+            markLocal({ phase: 'listening', partial: '', errorText: '' });
+            refreshThreads();
+          });
+        });
       }
 
       /* ============ server message handler ============ */
@@ -651,6 +723,8 @@ window.__ModuleLoader__.load({
         var problems = probe();
         if (problems.length) return;
         var myGen = ++liveGen;
+        net.autoResume = false;
+        net.reconnectPending = false;
         markLocal({
           liveActive: true,
           userMuted: false,
@@ -702,6 +776,8 @@ window.__ModuleLoader__.load({
       }
       function endLiveLocal() {
         liveGen++;
+        net.autoResume = false;
+        net.reconnectPending = false;
         stopCallTimer();
         stopMic();
         resetPlayback();
@@ -1184,39 +1260,148 @@ window.__ModuleLoader__.load({
               accordionHead('TTS-модель', null, s.secTtsOpen, function () {
                 store.set({ secTtsOpen: !store.get().secTtsOpen });
               }),
-              s.secTtsOpen ? el('div', { className: 'dsvm-acc-body' },
-                el('div', { className: 'dsvm-model-row' },
-                  el('span', { className: 'dsvm-model-label' }, 'Модель:'),
-                  el('select', {
-                    className: 'dsvm-model-select',
-                    value: (s.models && s.models.tts) || 'gemini-3.8-flash-lite-tts',
-                    onChange: function (e) {
-                      var val = e.target && e.target.value;
-                      if (!val) return;
-                      store.set({ models: Object.assign({}, store.get().models || {}, { tts: val }) });
-                      rpc('voice.config.set', { patch: { ttsModel: val } });
+              s.secTtsOpen ? (function () {
+                var currentModel = (s.models && s.models.tts) || 'gemini-3.8-flash-lite-tts';
+                var isCartesia = currentModel.indexOf('cartesia:') === 0;
+                var geminiVoices = [
+                  { value: 'Kore', label: 'Kore (женский)', gender: 'female' },
+                  { value: 'Aoede', label: 'Aoede (женский)', gender: 'female' },
+                  { value: 'Zephyr', label: 'Zephyr (женский)', gender: 'female' },
+                  { value: 'Puck', label: 'Puck (мужской)', gender: 'male' },
+                  { value: 'Charon', label: 'Charon (мужской)', gender: 'male' },
+                  { value: 'Fenrir', label: 'Fenrir (мужской)', gender: 'male' }
+                ];
+                var cartesiaVoices = [
+                  { value: '7a62541e-5492-410e-95ff-3abd096fce87', label: 'Natalia (женский)', gender: 'female' },
+                  { value: '25b7aaa6-1670-42dc-b791-419322400803', label: 'Daria (женский)', gender: 'female' },
+                  { value: '064b17af-d36b-4bfb-b003-be07dba1b649', label: 'Tatiana (женский)', gender: 'female' },
+                  { value: '1e4176b1-3db9-44d6-a601-4fe68b041942', label: 'Sergei (мужской)', gender: 'male' },
+                  { value: '069ff31a-5524-4945-a403-f746ee617507', label: 'Alexei (мужской)', gender: 'male' }
+                ];
+                var allVoices = isCartesia ? cartesiaVoices : geminiVoices;
+                var genderFilter = s.ttsGenderFilter || 'all';
+                var filteredVoices = genderFilter === 'all'
+                  ? allVoices
+                  : allVoices.filter(function (v) { return v.gender === genderFilter; });
+                var currentVoice = (s.models && s.models.voice) || (allVoices[0] ? allVoices[0].value : 'Kore');
+                var hasCurrent = filteredVoices.some(function (v) { return v.value === currentVoice; });
+                var effectiveVoice = hasCurrent ? currentVoice : (filteredVoices[0] ? filteredVoices[0].value : (allVoices[0] ? allVoices[0].value : 'Kore'));
+                return el('div', { className: 'dsvm-acc-body' },
+                  el('div', { className: 'dsvm-model-row' },
+                    el('span', { className: 'dsvm-model-label' }, 'Модель'),
+                    el('select', {
+                      className: 'dsvm-model-select',
+                      value: currentModel,
+                      onChange: function (e) {
+                        var val = e.target && e.target.value;
+                        if (!val) return;
+                        var nextIsCartesia = val.indexOf('cartesia:') === 0;
+                        var nextPool = nextIsCartesia ? cartesiaVoices : geminiVoices;
+                        var g = store.get().ttsGenderFilter || 'all';
+                        var nextFiltered = g === 'all' ? nextPool : nextPool.filter(function (v) { return v.gender === g; });
+                        var nextVoice = (nextFiltered[0] && nextFiltered[0].value) || (nextPool[0] && nextPool[0].value) || 'Kore';
+                        var curVoice = (store.get().models && store.get().models.voice) || '';
+                        var keepVoice = nextPool.some(function (v) { return v.value === curVoice; });
+                        var patch = { ttsModel: val };
+                        var nextModels = Object.assign({}, store.get().models || {}, { tts: val });
+                        if (!keepVoice) {
+                          patch.voiceName = nextVoice;
+                          nextModels.voice = nextVoice;
+                        }
+                        store.set({ models: nextModels });
+                        rpc('voice.config.set', { patch: patch });
+                      },
                     },
-                  },
-                    el('option', { value: 'gemini-3.8-flash-lite-tts' }, '3.8 Flash Lite (быстрая)'),
-                    el('option', { value: 'gemini-3.8-flash-tts' }, '3.8 Flash (качество)'),
-                    el('option', { value: 'gemini-3.1-flash-tts-preview' }, '3.1 Flash Preview'),
-                    el('option', { value: 'gemini-2.5-flash-preview-tts' }, '2.5 Flash Preview (ранняя)'),
-                    el('option', { value: 'gemini-2.5-pro-preview-tts' }, '2.5 Pro Preview (ранняя)')
+                      el('option', { value: 'gemini-3.8-flash-lite-tts' }, 'Gemini 3.8 Flash Lite (быстрая)'),
+                      el('option', { value: 'gemini-3.8-flash-tts' }, 'Gemini 3.8 Flash (качество)'),
+                      el('option', { value: 'gemini-3.1-flash-tts-preview' }, 'Gemini 3.1 Flash Preview'),
+                      el('option', { value: 'gemini-2.5-flash-preview-tts' }, 'Gemini 2.5 Flash Preview (ранняя)'),
+                      el('option', { value: 'gemini-2.5-pro-preview-tts' }, 'Gemini 2.5 Pro Preview (ранняя)'),
+                      (s.providers && s.providers.cartesia)
+                        ? el('option', { value: 'cartesia:sonic-2' }, 'Cartesia Sonic 2 (быстрая)')
+                        : null,
+                      (s.providers && s.providers.cartesia)
+                        ? el('option', { value: 'cartesia:sonic-3' }, 'Cartesia Sonic 3 (новая)')
+                        : null,
+                      (s.providers && s.providers.elevenlabs)
+                        ? el('option', { value: 'elevenlabs:eleven_multilingual_v2' }, 'ElevenLabs Multilingual v2')
+                        : null
+                    )
+                  ),
+                  el('div', { className: 'dsvm-model-row' },
+                    el('span', { className: 'dsvm-model-label' }, 'Фильтр'),
+                    el('div', { style: { display: 'flex', gap: '6px', flex: '1', minWidth: '0' } },
+                      el('select', {
+                        className: 'dsvm-model-select',
+                        style: { flex: '1', minWidth: '0' },
+                        value: genderFilter,
+                        onChange: function (e) {
+                          var g = (e.target && e.target.value) || 'all';
+                          var nextList = g === 'all'
+                            ? allVoices
+                            : allVoices.filter(function (v) { return v.gender === g; });
+                          var cur = (store.get().models && store.get().models.voice) || 'Kore';
+                          var keep = nextList.some(function (v) { return v.value === cur; });
+                          if (!keep && nextList[0]) {
+                            store.set({
+                              ttsGenderFilter: g,
+                              models: Object.assign({}, store.get().models || {}, { voice: nextList[0].value }),
+                            });
+                            rpc('voice.config.set', { patch: { voiceName: nextList[0].value } });
+                          } else {
+                            store.set({ ttsGenderFilter: g });
+                          }
+                        },
+                      },
+                        el('option', { value: 'all' }, 'Все'),
+                        el('option', { value: 'female' }, 'Женский'),
+                        el('option', { value: 'male' }, 'Мужской')
+                      ),
+                      el('select', {
+                        className: 'dsvm-model-select',
+                        style: { flex: '1', minWidth: '0' },
+                        value: (s.models && s.models.language) || 'ru',
+                        onChange: function (e) {
+                          var val = e.target && e.target.value;
+                          if (!val) return;
+                          store.set({ models: Object.assign({}, store.get().models || {}, { language: val }) });
+                          rpc('voice.config.set', { patch: { language: val } });
+                        },
+                      },
+                        el('option', { value: 'ru' }, 'Русский (ru)'),
+                        el('option', { value: 'en' }, 'English (en)'),
+                        el('option', { value: 'auto' }, 'Авто')
+                      )
+                    )
+                  ),
+                  el('div', { className: 'dsvm-model-row' },
+                    el('span', { className: 'dsvm-model-label' }, 'Голос'),
+                    el('select', {
+                      className: 'dsvm-model-select',
+                      value: effectiveVoice,
+                      onChange: function (e) {
+                        var val = e.target && e.target.value;
+                        if (!val) return;
+                        store.set({ models: Object.assign({}, store.get().models || {}, { voice: val }) });
+                        rpc('voice.config.set', { patch: { voiceName: val } });
+                      },
+                    },
+                      filteredVoices.map(function (v) {
+                        return el('option', { key: v.value, value: v.value }, v.label);
+                      })
+                    ),
+                    el('button', {
+                      type: 'button',
+                      className: 'dsvm-text-btn',
+                      title: 'Проиграть пример голоса',
+                      style: { padding: '3px 8px', flexShrink: '0' },
+                      onClick: function () {
+                        rpc('voice.tts.say', { text: 'Привет! Вот так звучит этот голос.', priority: 1 });
+                      },
+                    }, '▶')
                   )
-                ),
-                el('div', { className: 'dsvm-drawer-footer-actions' },
-                  el('button', {
-                    type: 'button',
-                    className: 'dsvm-text-btn',
-                    onClick: function () { s.powered ? powerOff() : powerOn(); },
-                  }, s.powered ? 'Выключить движок' : 'Включить движок'),
-                  s.hotkey ? el('span', { className: 'dsvm-hotkey-chip' }, s.hotkey) : null
-                ),
-                el('div', { className: 'dsvm-model-meta' },
-                  'STT: ' + ((s.models && s.models.stt) || 'gemini-transcribe-live-1') +
-                  ' · Голос: ' + ((s.models && s.models.voice) || 'Kore')
-                )
-              ) : null
+                );
+              })() : null
             ),
             // 2. Active threads (middle)
             el('div', { className: 'dsvm-drawer-section dsvm-acc-sep' },
@@ -1712,8 +1897,8 @@ window.__ModuleLoader__.load({
         '.dsvm-thread-badge{font-size:10px;padding:1px 6px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.16));color:var(--dsw-alias-label-tertiary,#9aa0a6);}',
         '.dsvm-drawer-footer{display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.14));}',
         '.dsvm-drawer-footer-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;}',
-        '.dsvm-model-row{display:flex;align-items:center;gap:6px;font-size:11.5px;}',
-        '.dsvm-model-label{color:var(--dsw-alias-label-tertiary,#9aa0a6);flex:none;}',
+        '.dsvm-model-row{display:flex;align-items:center;gap:10px;font-size:11.5px;}',
+        '.dsvm-model-label{color:var(--dsw-alias-label-tertiary,#9aa0a6);flex:none;width:54px;min-width:54px;}',
         '.dsvm-model-select{flex:1;min-width:0;height:24px;padding:0 6px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-specific-selector,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,inherit);font-size:11.5px;outline:none;cursor:pointer;}',
         '.dsvm-model-meta{font-size:10.5px;color:var(--dsw-alias-label-caption,#81858c);}',
         '.dsvm-text-btn{padding:3px 8px;border:0;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));color:var(--dsw-alias-label-primary,inherit);font-size:11.5px;cursor:pointer;}',

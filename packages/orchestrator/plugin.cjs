@@ -1442,6 +1442,10 @@ return {
       // Power-state guards: never double-spawn; a hard-stopped helper stays
       // down until applyPowerState resets the flag on re-enable.
       if (state.helper.alive || state.helper.starting || state.helper.stopped) return;
+      // A helper restart must not lose its state to late callbacks from the
+      // previous child. Every lifecycle starts a new generation; only the
+      // current generation may mutate helper state or spawn.
+      var gen = (state.helper.gen = (state.helper.gen || 0) + 1);
       state.helper.starting = true;
       var keyPromise = state.svc.credentials
         ? state.svc.credentials.resolve(REF_KEY).catch(function () { return undefined; })
@@ -1457,6 +1461,7 @@ return {
           })
         : Promise.resolve(undefined);
       keyPromise.then(function (resolved) {
+        if (gen !== state.helper.gen) return;
         if (state.helper.stopped) { state.helper.starting = false; return; }
         var helperPath = installedHelperPath();
         if (!isNonEmptyString(helperPath)) {
@@ -1479,6 +1484,22 @@ return {
         // exported before `dsh web` still work while explicit settings win.
         var helperEnv = {};
         if (keyValue) helperEnv.GEMINI_API_KEY = keyValue;
+        try {
+          var _env = process.env || {};
+          if (_env.CARTESIA_API_KEY && String(_env.CARTESIA_API_KEY).trim()) {
+            helperEnv.CARTESIA_API_KEY = String(_env.CARTESIA_API_KEY).trim();
+          } else {
+            var _fs = require('node:fs');
+            var _os = require('node:os');
+            var _path = require('node:path');
+            var _cp = _path.join(_os.homedir(), '.dsh', '.credentials.yaml');
+            if (_fs.existsSync(_cp)) {
+              var _ct = _fs.readFileSync(_cp, 'utf8');
+              var _m = _ct.match(/^\s*CARTESIA_API_KEY\s*:\s*["']?([^"'\r\n]+)["']?/m);
+              if (_m && _m[1]) helperEnv.CARTESIA_API_KEY = _m[1].trim();
+            }
+          }
+        } catch (_) { /* ignore */ }
         if (isNonEmptyString(state.voice.voiceName) && state.voice.voiceName !== VOICE_DEFAULTS.voiceName) {
           helperEnv.GEMINI_VOICE_NAME = state.voice.voiceName;
         }
@@ -1509,11 +1530,13 @@ return {
         }
         // always absorb the outcome promise
         handle.done.then(function (outcome) {
+          if (state.helper.handle !== handle) return; // stale child from a previous restart
           console.log('[voice.orchestrator] helper exited code=' + (outcome && outcome.exitCode) + ' signal=' + (outcome && outcome.signal));
           state.helper.alive = false;
           state.helper.ready = false;
           state.helper.starting = false;
         }, function (err) {
+          if (state.helper.handle !== handle) return;
           console.error('[voice.orchestrator] helper spawn failure: ' + String(err && err.message || err));
           state.helper.alive = false;
           state.helper.ready = false;
@@ -1522,8 +1545,8 @@ return {
         });
         if (handle.stdin) handle.stdin.on('error', function (e) { console.error('[voice.orchestrator] helper stdin error: ' + String(e && e.message || e)); });
         var scanner = new StreamScanner();
-        scanner.onControl = function (obj) { handleControl(state, obj); };
-        scanner.onRecord = function (connIdx, payload) { handleTunnelRecord(state, connIdx, payload); };
+        scanner.onControl = function (obj) { if (state.helper.handle === handle) handleControl(state, obj); };
+        scanner.onRecord = function (connIdx, payload) { if (state.helper.handle === handle) handleTunnelRecord(state, connIdx, payload); };
         scanner.onError = function (msg) { console.error('[voice.orchestrator] tunnel: ' + msg); };
         if (handle.stdout) handle.stdout.on('data', function (chunk) { scanner.push(chunk); });
         if (handle.stderr) {
@@ -1542,13 +1565,27 @@ return {
     }
     function stopHelper(state) {
       var h = state.helper.handle;
+      // Invalidate pending start work and all callbacks from `h` before
+      // terminating it. The replacement helper gets a fresh generation, so
+      // the old child's late `done` callback cannot clear its alive/ready state.
+      state.helper.gen = (state.helper.gen || 0) + 1;
+      if (h && state.helper.alive) {
+        try { writeCtrl(state, { type: 'stop' }); } catch (e) { /* ignore */ }
+      }
       state.helper.stopped = true;
       state.helper.starting = false;
       state.helper.alive = false;
       state.helper.ready = false;
       state.helper.pid = -1;
+      // A helper restart drops any in-flight speech from the previous TTS
+      // session. Leaving queue.active set would block every reply after the
+      // reconnect; clear it here so the new session starts with an empty queue.
+      if (state.queue) {
+        state.queue.pending.length = 0;
+        state.queue.active = null;
+      }
+      if (state.voiceChat) state.voiceChat.cancel('helper-stop');
       if (h) {
-        try { writeCtrl(state, { type: 'stop' }); } catch (e) { /* ignore */ }
         try { h.terminate(); } catch (e) { /* ignore */ }
         h.done.catch(function () {});
       }
@@ -2122,7 +2159,7 @@ return {
           );
           if (!state.settingsRegistered || !svc || typeof svc.update !== 'function') {
             state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, args.patch);
-            if (needsRestart && state.helper.alive) {
+            if (needsRestart && (state.helper.alive || state.helper.starting)) {
               closeConn(state, 1000);
               stopHelper(state);
             }
@@ -2130,7 +2167,7 @@ return {
             return Promise.resolve({ ok: true, config: readVoice(state) });
           }
           return svc.update('voice', args.patch).then(function () {
-            if (needsRestart && state.helper.alive) {
+            if (needsRestart && (state.helper.alive || state.helper.starting)) {
               closeConn(state, 1000);
               stopHelper(state);
             }
@@ -2286,6 +2323,30 @@ return {
           tts: v.ttsModel || VOICE_DEFAULTS.ttsModel,
           voice: v.voiceName || VOICE_DEFAULTS.voiceName,
         },
+        providers: (function () {
+          var env = (typeof process !== 'undefined' && process.env) ? process.env : {};
+          var credText = '';
+          try {
+            var _fs = require('node:fs');
+            var _os = require('node:os');
+            var _path = require('node:path');
+            var credPath = _path.join(_os.homedir(), '.dsh', '.credentials.yaml');
+            if (_fs.existsSync(credPath)) credText = _fs.readFileSync(credPath, 'utf8');
+          } catch (_) { /* ignore */ }
+          var hasKey = function (names) {
+            for (var i = 0; i < names.length; i++) {
+              var n = names[i];
+              if (env[n] && String(env[n]).trim()) return true;
+              if (credText && new RegExp('^\\s*' + n + '\\s*:\\s*["\']?\\S+', 'm').test(credText)) return true;
+            }
+            return false;
+          };
+          return {
+            gemini: hasKey(['GEMINI_API_KEY', 'GOOGLE_API_KEY']),
+            cartesia: hasKey(['CARTESIA_API_KEY']),
+            elevenlabs: hasKey(['ELEVENLABS_API_KEY', 'XI_API_KEY']),
+          };
+        })(),
         threads: state.threads.rows().length,
         enabled: v.enabled,
         mode: v.mode,
@@ -2584,6 +2645,7 @@ return {
         stopped: false,
         proto: 0,
         readyResolve: null,
+        gen: 0,
       },
       queue: null,
       threads: null,

@@ -272,6 +272,11 @@ class TtsUtterance {
 
   /** Start synthesis for this utterance. */
   speak() {
+    const modelId = String(this.o.modelId || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+    if (modelId.startsWith('cartesia:')) {
+      this._speakCartesia(modelId);
+      return;
+    }
     if (!this.apiKey) {
       this._emitError('tts_auth', 'GEMINI_API_KEY is not set');
       return;
@@ -296,7 +301,6 @@ class TtsUtterance {
       return;
     }
 
-    const modelId = this.o.modelId || DEFAULT_MODEL;
     const url = buildTtsUrl({ modelId });
     const request = buildTtsRequest({ text: String(this.text), voiceName });
     this.state = 'connecting';
@@ -308,6 +312,80 @@ class TtsUtterance {
       if (this.canceled) return;
       this._emitError('tts_net', `Gemini TTS request failed: ${err && err.message ? err.message : String(err)}`);
     });
+  }
+
+  _speakCartesia(modelId) {
+    const cartesiaKey = this.o.cartesiaApiKey || process.env.CARTESIA_API_KEY || '';
+    if (!cartesiaKey) {
+      this._emitError('tts_auth', 'CARTESIA_API_KEY is not set');
+      return;
+    }
+    if (typeof this.fetchFn !== 'function') {
+      this._emitError('tts_net', 'fetch is not available in this runtime');
+      return;
+    }
+    if (!this.text || !String(this.text).trim()) {
+      this.state = 'done';
+      this.finalized = true;
+      this._emit('onStart');
+      this._emit('onAudio', '', true);
+      return;
+    }
+    const cartesiaModel = modelId.slice('cartesia:'.length).trim() || 'sonic-2';
+    const voiceId = String(this.o.voiceName || '').trim();
+    const body = {
+      model_id: cartesiaModel,
+      transcript: String(this.text),
+      voice: { mode: 'id', id: voiceId },
+      output_format: { container: 'wav', encoding: 'pcm_s16le', sample_rate: DEFAULT_SAMPLE_RATE },
+    };
+    const lang = String(this.o.language || 'ru').trim();
+    if (lang && lang !== 'auto') body.language = lang;
+
+    this.state = 'connecting';
+    this._abort = typeof AbortController === 'function' ? new AbortController() : null;
+    this._log('debug', `TTS ${this.id}: POST Cartesia model=${cartesiaModel} voice=${voiceId} lang=${lang}`);
+    this._emit('onStart');
+    if (this.canceled) return;
+    this._sendCartesia(cartesiaKey, body).catch((err) => {
+      if (this.canceled) return;
+      this._emitError('tts_net', `Cartesia TTS request failed: ${err && err.message ? err.message : String(err)}`);
+    });
+  }
+
+  async _sendCartesia(apiKey, body) {
+    const init = {
+      method: 'POST',
+      headers: {
+        'X-API-Key': apiKey,
+        'Cartesia-Version': '2024-06-10',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    };
+    if (this._abort) init.signal = this._abort.signal;
+    let res;
+    try {
+      res = await this.fetchFn('https://api.cartesia.ai/tts/bytes', init);
+    } catch (err) {
+      if (this.canceled) return;
+      this._emitError('tts_net', `Cartesia TTS request failed: ${err && err.message ? err.message : String(err)}`);
+      return;
+    }
+    if (this.canceled) return;
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const code = res.status === 401 || res.status === 403 ? 'tts_auth' : 'tts_proto';
+      this._emitError(code, `Cartesia HTTP ${res.status}: ${errText.slice(0, 300)}`);
+      return;
+    }
+    const ab = await res.arrayBuffer();
+    if (this.canceled) return;
+    const b64 = Buffer.from(ab).toString('base64');
+    this.state = 'done';
+    this.finalized = true;
+    this._emit('onAudio', b64, false);
+    this._emit('onAudio', '', true);
   }
 
   async _send(url, request) {

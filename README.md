@@ -58,6 +58,17 @@ idle; the call remains responsive to new conversational turns meanwhile.
 - Diagnostics are exposed in `voice.state.get` as `chat` (last answer/delegate
   latency and model) and `chatProgress` (in-flight fast reply).
 
+### Changing the TTS model during a live call
+
+The helper reads the TTS model / voice selection from its launch environment,
+so changing it in the drawer restarts the helper. That intentionally drops
+the old WebSocket. The client now treats it as a short reconnect: it retries
+until the replacement helper is ready, opens a fresh socket, restarts the
+microphone tap, and sends `voice.listen.start` again automatically. Late exit
+or output from the terminated helper is ignored (each helper start gets a new
+generation), so it cannot clear the replacement's `alive`/`ready` state. Any
+in-flight speech from the old helper is discarded with the old queue.
+
 ## Requirements
 
 - Node.js **≥ 22** (the helper is dependency-free)

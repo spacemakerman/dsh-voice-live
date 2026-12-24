@@ -20,6 +20,10 @@ function makeTunnelRecord(payload) {
   return out;
 }
 
+function textRecord(payload) {
+  return Buffer.from(JSON.stringify(payload) + '\n', 'utf8');
+}
+
 class FakeSocket extends EventEmitter {
   constructor() { super(); this.written = []; }
   write(chunk) { this.written.push(Buffer.from(chunk)); return true; }
@@ -73,22 +77,26 @@ async function createHarness(replies) {
   const fakeConsole = { log: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')) };
   const plugin = new Function('console', '__dirname', hostSource)(fakeConsole, path.join(root, 'packages/orchestrator'));
 
-  const stdin = new FakeStdin();
-  const stdout = new EventEmitter();
-  const stderr = new EventEmitter();
-  stderr.setEncoding = () => {};
-  let spawned = null;
+  const helpers = [];
   const subprocess = {
     spawn(spec) {
-      spawned = spec;
-      return {
-        pid: 4242,
-        stdin,
-        stdout,
-        stderr,
-        done: new Promise(() => {}),
-        terminate() {},
+      const stdin = new FakeStdin();
+      const stdout = new EventEmitter();
+      const stderr = new EventEmitter();
+      stderr.setEncoding = () => {};
+      let resolveDone;
+      let rejectDone;
+      const done = new Promise((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
+      const helper = {
+        spec, stdin, stdout, stderr, done, resolveDone, rejectDone,
+        terminated: false, terminateCalls: 0, pid: 5200 + helpers.length,
       };
+      helper.handle = {
+        pid: helper.pid, stdin, stdout, stderr, done,
+        terminate() { helper.terminated = true; helper.terminateCalls += 1; },
+      };
+      helpers.push(helper);
+      return helper.handle;
     },
   };
 
@@ -143,8 +151,8 @@ async function createHarness(replies) {
   };
 
   plugin.apply(ctx);
-  await waitFor(() => spawned, 'helper spawn');
-  stdout.emit('data', Buffer.from(JSON.stringify({ type: 'ready', proto: 1 }) + '\n'));
+  await waitFor(() => helpers.length >= 1, 'helper spawn');
+  helpers[0].stdout.emit('data', textRecord({ type: 'ready', proto: 1 }));
 
   const server = http.createServer((req, res) => {
     if (rpcRoute.handler) return rpcRoute.handler(req, res);
@@ -163,25 +171,37 @@ async function createHarness(replies) {
     try { return JSON.parse(text); } catch (e) { return { status: response.status, raw: text }; }
   }
 
-  const handshake = await rpc('voice.handshake');
-  assert.equal(handshake.ok, true);
-  const socket = new FakeSocket();
-  upgradeHandler({
-    url: '/__dsh-voice/ws?t=' + handshake.token,
-    method: 'GET', httpVersion: '1.1',
-    rawHeaders: ['Host', '127.0.0.1', 'Upgrade', 'websocket'],
-    headers: { host: '127.0.0.1' },
-  }, socket, Buffer.alloc(0));
+  async function attachSocket() {
+    const handshake = await rpc('voice.handshake');
+    assert.equal(handshake.ok, true);
+    const socket = new FakeSocket();
+    upgradeHandler({
+      url: '/__dsh-voice/ws?t=' + handshake.token,
+      method: 'GET', httpVersion: '1.1',
+      rawHeaders: ['Host', '127.0.0.1', 'Upgrade', 'websocket'],
+      headers: { host: '127.0.0.1' },
+    }, socket, Buffer.alloc(0));
+    return socket;
+  }
+
+  const socket = await attachSocket();
   const listen = await rpc('voice.listen.start', { mode: 'live', commit: 'vad', sessionId: 'sess-1' });
   assert.equal(listen.ok, true);
 
-  function say(text) { stdout.emit('data', makeTunnelRecord({ type: 'stt.committed', text })); }
+  function latest() { return helpers[helpers.length - 1]; }
+  function say(text) { latest().stdout.emit('data', makeTunnelRecord({ type: 'stt.committed', text })); }
+  function ready(helper) { helper.stdout.emit('data', textRecord({ type: 'ready', proto: 1 })); }
   async function waitForJson(predicate, label) {
-    return waitFor(() => stdin.jsonMessages.find(predicate), label);
+    return waitFor(() => latest().stdin.jsonMessages.find(predicate), label);
   }
 
-  return { base, rpc, say, stdin, socket, sentToAgent, llmCalls, waitForJson, server, logs,
-    async close() { for (const d of disposers) { try { d(); } catch (e) {} } await new Promise((resolve) => server.close(resolve)); } };
+  return {
+    base, rpc, say, helpers, socket, sentToAgent, llmCalls, waitForJson, ready, attachSocket, server, logs,
+    async close() {
+      for (const d of disposers) { try { d(); } catch (e) {} }
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
 }
 
 test('live stt.committed goes through the fast model, not the working agent, and reaches tts.speak', async () => {
@@ -237,4 +257,84 @@ test('fast-lane model error still produces a tts.speak fallback and never strand
     assert.equal(state.state.phase, 'speaking');
     assert.equal(h.sentToAgent.length, 0);
   } finally { await h.close(); }
+});
+
+test('changing the TTS model restarts the helper without stale exit clobbering reconnect state', async () => {
+  const h = await createHarness([]);
+  try {
+    assert.equal(h.helpers.length, 1);
+    const first = h.helpers[0];
+    assert.equal(first.spec.env.GEMINI_TTS_MODEL, undefined, 'initial helper uses the Gemini default');
+
+    const changed = await h.rpc('voice.config.set', { patch: { ttsModel: 'cartesia:sonic-2', voiceName: '7a62541e-5492-410e-95ff-3abd096fce87' } });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.config.ttsModel, 'cartesia:sonic-2');
+    assert.equal(changed.config.voiceName, '7a62541e-5492-410e-95ff-3abd096fce87');
+
+    await waitFor(() => h.helpers.length === 2, 'replacement helper spawn');
+    assert.equal(first.terminated, true, 'the old helper is terminated');
+    assert.ok(first.stdin.jsonMessages.some((m) => m.type === 'stop'), 'old helper receives the stop control before termination');
+    const second = h.helpers[1];
+    assert.equal(second.spec.env.GEMINI_TTS_MODEL, 'cartesia:sonic-2');
+    assert.equal(second.spec.env.GEMINI_VOICE_NAME, '7a62541e-5492-410e-95ff-3abd096fce87');
+
+    // Real race: the terminated child's done promise settles after the
+    // replacement is already alive/ready. It must not clear the new helper's
+    // alive/ready flags (otherwise every reconnect is refused as not ready).
+    h.ready(second);
+    first.resolveDone({ exitCode: 0, signal: null });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    let state = await h.rpc('voice.state.get');
+    assert.equal(state.state.helper.running, true);
+    assert.equal(state.state.helper.ready, true);
+    assert.equal(state.state.phase, 'disconnected');
+
+    // The browser reconnects its WS to the replacement helper and re-arms
+    // listening (what the client's auto-resume does).
+    const replacementSocket = await h.attachSocket();
+    state = await h.rpc('voice.state.get');
+    assert.equal(state.state.phase, 'ready');
+    assert.equal(state.state.helper.ready, true);
+    const resumed = await h.rpc('voice.listen.start', { mode: 'live', commit: 'vad', sessionId: 'sess-1' });
+    assert.equal(resumed.ok, true);
+    state = await h.rpc('voice.state.get');
+    assert.equal(state.state.phase, 'listening');
+    assert.ok(second.stdin.jsonMessages.some((m) => m.type === 'listen.start'), 'replacement helper receives listen.start');
+    assert.equal(h.helpers.length, 2, 'stale done callback must not trigger an extra helper spawn');
+    assert.ok(replacementSocket, 'socket was attached');
+  } finally { await h.close(); }
+});
+
+test('restarting the helper clears an in-flight speech queue', async () => {
+  const h = await createHarness(['{"action":"answer","text":"Длинный ответ который ещё говорит."}']);
+  try {
+    h.say('Расскажи что-нибудь');
+    const ttsSpeak = await h.waitForJson((m) => m.type === 'tts.speak', 'tts.speak');
+    assert.ok(ttsSpeak.text.length > 5);
+    let diag = await h.rpc('voice.diag.ping');
+    assert.equal(diag.queue.active, true);
+    await h.rpc('voice.config.set', { patch: { ttsModel: 'cartesia:sonic-3', voiceName: '7a62541e-5492-410e-95ff-3abd096fce87' } });
+    await waitFor(() => h.helpers.length === 2, 'replacement helper spawn');
+    diag = await h.rpc('voice.diag.ping');
+    assert.equal(diag.queue.active, false);
+    assert.equal(diag.queue.pending, 0);
+    const state = await h.rpc('voice.state.get');
+    assert.equal(state.state.phase, 'disconnected');
+  } finally { await h.close(); }
+});
+
+test('client reconnection retries when a restarting helper is not ready yet and resumes live audio', () => {
+  const client = fs.readFileSync(path.join(root, 'packages/client/lib/client.js'), 'utf8');
+  assert.match(client, /function resumeLiveAfterReconnect\(socket\)/);
+  assert.match(client, /net\.autoResume = true;\s*\n\s*connectWs\(\);/);
+  assert.match(client, /scheduleReconnect\(\);\s*\n\s*\}\s*\n\s*\}\);\s*\n\s*\}, delay\);/);
+  assert.match(client, /if \(net\.autoResume\) \{\s*\n\s*net\.autoResume = false;\s*\n\s*if \(store\.get\(\)\.liveActive\) resumeLiveAfterReconnect\(ws\);/);
+  assert.match(client, /rpc\('voice\.listen\.start', \{\s*\n\s*mode: 'live',\s*\n\s*commit: 'vad',\s*\n\s*sessionId: store\.get\(\)\.activeSessionId \|\| '',\s*\n\s*\}\)\.then\(function \(res\) \{[\s\S]*?phase: 'listening', partial: '', errorText: ''/);
+  assert.match(client, /if \(net\.reconnectPending\) return;/);
+  assert.match(client, /if \(net\.ws !== ws\) return;/);
+  const host = fs.readFileSync(path.join(root, 'packages/orchestrator/host.js'), 'utf8');
+  assert.match(host, /if \(gen !== state\.helper\.gen\) return;/);
+  assert.match(host, /if \(state\.helper\.handle !== handle\) return; \/\/ stale child from a previous restart/);
+  assert.match(host, /needsRestart && \(state\.helper\.alive \|\| state\.helper\.starting\)/);
+  assert.match(host, /state\.helper\.gen = \(state\.helper\.gen \|\| 0\) \+ 1;/);
 });

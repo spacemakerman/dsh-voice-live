@@ -115,7 +115,8 @@ test('Gemini provider defaults and credential name are identical in source and s
     assert.match(code, /helperEnv\.GEMINI_VOICE_NAME/);
     assert.match(code, /helperEnv\.GEMINI_TTS_MODEL/);
     assert.match(code, /helperEnv\.GEMINI_STT_MODEL/);
-    assert.doesNotMatch(code, /ELEVENLABS|ElevenLabs|REF_KEY = 'elevenlabs/);
+    assert.doesNotMatch(code, /REF_KEY = 'elevenlabs/);
+    assert.match(code, /CARTESIA_API_KEY/);
   }
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.name, 'deepseek-voice-mode');
