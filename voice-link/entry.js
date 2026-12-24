@@ -13,7 +13,7 @@
  *   GEMINI_API_KEY      — preferred STT/TTS key; GOOGLE_API_KEY is accepted
  *                         as a fallback. Missing both ⇒ immediate auth error.
  *   GEMINI_VOICE_NAME   — Gemini prebuilt voice (default Kore)
- *   GEMINI_TTS_MODEL    — default gemini-2.5-flash-preview-tts
+ *   GEMINI_TTS_MODEL    — default gemini-3.8-flash-tts
  *   GEMINI_STT_MODEL    — default gemini-transcribe-live-1
  *
  * stdout carries control JSON lines + byte-tunnel records (tunnel.js).

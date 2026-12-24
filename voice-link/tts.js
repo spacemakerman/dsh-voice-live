@@ -11,9 +11,10 @@
  *
  * Response:
  *   candidates[].content.parts[].inlineData = { mimeType, data }
- *   data is base64 raw signed 16-bit little-endian PCM (normally mono 24 kHz for
- *   gemini-2.5-flash-preview-tts). The browser receives one complete RIFF/WAV
- *   file per utterance, then a done terminal, so decodeAudioData() accepts it.
+ *   The default gemini-3.8-flash-tts returns a complete 24 kHz mono RIFF/WAV;
+ *   older PCM-only models (for example gemini-2.5-flash-preview-tts) are also
+ *   converted by prepending the 44-byte header. The browser receives one
+ *   complete WAV per utterance, then a done terminal, so decodeAudioData() accepts it.
  *
  * The host's utterance/queue protocol is unchanged:
  *   onStart() -> onAudio(wavBase64, false) -> onAudio('', true)
@@ -23,7 +24,7 @@
  */
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const DEFAULT_MODEL = 'gemini-2.5-flash-preview-tts';
+const DEFAULT_MODEL = 'gemini-3.8-flash-tts';
 const DEFAULT_VOICE_NAME = 'Kore';
 const SUPPORTED_VOICES = Object.freeze(['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Zephyr']);
 const DEFAULT_SAMPLE_RATE = 24000;

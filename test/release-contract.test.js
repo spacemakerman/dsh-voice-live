@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '..');
 
@@ -109,7 +110,7 @@ test('Gemini provider defaults and credential name are identical in source and s
     assert.match(code, /var REF_KEY_FALLBACK = 'GOOGLE_API_KEY';/);
     assert.match(code, /credentials\.resolve\(REF_KEY_FALLBACK\)/);
     assert.match(code, /voiceName: 'Kore'/);
-    assert.match(code, /ttsModel: 'gemini-2\.5-flash-preview-tts'/);
+    assert.match(code, /ttsModel: 'gemini-3\.8-flash-tts'/);
     assert.match(code, /sttModel: 'gemini-transcribe-live-1'/);
     assert.match(code, /helperEnv\.GEMINI_VOICE_NAME/);
     assert.match(code, /helperEnv\.GEMINI_TTS_MODEL/);
@@ -122,4 +123,23 @@ test('Gemini provider defaults and credential name are identical in source and s
   assert.equal(pkg.dsh.client.platform, 'web');
   assert.equal(pkg.exports['.'], './packages/orchestrator/plugin.cjs');
   assert.equal(pkg.exports['./client'], './packages/client/lib/client.js');
+});
+
+test('route_current prefers a titled live thread over an untitled resumed shell', () => {
+  for (const file of ['packages/orchestrator/host.js', 'packages/orchestrator/plugin.cjs']) {
+    const code = read(file);
+    const match = code.match(/ThreadManager\.prototype\.current = function \(\) \{([\s\S]*?)\n    \};/);
+    assert.ok(match, `${file}: missing ThreadManager.current`);
+    const sandbox = { isNonEmptyString: (v) => typeof v === 'string' && v.trim().length > 0 };
+    vm.runInNewContext(`this.current = function () {${match[1]}\n};`, sandbox);
+    const rows = [
+      { id: 'blank-newest', title: '', lastActivity: 300 },
+      { id: 'real-chat', title: 'Work', lastActivity: 200 },
+    ];
+    const live = (id) => id !== 'offline';
+    const picked = sandbox.current.call({ rows: () => rows, isLive: live });
+    assert.equal(picked.id, 'real-chat');
+    const onlyBlank = sandbox.current.call({ rows: () => [rows[0]], isLive: live });
+    assert.equal(onlyBlank.id, 'blank-newest', 'untitled live fallback still works');
+  }
 });

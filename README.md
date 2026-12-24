@@ -23,9 +23,10 @@ I/O and its configuration/credential plumbing were replaced.
     (`BidiGenerateContent`, model `gemini-transcribe-live-1`) with streaming
     input transcription. Browser PCM stays 16 kHz/mono/s16le.
   - **TTS:** Gemini REST `generateContent` (model
-    `gemini-2.5-flash-preview-tts`) with prebuilt voice `Kore`. Raw 24 kHz
-    mono signed 16-bit little-endian PCM is wrapped in a standard 44-byte
-    RIFF/WAV header before it is returned to the browser.
+    `gemini-3.8-flash-tts`) with prebuilt voice `Kore`. The default model
+    returns a WAV directly; older raw-PCM models (for example
+    `gemini-2.5-flash-preview-tts` / `gemini-3.1-flash-tts-preview`) are
+    converted by prepending a standard 44-byte RIFF/WAV header.
 
 Gemini requests are outbound-only from the helper. The key is sent to Google
 in the `x-goog-api-key` header (never in a URL or log) and **never reaches the
@@ -109,7 +110,7 @@ Optional voice/model selection through settings (`voice.voiceName`,
 `GEMINI_VOICE_NAME`, `GEMINI_TTS_MODEL`, `GEMINI_STT_MODEL` is supported.
 Non-default settings are passed explicitly to the helper; otherwise the
 launch environment's value is used, then the defaults (`Kore`,
-`gemini-transcribe-live-1`, `gemini-2.5-flash-preview-tts`).
+`gemini-transcribe-live-1`, `gemini-3.8-flash-tts`).
 
 DSH 0.3 replaced the legacy `ctx.settings.register/get/update` namespace API
 with Config-derived forms. The plugin still boots on 0.3: `voice.config.get/set`
@@ -154,7 +155,7 @@ restart the profile.
 
 ### TTS (Gemini REST)
 
-`POST https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent`
+`POST https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent`
 with `x-goog-api-key`, the natural Russian narration prompt, and:
 
 ```json
@@ -169,11 +170,11 @@ with `x-goog-api-key`, the natural Russian narration prompt, and:
 }
 ```
 
-The response's base64 `inlineData` is combined into one PCM buffer, wrapped as
-RIFF/WAV (24 kHz, mono, 16-bit PCM), and emitted to the browser with the
-existing `tts.audio` messages (`done:false` then `done:true`). `tts.cancel`
-aborts the in-flight `fetch` via `AbortController` and still emits exactly one
-terminal event.
+The response's base64 `inlineData` is decoded and emitted to the browser as a
+complete WAV (24 kHz, mono, 16-bit PCM) with the existing `tts.audio` messages
+(`done:false` then `done:true`). The current model returns WAV directly;
+PCM-only models are wrapped as RIFF/WAV. `tts.cancel` aborts the in-flight
+`fetch` via `AbortController` and still emits exactly one terminal event.
 
 ## Development and verification
 
@@ -202,11 +203,12 @@ The live driver writes its synthesized audio to `<tmp>/m0-out.wav`.
 
 ## Notes and limitations
 
-- `gemini-2.5-flash-preview-tts` is a preview TTS model and returns headerless
-  raw PCM; the wrapper always converts it for the browser. Newer Gemini TTS
-  models may return WAV directly or use a different API surface — override
-  `GEMINI_TTS_MODEL` only after checking their response format. The default
-  combination is verified against the Gemini API.
+- The Gemini API free tier applies a per-model daily request cap (observed:
+  10 `generateContent` requests/day on `gemini-2.5-flash-preview-tts`). Per-model
+  quotas differ, so the default is `gemini-3.8-flash-tts`, which returns WAV
+  directly and was verified against the API. If that quota is exhausted, the
+  captions show the provider message; use billing or choose another TTS model
+  with `GEMINI_TTS_MODEL`. The wrapper accepts both WAV and PCM-only responses.
 - The Live API currently marks the plural `realtimeInput.mediaChunks` field as
   legacy in favor of `realtimeInput.audio`; this fork uses a one-item
   `mediaChunks` message because that is the requested protocol and it is

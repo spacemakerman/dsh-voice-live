@@ -31,7 +31,7 @@ only in outbound Google request headers and is never logged, persisted, or
 forwarded to the browser.
 
 Defaults: `GEMINI_STT_MODEL=gemini-transcribe-live-1`,
-`GEMINI_TTS_MODEL=gemini-2.5-flash-preview-tts`,
+`GEMINI_TTS_MODEL=gemini-3.8-flash-tts`,
 `GEMINI_VOICE_NAME=Kore`. Accepted voices: `Kore`, `Puck`, `Charon`, `Fenrir`,
 `Aoede`, `Zephyr`; any other voice fails fast as `tts_proto`. The DSH `voice`
 settings `voiceName`/`ttsModel`/`sttModel` mirror the old `voiceId`/model fields.
@@ -75,8 +75,10 @@ settings registration error.
 - Endpoint:
   `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`, header `x-goog-api-key`.
 - The `generationConfig` body matches the requested AUDIO response modality and
-  prebuilt voice config. The default preview model returns raw base64
-  `audio/L16;codec=pcm;rate=24000` (24 kHz mono signed 16-bit little-endian).
+  prebuilt voice config. The default `gemini-3.8-flash-tts` returns base64
+  `audio/wav` (RIFF, 24 kHz mono signed 16-bit little-endian). Older models such
+  as `gemini-2.5-flash-preview-tts` return raw base64
+  `audio/L16;codec=pcm;rate=24000`, which `pcmToWav()` wraps.
 - The browser client collects `tts.audio` base64 chunks and calls
   `decodeAudioData()` on each. Raw PCM alone is not a browser-decodable media
   container, so Node converts the response with `pcmToWav()`: a standard
@@ -91,6 +93,9 @@ settings registration error.
 - Error codes stay `tts_auth|tts_net|tts_proto`: invalid key/401/403 →
   `tts_auth`, transport failures/timeouts/5xx → `tts_net`, other HTTP 4xx,
   invalid JSON, missing audio, or bad voice → `tts_proto`.
+- The Gemini API free tier has per-model daily request caps. A 429
+  `RESOURCE_EXHAUSTED` response remains the `tts_proto` terminal code for
+  compatibility, and its provider message is now mirrored into host captions.
 - `initMessage`, `buildTtsUrl` WS streaming helpers and ElevenLabs voice
   settings are removed from the active code; `buildTtsUrl()` now builds the
   Gemini REST URL.
@@ -116,3 +121,11 @@ advertises `window.__DSH_TRANSPORT__.streamBaseUrl` (`http://127.0.0.1:<port>`);
 the client uses it for the voice WebSocket, and Electron's main process adds
 the session cookie to the loopback upgrade. Plain Web deployments continue to
 use relative RPC URLs and `location.host`.
+
+## G6. Prefer a titled live thread for route_current
+
+DSH may auto-resume a brand-new untitled session next to the real conversation.
+Such an empty shell can be newest by `createdAt` but has no usable model
+selection and immediately emits `agent/error` when voice tries to send into it.
+`ThreadManager.current()` now prefers the newest live thread with a non-empty
+title and only falls back to untitled live threads when none is titled.

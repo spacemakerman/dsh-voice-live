@@ -1,6 +1,6 @@
 # deepseek-voice-mode — orchestrator HOST half: assembly checklist
 
-> **Fork note:** most of this is the upstream integration checklist. The active provider key is `GEMINI_API_KEY`, the voice setting is `voiceName` (default `Kore`), and the helper defaults are `gemini-transcribe-live-1` / `gemini-2.5-flash-preview-tts`. See the root [`README.md`](../../README.md) and [`voice-link/DEVIATIONS.md`](../../voice-link/DEVIATIONS.md).
+> **Fork note:** most of this is the upstream integration checklist. The active provider key is `GEMINI_API_KEY` (with `GOOGLE_API_KEY` fallback), the voice setting is `voiceName` (default `Kore`), and the helper defaults are `gemini-transcribe-live-1` / `gemini-3.8-flash-tts`. See the root [`README.md`](../../README.md) and [`voice-link/DEVIATIONS.md`](../../voice-link/DEVIATIONS.md).
 
 Companion to `host.js` (the complete `code.host` function body for
 `cordis_define`) and the frozen specs (`PROTOCOL.md` §3–§4, `RESEARCH.md`).

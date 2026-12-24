@@ -224,7 +224,7 @@ test('host-injected tts.speak → Gemini REST WAV → tts.start/audio → done t
   await sleep(30);
 
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent');
+  assert.equal(requests[0].url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent');
   assert.equal(requests[0].init.method, 'POST');
   assert.equal(requests[0].init.headers['x-goog-api-key'], 'k');
   const body = JSON.parse(requests[0].init.body);

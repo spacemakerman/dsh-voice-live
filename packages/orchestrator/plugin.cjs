@@ -715,11 +715,17 @@ return {
       out.sort(function (x, y) { return y.lastActivity - x.lastActivity; });
       return out;
     };
-    // most recent live thread (route_current default target)
+    // Most recent live thread with an actual title (route_current default target).
+    // Auto-resumed brand-new "untitled" sessions often have no model selection and
+    // immediately emit agent/error when addressed; fall back to them only when no
+    // titled live thread exists.
     ThreadManager.prototype.current = function () {
       var rows = this.rows();
       for (var i = 0; i < rows.length; i++) {
-        if (this.isLive(rows[i].id)) return rows[i];
+        if (this.isLive(rows[i].id) && isNonEmptyString(rows[i].title)) return rows[i];
+      }
+      for (var j = 0; j < rows.length; j++) {
+        if (this.isLive(rows[j].id)) return rows[j];
       }
       return rows.length ? rows[0] : null;
     };
@@ -1343,7 +1349,9 @@ return {
       }
       if (type === 'tts.error') {
         state.queue.finish(state.queue.active ? state.queue.active.id : null);
-        state.captions.push('error', 'tts error: ' + String(obj.code || 'tts'));
+        var ttsDetail = typeof obj.message === 'string' && obj.message.length
+          ? ': ' + obj.message.slice(0, 300) : '';
+        state.captions.push('error', 'tts error: ' + String(obj.code || 'tts') + ttsDetail);
         return;
       }
       if (type === 'session.state') {
@@ -1521,7 +1529,7 @@ return {
       enabled: true,
       mode: 'ptt',
       voiceName: 'Kore',
-      ttsModel: 'gemini-2.5-flash-preview-tts',
+      ttsModel: 'gemini-3.8-flash-tts',
       sttModel: 'gemini-transcribe-live-1',
       sttLanguage: undefined,
       vadSensitivity: 0.5,

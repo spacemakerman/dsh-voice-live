@@ -41,7 +41,7 @@ until `{"type":"stop"}` or stdin EOF → `{"type":"stopped"}`.
 | `GOOGLE_API_KEY` | fallback for STT/TTS | — | Reused when `GEMINI_API_KEY` is absent; this is the Google provider key saved by DSH settings. Missing both ⇒ immediate `stt_auth`/`tts_auth`, no network attempt. |
 | `GEMINI_VOICE_NAME` | no | `Kore` | Gemini prebuilt voice: `Kore`, `Puck`, `Charon`, `Fenrir`, `Aoede`, or `Zephyr`. |
 | `GEMINI_STT_MODEL` | no | `gemini-transcribe-live-1` | Gemini Live transcription model. |
-| `GEMINI_TTS_MODEL` | no | `gemini-2.5-flash-preview-tts` | Gemini REST TTS model. |
+| `GEMINI_TTS_MODEL` | no | `gemini-3.8-flash-tts` | Gemini REST TTS model (returns WAV; older PCM-only models are also wrapped as WAV). |
 
 The DSH host resolves `GEMINI_API_KEY` first and falls back to `GOOGLE_API_KEY`
 through the credentials service (stored `refs` or its launch-environment
@@ -133,9 +133,11 @@ the existing commit-driven router intact.
     }
   }
   ```
-- The default model returns base64 raw `audio/L16;codec=pcm;rate=24000`
-  (24 kHz, mono, signed 16-bit little-endian) in
-  `candidates[].content.parts[].inlineData.data`.
+- The default `gemini-3.8-flash-tts` returns base64 `audio/wav` (RIFF) in
+  `candidates[].content.parts[].inlineData.data` and is passed through.
+  Older models such as `gemini-2.5-flash-preview-tts` return raw
+  `audio/L16;codec=pcm;rate=24000` (24 kHz mono signed 16-bit little-endian);
+  those are wrapped as WAV by `pcmToWav()`.
 - `pcmToWav()` prepends a 44-byte RIFF/WAVE header (`fmt ` PCM, mono, 16-bit,
   sample rate read from `mimeType`, 24 kHz fallback). An already-WAV response is
   passed through untouched.
