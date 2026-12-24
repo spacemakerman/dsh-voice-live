@@ -39,16 +39,31 @@ browser**.
   for voice-driven threads). The bundle install was verified with the
   `0.1.0-rc.7` CLI, and runtime activation was verified with the current
   Desktop-bundled `0.3.0-rc.5` runtime.
-- **`GEMINI_API_KEY`** with access to Gemini Live transcription and Gemini TTS
+- **A Google Gemini-capable key**: `GEMINI_API_KEY` is preferred, or the
+  existing `GOOGLE_API_KEY` from DSH's Google provider settings is reused
+  automatically
 - `GEMINI_VOICE_NAME` (optional): `Kore` (default), `Puck`, `Charon`,
   `Fenrir`, `Aoede`, or `Zephyr`
 - `GEMINI_STT_MODEL` / `GEMINI_TTS_MODEL` (optional): override the default
   model ids when a newer Gemini model becomes available
 
-## Install (profile `web`)
+## Install into a DSH profile
 
 The repository root is a DSH bundle that exposes both halves of the plugin
 from one package.
+
+### Through the DSH app (no terminal)
+
+1. Open **Plugins** in the left sidebar.
+2. Click **Add plugin → Install third-party plugin**.
+3. In **Package name or address**, paste the absolute path
+   `C:\Users\andry\projects\dsh-voice-gemini` and click **Install**.
+4. Restart DSH if the Plugins page shows the restart notice.
+5. No new key is needed when DSH's Google provider settings already contain a
+   key: the plugin reuses `GOOGLE_API_KEY` automatically. In the sidebar you
+   should now see the voice controls; the default voice is `Kore`.
+
+### Through the CLI
 
 1. Clone the fork and note its absolute path (`<ABS>`).
 2. Install it with the DSH CLI (pnpm must be on `PATH`; DSH bundles its own):
@@ -59,17 +74,20 @@ from one package.
    ```powershell
    dsh plugin --profile web add C:\Users\andry\projects\dsh-voice-gemini
    ```
-3. Provide the key. Either add it to the credentials store (recommended):
+3. Provide the key. If Google is already configured in DSH (for example in
+   Models settings), the saved `GOOGLE_API_KEY` is reused automatically when
+   `GEMINI_API_KEY` is absent. A dedicated key can also be added:
    ```yaml
    # ~/.dsh/.credentials.yaml
    version: 1
    refs:
      GEMINI_API_KEY: <your-key>
    ```
-   or launch DSH with `GEMINI_API_KEY=<your-key>` in its environment. DSH's
-   credential service resolves stored references first and its launch
-   environment as the fallback. The helper also reads the variable directly
-   when run standalone.
+   or launch DSH with `GEMINI_API_KEY=<your-key>` in its environment.
+   Resolution order is `GEMINI_API_KEY` first, then `GOOGLE_API_KEY`, through
+   DSH's credential service (stored references and launch environment). The
+   helper applies the same `GEMINI_API_KEY` → `GOOGLE_API_KEY` fallback when
+   run standalone.
 4. Restart the `web` profile and watch the log for
    `[voice.orchestrator] activated`.
 

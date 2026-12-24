@@ -10,8 +10,8 @@
  *   4. clean shutdown on {"type":"stop"} or stdin close: emit {"type":"stopped"}
  *
  * Environment:
- *   GEMINI_API_KEY      — required for STT/TTS; missing ⇒ immediate
- *                         stt_auth / tts_auth errors (never reaches network)
+ *   GEMINI_API_KEY      — preferred STT/TTS key; GOOGLE_API_KEY is accepted
+ *                         as a fallback. Missing both ⇒ immediate auth error.
  *   GEMINI_VOICE_NAME   — Gemini prebuilt voice (default Kore)
  *   GEMINI_TTS_MODEL    — default gemini-2.5-flash-preview-tts
  *   GEMINI_STT_MODEL    — default gemini-transcribe-live-1
@@ -47,7 +47,7 @@ function defaultFetchTts(url, init) {
 
 function defaultEnv(env) {
   return {
-    apiKey: env.GEMINI_API_KEY || '',
+    apiKey: env.GEMINI_API_KEY || env.GOOGLE_API_KEY || '',
     voiceName: env.GEMINI_VOICE_NAME || DEFAULT_VOICE_NAME,
     ttsModel: env.GEMINI_TTS_MODEL || undefined,
     sttModel: env.GEMINI_STT_MODEL || undefined,

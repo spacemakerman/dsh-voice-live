@@ -20,12 +20,15 @@ ElevenLabs-specific helper decisions.
 
 ## G1. Key and model configuration
 
-`GEMINI_API_KEY` replaces the upstream key everywhere. The host resolves it via
-the credentials service under that name (stored `refs` first, launch environment
-fallback), passing it to the helper as `spec.env.GEMINI_API_KEY`. The helper
-also reads `process.env.GEMINI_API_KEY` when run directly. It is sent only in
-outbound Google request headers and is never logged, persisted, or forwarded to
-the browser.
+`GEMINI_API_KEY` replaces the upstream key name, with `GOOGLE_API_KEY` accepted
+as a fallback because DSH's Google Models configuration stores the existing
+provider key under that reference. The host resolves `GEMINI_API_KEY` first
+and, if it is absent, resolves `GOOGLE_API_KEY` through the credentials service
+(stored `refs`, then launch environment), passing the chosen value to the
+helper as `spec.env.GEMINI_API_KEY`. The helper applies the same
+`GEMINI_API_KEY` → `GOOGLE_API_KEY` fallback when run directly. The key is sent
+only in outbound Google request headers and is never logged, persisted, or
+forwarded to the browser.
 
 Defaults: `GEMINI_STT_MODEL=gemini-transcribe-live-1`,
 `GEMINI_TTS_MODEL=gemini-2.5-flash-preview-tts`,

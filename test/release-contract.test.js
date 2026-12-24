@@ -98,6 +98,8 @@ test('Gemini provider defaults and credential name are identical in source and s
   for (const file of ['packages/orchestrator/host.js', 'packages/orchestrator/plugin.cjs']) {
     const code = read(file);
     assert.match(code, /var REF_KEY = 'GEMINI_API_KEY';/);
+    assert.match(code, /var REF_KEY_FALLBACK = 'GOOGLE_API_KEY';/);
+    assert.match(code, /credentials\.resolve\(REF_KEY_FALLBACK\)/);
     assert.match(code, /voiceName: 'Kore'/);
     assert.match(code, /ttsModel: 'gemini-2\.5-flash-preview-tts'/);
     assert.match(code, /sttModel: 'gemini-transcribe-live-1'/);

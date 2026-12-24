@@ -37,13 +37,15 @@ until `{"type":"stop"}` or stdin EOF → `{"type":"stopped"}`.
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `GEMINI_API_KEY` | yes for STT/TTS | — | Gemini API key, sent as `x-goog-api-key` and never logged/persisted. Missing ⇒ immediate `stt_auth`/`tts_auth`, no network attempt. |
+| `GEMINI_API_KEY` | one of the two keys | — | Preferred Gemini API key, sent as `x-goog-api-key` and never logged/persisted. |
+| `GOOGLE_API_KEY` | fallback for STT/TTS | — | Reused when `GEMINI_API_KEY` is absent; this is the Google provider key saved by DSH settings. Missing both ⇒ immediate `stt_auth`/`tts_auth`, no network attempt. |
 | `GEMINI_VOICE_NAME` | no | `Kore` | Gemini prebuilt voice: `Kore`, `Puck`, `Charon`, `Fenrir`, `Aoede`, or `Zephyr`. |
 | `GEMINI_STT_MODEL` | no | `gemini-transcribe-live-1` | Gemini Live transcription model. |
 | `GEMINI_TTS_MODEL` | no | `gemini-2.5-flash-preview-tts` | Gemini REST TTS model. |
 
-The DSH host resolves `GEMINI_API_KEY` through the credentials service (stored
-`refs` or its launch-environment fallback) and passes it in `spec.env`.
+The DSH host resolves `GEMINI_API_KEY` first and falls back to `GOOGLE_API_KEY`
+through the credentials service (stored `refs` or its launch-environment
+fallback), then passes the chosen value in `spec.env.GEMINI_API_KEY`.
 Non-default voice/model settings are also forwarded as the matching
 `GEMINI_*` variables; default settings let a value exported before `dsh web`
 pass through the subprocess scrubbed environment.

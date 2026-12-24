@@ -83,6 +83,11 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Kore', () =>
     ttsModel: 'tts-x',
     sttModel: 'stt-x',
   });
+  assert.equal(defaultEnv({ GOOGLE_API_KEY: 'existing-google-key' }).apiKey, 'existing-google-key');
+  assert.equal(
+    defaultEnv({ GEMINI_API_KEY: 'preferred', GOOGLE_API_KEY: 'existing-google-key' }).apiKey,
+    'preferred'
+  );
 });
 
 test('boot: no API key still reaches ready, then stops cleanly', async () => {

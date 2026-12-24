@@ -57,6 +57,9 @@ return {
     var REPLY_MAX_CHARS = 1100;              // spoken reply length cap (TTS)
     // CredentialRef is a branded POSIX env-var NAME (verified dsh-credentials types).
     var REF_KEY = 'GEMINI_API_KEY';
+    // The harness Models settings store the Google provider key as
+    // GOOGLE_API_KEY. Reuse it when no Gemini-specific override is set.
+    var REF_KEY_FALLBACK = 'GOOGLE_API_KEY';
     var UPGRADE_PATH = '/__dsh-voice/ws';
     var VERBS = ['create_thread', 'message_thread', 'status', 'interrupt',
       'summarize', 'speak_only', 'route_current'];
@@ -1090,6 +1093,16 @@ return {
       state.helper.starting = true;
       var keyPromise = state.svc.credentials
         ? state.svc.credentials.resolve(REF_KEY).catch(function () { return undefined; })
+          .then(function (resolved) {
+            if (resolved && isNonEmptyString(resolved.value)) return resolved;
+            return state.svc.credentials.resolve(REF_KEY_FALLBACK).catch(function () { return undefined; })
+              .then(function (fallback) {
+                if (fallback && isNonEmptyString(fallback.value)) {
+                  console.log('[voice.orchestrator] using GOOGLE_API_KEY credential for Gemini voice');
+                }
+                return fallback;
+              });
+          })
         : Promise.resolve(undefined);
       keyPromise.then(function (resolved) {
         if (state.helper.stopped) { state.helper.starting = false; return; }
@@ -1125,7 +1138,7 @@ return {
         }
         if (Object.keys(helperEnv).length > 0) spec.env = helperEnv;
         // // VERIFY(credentials.resolve(ref) -> {value,source}) — verified
-        // //   dsh-credentials types; CredentialRef = env-var name 'GEMINI_API_KEY'
+        // //   dsh-credentials types; GEMINI_API_KEY wins, GOOGLE_API_KEY is fallback
         var handle;
         try {
           handle = sub.spawn(spec);
