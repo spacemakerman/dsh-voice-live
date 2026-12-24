@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const os = require('node:os');
 const { EventEmitter } = require('node:events');
 
 const root = path.resolve(__dirname, '..');
@@ -74,6 +75,14 @@ async function waitFor(fn, label, timeoutMs = 2000) {
 }
 
 async function createHarness(replies) {
+  // Never let a test write the real ~/.dsh/voice-mode-settings.json. Unless a
+  // test explicitly supplies a path (the persistence/relaunch test does), give
+  // every harness its own throwaway settings file.
+  const explicitSettingsPath = process.env.DSH_VOICE_SETTINGS_PATH;
+  const ownedSettingsPath = explicitSettingsPath === undefined
+    ? path.join(os.tmpdir(), 'dsh-voice-settings-harness-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2) + '.json')
+    : null;
+  if (ownedSettingsPath) process.env.DSH_VOICE_SETTINGS_PATH = ownedSettingsPath;
   const logs = [];
   const fakeConsole = { log: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')) };
   const plugin = new Function('console', '__dirname', 'require', hostSource)(fakeConsole, path.join(root, 'packages/orchestrator'), require);
@@ -201,6 +210,11 @@ async function createHarness(replies) {
     async close() {
       for (const d of disposers) { try { d(); } catch (e) {} }
       await new Promise((resolve) => server.close(resolve));
+      if (ownedSettingsPath) {
+        if (explicitSettingsPath === undefined) delete process.env.DSH_VOICE_SETTINGS_PATH;
+        else process.env.DSH_VOICE_SETTINGS_PATH = explicitSettingsPath;
+        try { fs.unlinkSync(ownedSettingsPath); } catch (e) {}
+      }
     },
   };
 }
