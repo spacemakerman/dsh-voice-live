@@ -63,7 +63,7 @@ window.__ModuleLoader__.load({
         errorText: '',
         drawerOpen: false,       // expandable settings/threads/history drawer inside dock
         secTtsOpen: true,        // TTS model section (top, expanded by default)
-        secThreadsOpen: true,    // Threads section (middle, collapsible)
+        secThreadsOpen: false,   // Threads section (middle, collapsed by default)
         secHistoryOpen: false,   // Dialogue history section (bottom, collapsed by default)
         dockCount: 0,            // how many conversation.input.dock instances are mounted
       });
