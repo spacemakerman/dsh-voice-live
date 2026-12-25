@@ -17,7 +17,7 @@ const {
   DEFAULT_VOICE_NAME,
   SUPPORTED_VOICES,
   MAX_CHUNK,
-} = require('../tts.js');
+} = require('../providers/tts/registry.js');
 
 const PCM = Buffer.from([0x01, 0x00, 0xff, 0x7f, 0x00, 0x80, 0x02, 0x00]);
 const PCM_B64 = PCM.toString('base64');

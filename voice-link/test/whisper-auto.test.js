@@ -4,8 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 
-const { parseWhisperModel, WhisperSttSession } = require('../whisper-stt.js');
-const { AutoSttSession } = require('../auto-stt.js');
+const { parseWhisperModel, WhisperSttSession } = require('../providers/stt/faster-whisper.js');
+const { AutoSttSession } = require('../providers/stt/auto-failover.js');
 
 class FakeProc extends EventEmitter {
   constructor() {

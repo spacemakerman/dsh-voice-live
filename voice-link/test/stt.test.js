@@ -14,7 +14,7 @@ const {
   buildSetupMessage,
   audioChunkMessage,
   audioStreamEndMessage,
-} = require('../stt.js');
+} = require('../providers/stt/gemini-live.js');
 const { FakeWebSocket, resetFakes } = require('./helpers.js');
 
 function makeSession(handlers = {}, opts = {}) {

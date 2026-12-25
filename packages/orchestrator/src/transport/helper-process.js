@@ -1,0 +1,372 @@
+'use strict';
+
+var path = require('node:path');
+var { TIMING, VOICE_DEFAULTS, ENV_KEYS } = require('../../../shared/defaults.js');
+var { CONN_NAME, REF_KEY_PRIMARY, REF_KEY_CARTESIA } = require('../../../shared/protocol.js');
+var {
+  isNonEmptyString,
+  isTransientSttReset,
+  isGoodbyePhrase,
+  goodbyeReplyText,
+  classifyNonSpeech,
+  blessYouText,
+} = require('../../../shared/text-utils.js');
+var { readVoice } = require('../config/settings.js');
+var { readCartesiaApiKey, resolveGeminiKey } = require('../config/credentials.js');
+var { StreamScanner, relayBytes, sendBrowserEvent } = require('../tunnel/framing.js');
+var { recordCallEntry, finalizeCallSession } = require('../calls/call-store.js');
+
+var enc = new TextEncoder();
+var dec = new TextDecoder();
+
+function installedHelperPath(pkgDir) {
+  if (typeof pkgDir === 'string' && pkgDir.length) {
+    return path.join(pkgDir, '../../voice-link/entry.js');
+  }
+  if (typeof __dirname === 'string' && __dirname.length) {
+    return path.resolve(__dirname, '../../../voice-link/entry.js');
+  }
+  return '';
+}
+
+function writeCtrl(state, obj, logger) {
+  var h = state.helper.handle;
+  if (!h || !h.stdin || !state.helper.alive) return;
+  try { h.stdin.write(enc.encode(JSON.stringify(obj) + '\n')); }
+  catch (e) { (logger || console).error('[dsh-voice-live] helper stdin write failed'); }
+}
+
+function closeConn(state, code, logger) {
+  if (state.conn && !state.conn.closed) {
+    state.conn.closed = true;
+    try { state.conn.socket.end(); state.conn.socket.destroy(); } catch (e) { /* ignore */ }
+    writeCtrl(state, { type: 'socket.detach', connId: CONN_NAME }, logger);
+    state.conn = null;
+  }
+  state.fsm.transition('disconnected', 'conn-close-' + code);
+}
+
+function finishPendingGoodbye(state, ctx, delayMs, logger) {
+  if (!state || !state.pendingGoodbye) return;
+  var gen = state.goodbyeGen || 0;
+  function finalize() {
+    if (!state.pendingGoodbye || (state.goodbyeGen || 0) !== gen) return;
+    state.pendingGoodbye = false;
+    state.liveMode = false;
+    state.listening = false;
+    state.captions.push('status', 'call ended by voice');
+    sendBrowserEvent(state, { type: 'call.ended', reason: 'goodbye' });
+    finalizeCallSession(state, ctx, 'goodbye', logger);
+    state.fsm.transition(state.conn ? 'ready' : 'disconnected', 'voice-goodbye');
+  }
+  if (delayMs > 0) ctx.timeout(delayMs).then(finalize, finalize);
+  else finalize();
+}
+
+function handleControl(state, obj, logger) {
+  var log = logger || console;
+  if (!obj || typeof obj.type !== 'string') return;
+  if (obj.type === 'ready') {
+    state.helper.ready = true;
+    state.helper.proto = obj.proto || 0;
+    state.captions.push('status', 'voice helper ready');
+    if (state.helper.readyResolve) { state.helper.readyResolve(true); state.helper.readyResolve = null; }
+    return;
+  }
+  if (obj.type === 'socket.open') { state.fsm.transition('ready', 'socket-open'); return; }
+  if (obj.type === 'socket.close') { closeConn(state, (obj && obj.code) || 1006, log); return; }
+  if (obj.type === 'log') { log.log('[voice-link] ' + String(obj.msg || '')); return; }
+  if (obj.type === 'stopped') { state.helper.ready = false; log.log('[dsh-voice-live] helper stopped'); return; }
+  if (obj.type === 'error') {
+    state.captions.push('error', String(obj.message || 'helper error'));
+    log.error('[dsh-voice-live] helper error: ' + String(obj.message || ''));
+  }
+}
+
+function peekWsFrame(state, ctx, payload, logger) {
+  var log = logger || console;
+  if (!payload || payload.length === 0 || payload[0] !== 0x7B) return;
+  var text = null;
+  try { text = dec.decode(payload); } catch (e) { return; }
+  var obj = null;
+  try { obj = JSON.parse(text); } catch (e) { return; }
+  if (!obj || typeof obj.type !== 'string') return;
+  var type = obj.type;
+  var lang = state.voice && state.voice.language;
+
+  if (type === 'stt.committed' && typeof obj.text === 'string' && obj.text.length) {
+    state.lastPartial = '';
+    state.lastError = '';
+    var nonSpeech = state.liveMode ? classifyNonSpeech(obj.text) : null;
+    if (nonSpeech === 'noise') {
+      state.captions.push('status', 'non-speech ignored: ' + obj.text);
+      return;
+    }
+    if (nonSpeech === 'sneeze') {
+      state.captions.push('status', 'sneeze detected: ' + obj.text);
+      state.queue.push(blessYouText(lang), 1);
+      return;
+    }
+    state.captions.push('transcript', obj.text);
+    if (state.liveMode) recordCallEntry(state, 'user', obj.text, 'voice');
+    if (state.liveMode && isGoodbyePhrase(obj.text)) {
+      if (state.pendingGoodbye) return;
+      state.listening = false;
+      state.pendingGoodbye = true;
+      state.goodbyeGen = (state.goodbyeGen || 0) + 1;
+      var gbGen = state.goodbyeGen;
+      if (state.conn && !state.conn.closed) state.tunnel.sendJson({ type: 'listen.stop' });
+      state.queue.cancelAll();
+      var gbText = goodbyeReplyText(lang);
+      recordCallEntry(state, 'assistant', gbText, 'voice');
+      var gbQueued = state.queue.push(gbText, 0);
+      if (!gbQueued) {
+        finishPendingGoodbye(state, ctx, 0, log);
+      } else {
+        ctx.timeout(7000).then(function () {
+          if (state.pendingGoodbye && (state.goodbyeGen || 0) === gbGen) {
+            finishPendingGoodbye(state, ctx, 0, log);
+          }
+        }, function () {});
+      }
+      return;
+    }
+    if (!state.liveMode) state.listening = false;
+    state.fsm.transition('thinking', 'committed');
+    state.router.route(obj.text).catch(function (err) {
+      log.error('[dsh-voice-live] router chain failed: ' + String(err && err.message || err));
+    });
+    return;
+  }
+  if (type === 'stt.partial') {
+    state.lastPartial = typeof obj.text === 'string' ? obj.text : '';
+    if (isTransientSttReset(state.lastError)) state.lastError = '';
+    return;
+  }
+  if (type === 'stt.backend') {
+    state.sttBackend = {
+      active: obj.backend === 'whisper' ? 'whisper' : 'gemini',
+      model: typeof obj.model === 'string' ? obj.model : '',
+      fallback: obj.fallback === true,
+    };
+    return;
+  }
+  if (type === 'stt.fallback') {
+    var fbMsg = isNonEmptyString(obj.message)
+      ? obj.message
+      : 'Gemini сейчас недоступен, перехожу на локальное распознавание речи.';
+    state.sttBackend = {
+      active: 'whisper',
+      model: typeof obj.model === 'string' ? obj.model : 'faster-whisper:large-v3',
+      fallback: true,
+    };
+    state.lastError = '';
+    state.captions.push('status', fbMsg);
+    if (state.liveMode) state.queue.push(fbMsg, 1);
+    return;
+  }
+  if (type === 'stt.error') {
+    state.captions.push('error', 'speech error: ' + String(obj.code || 'stt') + ' ' + String(obj.message || ''));
+    var sttRaw = String(obj.message || obj.code || 'STT error').slice(0, 300);
+    if (!isTransientSttReset(sttRaw)) state.lastError = sttRaw;
+    if (obj.code !== 'stt_net') {
+      state.listening = false;
+      state.liveMode = false;
+    }
+    state.fsm.transition(state.conn ? 'ready' : 'disconnected', 'stt-error');
+    return;
+  }
+  if (type === 'tts.start') { state.fsm.transition('speaking', 'tts-start'); return; }
+  if (type === 'tts.audio' && obj.done === true && typeof obj.id === 'string') {
+    state.queue.finish(obj.id);
+    if (state.pendingGoodbye && !state.queue.active) finishPendingGoodbye(state, ctx, 900, log);
+    return;
+  }
+  if (type === 'tts.canceled' && typeof obj.id === 'string') {
+    state.queue.finish(obj.id);
+    if (state.pendingGoodbye && !state.queue.active) finishPendingGoodbye(state, ctx, 0, log);
+    return;
+  }
+  if (type === 'tts.error') {
+    state.queue.finish(state.queue.active ? state.queue.active.id : null);
+    var ttsDetail = typeof obj.message === 'string' && obj.message.length
+      ? ': ' + obj.message.slice(0, 300) : '';
+    state.lastError = String(obj.code || 'tts') + ttsDetail;
+    state.captions.push('error', 'tts error: ' + state.lastError);
+    if (state.pendingGoodbye && !state.queue.active) finishPendingGoodbye(state, ctx, 0, log);
+    return;
+  }
+  if (type === 'session.state') {
+    if (obj.state === 'listening') {
+      if (isTransientSttReset(state.lastError)) state.lastError = '';
+      state.fsm.transition('listening', 'peer');
+    }
+    if (obj.state === 'idle' && !state.listening && !state.liveMode) state.fsm.transition('ready', 'peer');
+    return;
+  }
+  if (type === 'error') {
+    var errDetail = String(obj.message || 'voice error' + (obj.code ? ' [' + obj.code + ']' : ''));
+    state.captions.push('error', errDetail);
+    state.lastError = errDetail.slice(0, 300);
+  }
+}
+
+function handleTunnelRecord(state, ctx, connIdx, payload, logger) {
+  if (!payload || payload.length === 0) return;
+  if (state.conn && state.conn.idx === connIdx && !state.conn.closed) {
+    try { state.conn.socket.write(relayBytes(payload)); }
+    catch (e) { closeConn(state, 1006, logger); return; }
+  }
+  peekWsFrame(state, ctx, payload, logger);
+}
+
+function startHelper(state, ctx, pkgDir, logger) {
+  var log = logger || console;
+  var sub = state.svc.subprocess;
+  if (!sub) { log.log('[dsh-voice-live] subprocess service absent; helper disabled'); return; }
+  state.voice = readVoice(state);
+  state.muted = !state.voice.enabled;
+  if (!state.voice.enabled) {
+    state.helper.stopped = true;
+    return;
+  }
+  if (state.helper.alive || state.helper.starting || state.helper.stopped) return;
+  var gen = (state.helper.gen = (state.helper.gen || 0) + 1);
+  state.helper.starting = true;
+
+  resolveGeminiKey(state.svc.credentials, log).then(function (resolved) {
+    if (gen !== state.helper.gen) return;
+    if (state.helper.stopped) { state.helper.starting = false; return; }
+    var helperPath = installedHelperPath(pkgDir);
+    if (!isNonEmptyString(helperPath)) {
+      log.error('[dsh-voice-live] bundled helper path unavailable');
+      state.helper.failed = true;
+      state.helper.starting = false;
+      return;
+    }
+    var spec = {
+      argv: ['node', path.basename(helperPath)],
+      cwd: path.dirname(helperPath),
+      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
+      graceMs: 3000,
+    };
+    var helperEnv = {};
+    var keyValue = resolved && isNonEmptyString(resolved.value) ? resolved.value : undefined;
+    if (keyValue) helperEnv[REF_KEY_PRIMARY] = keyValue;
+    var cartesiaKey = readCartesiaApiKey(state.svc.credentials);
+    if (cartesiaKey) helperEnv[REF_KEY_CARTESIA] = cartesiaKey;
+    if (isNonEmptyString(state.voice.voiceName) && state.voice.voiceName !== VOICE_DEFAULTS.voiceName) {
+      helperEnv[ENV_KEYS.VOICE_NAME] = state.voice.voiceName;
+    }
+    if (isNonEmptyString(state.voice.ttsModel) && state.voice.ttsModel !== VOICE_DEFAULTS.ttsModel) {
+      helperEnv[ENV_KEYS.TTS_MODEL] = state.voice.ttsModel;
+    }
+    if (isNonEmptyString(state.voice.sttModel) && state.voice.sttModel !== VOICE_DEFAULTS.sttModel) {
+      helperEnv[ENV_KEYS.STT_MODEL] = state.voice.sttModel;
+    }
+    if (isNonEmptyString(state.voice.language)) {
+      helperEnv[ENV_KEYS.TTS_LANGUAGE] = state.voice.language;
+    }
+    if (Object.keys(helperEnv).length > 0) spec.env = helperEnv;
+
+    var handle;
+    try {
+      handle = sub.spawn(spec);
+    } catch (err) {
+      log.error('[dsh-voice-live] helper spawn threw: ' + String(err && err.message || err));
+      state.helper.starting = false;
+      return;
+    }
+    state.helper.handle = handle;
+    state.helper.pid = handle ? handle.pid : -1;
+    if (!handle || handle.pid === -1) {
+      log.error('[dsh-voice-live] helper failed to spawn (pid -1)');
+      state.helper.failed = true;
+      state.helper.starting = false;
+      return;
+    }
+    handle.done.then(function (outcome) {
+      if (state.helper.handle !== handle) return;
+      log.log('[dsh-voice-live] helper exited code=' + (outcome && outcome.exitCode) + ' signal=' + (outcome && outcome.signal));
+      state.helper.alive = false;
+      state.helper.ready = false;
+      state.helper.starting = false;
+    }, function (err) {
+      if (state.helper.handle !== handle) return;
+      log.error('[dsh-voice-live] helper spawn failure: ' + String(err && err.message || err));
+      state.helper.alive = false;
+      state.helper.ready = false;
+      state.helper.failed = true;
+      state.helper.starting = false;
+    });
+    if (handle.stdin) {
+      handle.stdin.on('error', function (e) { log.error('[dsh-voice-live] helper stdin error: ' + String(e && e.message || e)); });
+    }
+    var scanner = new StreamScanner();
+    scanner.onControl = function (obj) { if (state.helper.handle === handle) handleControl(state, obj, log); };
+    scanner.onRecord = function (connIdx, payload) { if (state.helper.handle === handle) handleTunnelRecord(state, ctx, connIdx, payload, log); };
+    scanner.onError = function (msg) { log.error('[dsh-voice-live] tunnel: ' + msg); };
+    if (handle.stdout) handle.stdout.on('data', function (chunk) { scanner.push(chunk); });
+    if (handle.stderr) {
+      handle.stderr.setEncoding('utf8');
+      handle.stderr.on('data', function (text) { log.log('[voice-link] ' + String(text).trim()); });
+    }
+    state.helper.alive = true;
+    state.helper.failed = false;
+    state.helper.starting = false;
+    writeCtrl(state, { type: 'init', proto: 1, logLevel: 'info' }, log);
+    ctx.timeout(TIMING.HELPER_READY_TIMEOUT_MS).then(function () {
+      if (!state.helper.ready) log.log('[dsh-voice-live] helper not ready within ' + TIMING.HELPER_READY_TIMEOUT_MS + 'ms');
+    }, function () {});
+  });
+}
+
+function stopHelper(state, logger) {
+  var log = logger || console;
+  var h = state.helper.handle;
+  state.helper.gen = (state.helper.gen || 0) + 1;
+  if (h && state.helper.alive) {
+    try { writeCtrl(state, { type: 'stop' }, log); } catch (e) { /* ignore */ }
+  }
+  state.helper.stopped = true;
+  state.helper.starting = false;
+  state.helper.alive = false;
+  state.helper.ready = false;
+  state.helper.pid = -1;
+  if (state.queue) {
+    state.queue.pending.length = 0;
+    state.queue.active = null;
+  }
+  if (state.voiceChat) state.voiceChat.cancel('helper-stop');
+  if (h) {
+    try { h.terminate(); } catch (e) { /* ignore */ }
+    h.done.catch(function () {});
+  }
+  state.helper.handle = null;
+  state.captions.push('status', 'voice powered off');
+}
+
+function applyPowerState(state, ctx, pkgDir, logger) {
+  state.voice = readVoice(state);
+  state.muted = !state.voice.enabled;
+  if (!state.voice.enabled) {
+    closeConn(state, 1000, logger);
+    stopHelper(state, logger);
+    state.fsm.transition('disconnected', 'power-off');
+  } else if (!state.helper.alive && !state.helper.starting) {
+    state.helper.stopped = false;
+    startHelper(state, ctx, pkgDir, logger);
+  }
+}
+
+module.exports = {
+  installedHelperPath: installedHelperPath,
+  writeCtrl: writeCtrl,
+  closeConn: closeConn,
+  handleControl: handleControl,
+  peekWsFrame: peekWsFrame,
+  handleTunnelRecord: handleTunnelRecord,
+  startHelper: startHelper,
+  stopHelper: stopHelper,
+  applyPowerState: applyPowerState,
+};

@@ -1,25 +1,21 @@
-name: test
+name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, gemini, 'refactor/*']
   pull_request:
 
 jobs:
-  voice-link:
-    runs-on: ubuntu-latest
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run voice-link tests
-        working-directory: voice-link
-        # dependency-free: no install step required
-        run: node --test
-      - name: Verify shipped plugin bundles
-        run: |
-          node --check packages/orchestrator/host.js
-          node --check packages/orchestrator/plugin.cjs
-          node --check packages/client/lib/client.js
-          node --test test/*.test.js
+      - name: Verify built bundles, tests, and repo hygiene
+        run: npm run verify

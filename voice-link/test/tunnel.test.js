@@ -12,7 +12,7 @@ const {
   encodeRecord,
   TunnelParser,
   TunnelWriter,
-} = require('../tunnel.js');
+} = require('../core/tunnel.js');
 
 function collect(events) {
   return events;

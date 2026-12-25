@@ -11,9 +11,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { run, defaultEnv } = require('../entry.js');
-const { TunnelParser, encodeRecord } = require('../tunnel.js');
-const { FrameDecoder, OP, buildClientRequest } = require('../wsio.js');
-const { LIVE_WS_URL } = require('../stt.js');
+const { TunnelParser, encodeRecord } = require('../core/tunnel.js');
+const { FrameDecoder, OP, buildClientRequest } = require('../core/wsio.js');
+const { LIVE_WS_URL } = require('../providers/stt/gemini-live.js');
 const {
   FakeWebSocket,
   FakeStdin,

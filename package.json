@@ -1,8 +1,9 @@
 {
-  "name": "deepseek-voice-mode",
-  "version": "0.1.0-gemini.1",
+  "name": "dsh-voice-live",
+  "version": "1.0.0-alpha.1",
   "private": true,
-  "description": "Local Gemini fork of DeepSeek Harness voice mode: Gemini Live STT and Gemini REST TTS",
+  "description": "Real-time live voice companion and orchestrator plugin for DeepSeek Harness (Gemini Live STT, Faster-Whisper failover, Gemini/Cartesia TTS)",
+  "license": "MIT",
   "main": "./packages/orchestrator/plugin.cjs",
   "exports": {
     ".": "./packages/orchestrator/plugin.cjs",
@@ -19,5 +20,14 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:check": "node scripts/build.mjs --check",
+    "test:root": "node --test test/*.test.js",
+    "test:voice-link": "node --test voice-link/test/*.test.js",
+    "test": "npm run test:root && npm run test:voice-link",
+    "check:hygiene": "node scripts/check-hygiene.mjs",
+    "verify": "npm run build:check && npm run test && npm run check:hygiene"
   }
 }

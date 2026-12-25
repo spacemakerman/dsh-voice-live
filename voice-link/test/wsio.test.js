@@ -23,7 +23,7 @@ const {
   encodeClose,
   decodeClosePayload,
   FrameDecoder,
-} = require('../wsio.js');
+} = require('../core/wsio.js');
 
 // ---------------------------------------------------------------- handshake
 

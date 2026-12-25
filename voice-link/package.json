@@ -1,7 +1,7 @@
 {
-  "name": "deepseek-voice-mode-link",
-  "description": "Dependency-free Node >= 22 helper for deepseek-voice-mode: Gemini Live STT + REST TTS, stdio NDJSON control + byte tunnel",
-  "version": "0.1.0-gemini.1",
+  "name": "dsh-voice-live-link",
+  "description": "Dependency-free Node >= 22 voice helper for dsh-voice-live: Gemini Live/Faster-Whisper STT, Gemini/Cartesia TTS, stdio NDJSON control + byte tunnel",
+  "version": "1.0.0-alpha.1",
   "private": true,
   "main": "entry.js",
   "engines": {

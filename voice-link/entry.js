@@ -26,10 +26,11 @@
  * Zero npm dependencies. Node >= 22.
  */
 
-const { TunnelParser, TunnelWriter, TunnelError } = require('./tunnel.js');
-const { Bridge } = require('./bridge.js');
-const { connectOutbound } = require('./wsio.js');
-const { DEFAULT_VOICE_NAME } = require('./tts.js');
+const { TunnelParser, TunnelWriter, TunnelError } = require('./core/tunnel.js');
+const { Bridge } = require('./core/bridge.js');
+const { connectOutbound } = require('./core/wsio.js');
+const { DEFAULT_GEMINI_VOICE } = require('../packages/shared/catalog.js');
+const { ENV_KEYS } = require('../packages/shared/defaults.js');
 
 const LOG_LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
 
@@ -49,12 +50,12 @@ function defaultEnv(env) {
   return {
     apiKey: env.GEMINI_API_KEY || env.GOOGLE_API_KEY || '',
     cartesiaApiKey: env.CARTESIA_API_KEY || '',
-    voiceName: env.GEMINI_VOICE_NAME || DEFAULT_VOICE_NAME,
-    ttsModel: env.GEMINI_TTS_MODEL || undefined,
-    sttModel: env.GEMINI_STT_MODEL || undefined,
-    language: env.GEMINI_TTS_LANGUAGE || 'ru',
-    whisperModel: env.DSH_WHISPER_MODEL || undefined,
-    whisperPython: env.DSH_WHISPER_PYTHON || undefined,
+    voiceName: env[ENV_KEYS.VOICE_NAME] || env[ENV_KEYS.LEGACY_VOICE_NAME] || DEFAULT_GEMINI_VOICE,
+    ttsModel: env[ENV_KEYS.TTS_MODEL] || env[ENV_KEYS.LEGACY_TTS_MODEL] || undefined,
+    sttModel: env[ENV_KEYS.STT_MODEL] || env[ENV_KEYS.LEGACY_STT_MODEL] || undefined,
+    language: env[ENV_KEYS.TTS_LANGUAGE] || env[ENV_KEYS.LEGACY_TTS_LANGUAGE] || 'ru',
+    whisperModel: env[ENV_KEYS.WHISPER_MODEL] || undefined,
+    whisperPython: env[ENV_KEYS.WHISPER_PYTHON] || undefined,
   };
 }
 

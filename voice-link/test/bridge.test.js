@@ -5,8 +5,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { BrowserSession, Bridge, parseTokenFromQuery } = require('../bridge.js');
-const wsio = require('../wsio.js');
+const { BrowserSession, Bridge, parseTokenFromQuery } = require('../core/bridge.js');
+const wsio = require('../core/wsio.js');
 const { OP, FrameDecoder, encodeText, buildClientRequest } = wsio;
 const { FakeWebSocket, makeMaskedFrame, TEXT, BINARY, PING, resetFakes } = require('./helpers.js');
 

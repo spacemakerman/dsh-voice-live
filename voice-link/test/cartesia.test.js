@@ -8,7 +8,7 @@ const {
   TtsUtterance,
   DEFAULT_CARTESIA_MODEL,
   normalizeCartesiaModelId,
-} = require('../tts.js');
+} = require('../providers/tts/registry.js');
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 

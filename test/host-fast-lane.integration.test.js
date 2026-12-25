@@ -9,7 +9,7 @@ const os = require('node:os');
 const { EventEmitter } = require('node:events');
 
 const root = path.resolve(__dirname, '..');
-const hostSource = fs.readFileSync(path.join(root, 'packages/orchestrator/host.js'), 'utf8');
+const pluginPath = path.join(root, 'packages/orchestrator/plugin.cjs');
 const realFetch = globalThis.fetch.bind(globalThis);
 
 function makeTunnelRecord(payload) {
@@ -78,19 +78,23 @@ async function createHarness(replies) {
   // Never let a test write the real ~/.dsh/voice-mode-settings.json. Unless a
   // test explicitly supplies a path (the persistence/relaunch test does), give
   // every harness its own throwaway settings file.
-  const explicitSettingsPath = process.env.DSH_VOICE_SETTINGS_PATH;
+  const explicitSettingsPath = process.env.DSH_VOICE_LIVE_SETTINGS_PATH;
   const ownedSettingsPath = explicitSettingsPath === undefined
-    ? path.join(os.tmpdir(), 'dsh-voice-settings-harness-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2) + '.json')
+    ? path.join(os.tmpdir(), 'dvl-settings-harness-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2) + '.json')
     : null;
-  if (ownedSettingsPath) process.env.DSH_VOICE_SETTINGS_PATH = ownedSettingsPath;
-  const explicitCallsDir = process.env.DSH_VOICE_CALLS_DIR;
+  if (ownedSettingsPath) process.env.DSH_VOICE_LIVE_SETTINGS_PATH = ownedSettingsPath;
+  const explicitCallsDir = process.env.DSH_VOICE_LIVE_CALLS_DIR;
   const ownedCallsDir = explicitCallsDir === undefined
-    ? path.join(os.tmpdir(), 'dsh-voice-calls-harness-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2))
+    ? path.join(os.tmpdir(), 'dvl-calls-harness-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2))
     : null;
-  if (ownedCallsDir) process.env.DSH_VOICE_CALLS_DIR = ownedCallsDir;
+  if (ownedCallsDir) process.env.DSH_VOICE_LIVE_CALLS_DIR = ownedCallsDir;
   const logs = [];
-  const fakeConsole = { log: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')) };
-  const plugin = new Function('console', '__dirname', 'require', hostSource)(fakeConsole, path.join(root, 'packages/orchestrator'), require);
+  const prevLog = console.log;
+  const prevErr = console.error;
+  console.log = (...a) => logs.push(a.join(' '));
+  console.error = (...a) => logs.push(a.join(' '));
+  delete require.cache[pluginPath];
+  const plugin = require(pluginPath);
 
   const helpers = [];
   const subprocess = {
@@ -183,7 +187,7 @@ async function createHarness(replies) {
   const base = 'http://127.0.0.1:' + server.address().port;
 
   async function rpc(method, args) {
-    const response = await realFetch(base + '/__dsh-voice/rpc/' + method, {
+    const response = await realFetch(base + '/__dsh-voice-live/rpc/' + method, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: base },
       body: JSON.stringify(args === undefined ? {} : args),
@@ -197,7 +201,7 @@ async function createHarness(replies) {
     assert.equal(handshake.ok, true);
     const socket = new FakeSocket();
     upgradeHandler({
-      url: '/__dsh-voice/ws?t=' + handshake.token,
+      url: '/__dsh-voice-live/ws?t=' + handshake.token,
       method: 'GET', httpVersion: '1.1',
       rawHeaders: ['Host', '127.0.0.1', 'Upgrade', 'websocket'],
       headers: { host: '127.0.0.1' },
@@ -221,14 +225,16 @@ async function createHarness(replies) {
     async close() {
       for (const d of disposers) { try { d(); } catch (e) {} }
       await new Promise((resolve) => server.close(resolve));
+      console.log = prevLog;
+      console.error = prevErr;
       if (ownedSettingsPath) {
-        if (explicitSettingsPath === undefined) delete process.env.DSH_VOICE_SETTINGS_PATH;
-        else process.env.DSH_VOICE_SETTINGS_PATH = explicitSettingsPath;
+        if (explicitSettingsPath === undefined) delete process.env.DSH_VOICE_LIVE_SETTINGS_PATH;
+        else process.env.DSH_VOICE_LIVE_SETTINGS_PATH = explicitSettingsPath;
         try { fs.unlinkSync(ownedSettingsPath); } catch (e) {}
       }
       if (ownedCallsDir) {
-        if (explicitCallsDir === undefined) delete process.env.DSH_VOICE_CALLS_DIR;
-        else process.env.DSH_VOICE_CALLS_DIR = explicitCallsDir;
+        if (explicitCallsDir === undefined) delete process.env.DSH_VOICE_LIVE_CALLS_DIR;
+        else process.env.DSH_VOICE_LIVE_CALLS_DIR = explicitCallsDir;
         try { fs.rmSync(ownedCallsDir, { recursive: true, force: true }); } catch (e) {}
       }
     },
@@ -295,7 +301,7 @@ test('changing the TTS model restarts the helper without stale exit clobbering r
   try {
     assert.equal(h.helpers.length, 1);
     const first = h.helpers[0];
-    assert.equal(first.spec.env.GEMINI_TTS_MODEL, undefined, 'initial helper uses the Gemini default');
+    assert.equal(first.spec.env.DSH_VOICE_LIVE_TTS_MODEL, undefined, 'initial helper uses the Gemini default');
 
     const changed = await h.rpc('voice.config.set', { patch: { ttsModel: 'cartesia:sonic-3.6', voiceName: '7a62541e-5492-410e-95ff-3abd096fce87' } });
     assert.equal(changed.ok, true);
@@ -306,8 +312,8 @@ test('changing the TTS model restarts the helper without stale exit clobbering r
     assert.equal(first.terminated, true, 'the old helper is terminated');
     assert.ok(first.stdin.jsonMessages.some((m) => m.type === 'stop'), 'old helper receives the stop control before termination');
     const second = h.helpers[1];
-    assert.equal(second.spec.env.GEMINI_TTS_MODEL, 'cartesia:sonic-3.6');
-    assert.equal(second.spec.env.GEMINI_VOICE_NAME, '7a62541e-5492-410e-95ff-3abd096fce87');
+    assert.equal(second.spec.env.DSH_VOICE_LIVE_TTS_MODEL, 'cartesia:sonic-3.6');
+    assert.equal(second.spec.env.DSH_VOICE_LIVE_VOICE_NAME, '7a62541e-5492-410e-95ff-3abd096fce87');
 
     // Real race: the terminated child's done promise settles after the
     // replacement is already alive/ready. It must not clear the new helper's
@@ -361,7 +367,7 @@ test('retired Cartesia sonic-2 selection is migrated to the current sonic-3.6 mo
     assert.equal(changed.ok, true);
     assert.equal(changed.config.ttsModel, 'cartesia:sonic-3.6');
     await waitFor(() => h.helpers.length === 2, 'replacement helper spawn');
-    assert.equal(h.helpers[1].spec.env.GEMINI_TTS_MODEL, 'cartesia:sonic-3.6');
+    assert.equal(h.helpers[1].spec.env.DSH_VOICE_LIVE_TTS_MODEL, 'cartesia:sonic-3.6');
   } finally { await h.close(); }
 });
 
@@ -374,7 +380,7 @@ test('changing the TTS language restarts the helper and is reported in state', a
     assert.equal(changed.ok, true);
     assert.equal(changed.config.language, 'en');
     await waitFor(() => h.helpers.length === 2, 'replacement helper spawn');
-    assert.equal(h.helpers[1].spec.env.GEMINI_TTS_LANGUAGE, 'en');
+    assert.equal(h.helpers[1].spec.env.DSH_VOICE_LIVE_TTS_LANGUAGE, 'en');
     state = await h.rpc('voice.state.get');
     assert.equal(state.state.models.language, 'en');
   } finally { await h.close(); }
@@ -444,9 +450,9 @@ test('Cartesia voice catalog follows pagination and returns every language (no l
 
 test('selected models and filters are persisted and restored into the next host start', async () => {
   const os = require('node:os');
-  const tmpFile = path.join(os.tmpdir(), 'dsh-voice-settings-test-' + process.pid + '-' + Date.now() + '.json');
-  const previousPath = process.env.DSH_VOICE_SETTINGS_PATH;
-  process.env.DSH_VOICE_SETTINGS_PATH = tmpFile;
+  const tmpFile = path.join(os.tmpdir(), 'dvl-settings-test-' + process.pid + '-' + Date.now() + '.json');
+  const previousPath = process.env.DSH_VOICE_LIVE_SETTINGS_PATH;
+  process.env.DSH_VOICE_LIVE_SETTINGS_PATH = tmpFile;
   let h = null;
   let h2 = null;
   const voiceId = '7a62541e-5492-410e-95ff-3abd096fce87';
@@ -489,9 +495,9 @@ test('selected models and filters are persisted and restored into the next host 
     h2 = await createHarness([]);
     assert.equal(h2.helpers.length, 1);
     const env = h2.helpers[0].spec.env || {};
-    assert.equal(env.GEMINI_TTS_MODEL, 'cartesia:sonic-3.6');
-    assert.equal(env.GEMINI_VOICE_NAME, voiceId);
-    assert.equal(env.GEMINI_TTS_LANGUAGE, 'en');
+    assert.equal(env.DSH_VOICE_LIVE_TTS_MODEL, 'cartesia:sonic-3.6');
+    assert.equal(env.DSH_VOICE_LIVE_VOICE_NAME, voiceId);
+    assert.equal(env.DSH_VOICE_LIVE_TTS_LANGUAGE, 'en');
     const restored = await h2.rpc('voice.state.get');
     assert.equal(restored.state.models.tts, 'cartesia:sonic-3.6');
     assert.equal(restored.state.models.voice, voiceId);
@@ -504,29 +510,21 @@ test('selected models and filters are persisted and restored into the next host 
   } finally {
     if (h) await h.close();
     if (h2) await h2.close();
-    if (previousPath === undefined) delete process.env.DSH_VOICE_SETTINGS_PATH;
-    else process.env.DSH_VOICE_SETTINGS_PATH = previousPath;
+    if (previousPath === undefined) delete process.env.DSH_VOICE_LIVE_SETTINGS_PATH;
+    else process.env.DSH_VOICE_LIVE_SETTINGS_PATH = previousPath;
     try { fs.unlinkSync(tmpFile); } catch (e) {}
   }
 });
 
-test('client reconnection retries when a restarting helper is not ready yet and resumes live audio', () => {
-  const client = fs.readFileSync(path.join(root, 'packages/client/lib/client.js'), 'utf8');
-  assert.match(client, /function resumeLiveAfterReconnect\(socket\)/);
-  assert.match(client, /net\.autoResume = true;\s*\n\s*connectWs\(\);/);
-  assert.match(client, /scheduleReconnect\(\);\s*\n\s*\}\s*\n\s*\}\);\s*\n\s*\}, delay\);/);
-  assert.match(client, /if \(net\.autoResume\) \{\s*\n\s*net\.autoResume = false;\s*\n\s*if \(store\.get\(\)\.liveActive\) resumeLiveAfterReconnect\(ws\);/);
-  assert.match(client, /rpc\('voice\.listen\.start', \{\s*\n\s*mode: 'live',\s*\n\s*commit: 'vad',\s*\n\s*sessionId: store\.get\(\)\.activeSessionId \|\| '',\s*\n\s*\}\)\.then\(function \(res\) \{[\s\S]*?phase: 'listening', partial: '', errorText: ''/);
-  assert.match(client, /if \(net\.reconnectPending\) return;/);
-  assert.match(client, /if \(net\.ws !== ws\) return;/);
-  assert.match(client, /value: 'cartesia:sonic-3\.6'/);
-  assert.match(client, /value: 'cartesia:sonic-3\.5'/);
-  assert.match(client, /rawCurrentModel === 'cartesia:sonic-2'/);
-  const host = fs.readFileSync(path.join(root, 'packages/orchestrator/host.js'), 'utf8');
-  assert.match(host, /if \(gen !== state\.helper\.gen\) return;/);
-  assert.match(host, /if \(state\.helper\.handle !== handle\) return; \/\/ stale child from a previous restart/);
-  assert.match(host, /needsRestart && \(state\.helper\.alive \|\| state\.helper\.starting\)/);
-  assert.match(host, /state\.helper\.gen = \(state\.helper\.gen \|\| 0\) \+ 1;/);
+test('client WS URL honors DSH Desktop injected transport base URL', () => {
+  const { voiceWsUrl } = require('../packages/client/src/transport/ws.js');
+  const prev = globalThis.__DSH_TRANSPORT__;
+  globalThis.__DSH_TRANSPORT__ = { streamBaseUrl: 'http://127.0.0.1:41234' };
+  try {
+    assert.equal(voiceWsUrl('tok-1'), 'ws://127.0.0.1:41234/__dsh-voice-live/ws?t=tok-1');
+  } finally {
+    globalThis.__DSH_TRANSPORT__ = prev;
+  }
 });
 
 test('ending a live call saves full markdown transcript and generates summary', async () => {
@@ -590,10 +588,10 @@ test('ending a live call saves full markdown transcript and generates summary', 
 });
 
 test('call summaries reload from disk on a cold host restart and stay scoped to their session', async () => {
-  const prevDir = process.env.DSH_VOICE_CALLS_DIR;
-  const tmpDir = path.join(os.tmpdir(), 'dsh-voice-calls-persist-' + process.pid + '-' + Date.now());
+  const prevDir = process.env.DSH_VOICE_LIVE_CALLS_DIR;
+  const tmpDir = path.join(os.tmpdir(), 'dvl-calls-persist-' + process.pid + '-' + Date.now());
   fs.mkdirSync(tmpDir, { recursive: true });
-  process.env.DSH_VOICE_CALLS_DIR = tmpDir;
+  process.env.DSH_VOICE_LIVE_CALLS_DIR = tmpDir;
   let h1;
   let h2;
   try {
@@ -628,8 +626,8 @@ test('call summaries reload from disk on a cold host restart and stay scoped to 
   } finally {
     if (h1) await h1.close();
     if (h2) await h2.close();
-    if (prevDir === undefined) delete process.env.DSH_VOICE_CALLS_DIR;
-    else process.env.DSH_VOICE_CALLS_DIR = prevDir;
+    if (prevDir === undefined) delete process.env.DSH_VOICE_LIVE_CALLS_DIR;
+    else process.env.DSH_VOICE_LIVE_CALLS_DIR = prevDir;
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
   }
 });
