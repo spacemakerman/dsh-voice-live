@@ -73,6 +73,8 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Kore', () =>
     ttsModel: undefined,
     sttModel: undefined,
     language: 'ru',
+    whisperModel: undefined,
+    whisperPython: undefined,
   });
   assert.deepEqual(defaultEnv({
     GEMINI_API_KEY: 'k',
@@ -81,6 +83,8 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Kore', () =>
     GEMINI_TTS_MODEL: 'tts-x',
     GEMINI_STT_MODEL: 'stt-x',
     GEMINI_TTS_LANGUAGE: 'en',
+    DSH_WHISPER_MODEL: 'small',
+    DSH_WHISPER_PYTHON: 'python',
   }), {
     apiKey: 'k',
     cartesiaApiKey: 'cartesia-k',
@@ -88,6 +92,8 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Kore', () =>
     ttsModel: 'tts-x',
     sttModel: 'stt-x',
     language: 'en',
+    whisperModel: 'small',
+    whisperPython: 'python',
   });
   assert.equal(defaultEnv({ GOOGLE_API_KEY: 'existing-google-key' }).apiKey, 'existing-google-key');
   assert.equal(

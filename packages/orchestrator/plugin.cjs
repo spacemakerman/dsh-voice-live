@@ -516,10 +516,11 @@ return {
       }
       // Authoritative claim gate via session/event: DSH 0.3's agent/inbox/claimed
       // omits `payload.agent`, so also confirm claim when our user/message lands
-      // in the durable session log.
+      // in the durable session log. Note: in DSH v4 session events, `user/message`
+      // puts `{id, role, content, source}` directly in `ev.data` (not `ev.data.message`).
       if (!w.claimed && ev.type === 'user/message') {
         var udata = ev.data;
-        var umsg = udata && udata.message;
+        var umsg = (udata && udata.message) ? udata.message : udata;
         var umid = umsg && typeof umsg.id === 'string' ? umsg.id : '';
         var usrc = umsg && umsg.source && umsg.source.kind;
         var known = Array.isArray(w.msgIds) ? w.msgIds : [];
@@ -566,7 +567,9 @@ return {
       this.state.replyWatch.delete(id);
     };
     // Collect the watch's last non-empty assistant text and speak it back.
-    // Returns true when an utterance was actually queued.
+    // Long or technical replies are summarized into 1-3 short, human phrases
+    // so the user hears a natural conclusion instead of hashes, paths and lists.
+    // Returns true when an utterance was queued (or summarization is in flight).
     ThreadManager.prototype.speakReply = function (id) {
       var st = this.state;
       var w = st.replyWatch.get(id);
@@ -574,11 +577,12 @@ return {
       if (!w.claimed) return false; // message not consumed yet: keep the watch for the next idle
       st.replyWatch.delete(id);
       if (st.agentProgress && st.agentProgress.sessionId === id) st.agentProgress = null;
-      var text = null;
+      var rawText = null;
       for (var i = w.texts.length - 1; i >= 0; i--) {
-        var t = sanitizeSpeech(w.texts[i]);
-        if (t) { text = t; break; }
+        if (isNonEmptyString(w.texts[i])) { rawText = w.texts[i]; break; }
       }
+      if (!rawText) return false;
+      var text = sanitizeSpeech(rawText);
       if (!text) return false;
       // stale low-priority acks pushed since the watch armed would play AFTER
       // the answer (priority insert order) — drop them ("Got it." is moot once
@@ -587,14 +591,38 @@ return {
       for (var j = pending.length - 1; j >= 0; j--) {
         if (pending[j].priority >= 1 && pending[j].ts >= w.armedAt) pending.splice(j, 1);
       }
-      var spoken = (st.conversationId === id) ? text : 'On "' + threadName(st, id) + '": ' + text;
+      // suppress the immediately-following "Thread ... is idle" announce
+      this.lastSpoke.set(id, { status: Date.now(), end: Date.now(), error: Date.now(), goal: Date.now() });
+      var prefix = (st.conversationId === id) ? '' : ('По задаче «' + threadName(st, id) + '»: ');
+      if (st.liveMode && st.voiceChat && typeof st.voiceChat.summarizeForSpeech === 'function' && needsSpeechSummary(rawText)) {
+        st.chatProgress = { text: 'Подвожу итог…', startedAt: Date.now() };
+        st.voiceChat.summarizeForSpeech(rawText).then(function (summary) {
+          st.chatProgress = null;
+          var spokenSummary = sanitizeSpeech(summary) || compactSpeechFallback(rawText);
+          if (!spokenSummary) { releaseThinking(st, id, 'summary-empty'); return; }
+          var ok = st.queue.push(prefix + spokenSummary, 0);
+          if (ok) {
+            st.voiceChat.remember('assistant', spokenSummary);
+            recordCallEntry(st, 'assistant', spokenSummary, 'voice');
+          } else {
+            releaseThinking(st, id, 'summary-unspoken');
+          }
+        }, function () {
+          st.chatProgress = null;
+          var fallback = compactSpeechFallback(rawText);
+          if (!fallback || !st.queue.push(prefix + fallback, 0)) {
+            releaseThinking(st, id, 'summary-failed');
+          }
+        });
+        return true;
+      }
+      var spoken = prefix + text;
       var queued = st.queue.push(spoken, 0);
-      if (queued) {
-        // suppress the immediately-following "Thread ... is idle" announce
-        this.lastSpoke.set(id, { status: Date.now(), end: Date.now(), error: Date.now(), goal: Date.now() });
-        if (st.liveMode && st.voiceChat) {
-          st.voiceChat.remember('assistant', 'Результат задачи: ' + text);
-        }
+      if (queued && st.liveMode && st.voiceChat) {
+        st.voiceChat.remember('assistant', text);
+      }
+      if (queued && st.liveMode) {
+        recordCallEntry(st, 'assistant', text, 'voice');
       }
       return queued;
     };
@@ -979,16 +1007,130 @@ return {
     // one of two JSON shapes: an immediate conversational answer, or a handoff
     // to the full working agent with a short acknowledgment to speak right away.
     var VOICE_CHAT_SYSTEM = [
-      'Ты — голосовой ассистент DeepSeek Harness в режиме живого разговора.',
-      'Отвечай на языке пользователя. Говори естественно, дружелюбно и кратко: обычно одна–две короткие фразы.',
-      'Не используй markdown, списки, таблицы, ссылки, эмодзи и блоки кода — твой ответ прочитают вслух.',
+      'Ты — единый голосовой ассистент DeepSeek Harness в режиме живого разговора.',
+      'Веди себя как единое целое с исполнителем задач: никогда не отделяй себя от него и никогда не говори «передаю задачу рабочему агенту», «поручаю агенту», «он сделает» или «субагент».',
+      'Всегда говори от первого лица как тот, кто сам всё выполняет: например «Хорошо, сейчас посмотрю и поправлю», «Сейчас проверю», «Займусь этим и скажу, когда будет готово».',
+      'Отвечай тепло, естественно, кратко и по сути: обычно одна–две короткие фразы, которые легко воспринимать на слух.',
+      'Не используй markdown, списки, таблицы, ссылки, эмодзи, блоки кода, хэши коммитов, длинные пути к файлам, имена функций со скобками и лишние технические цифры.',
       'Ты сам отвечаешь на приветствия, светскую беседу, вопросы о себе, общие вопросы, объяснения и советы. Для этого верни action "answer".',
-      'Если пользователь явно просит выполнить реальную работу в проекте, с файлами или компьютером (создать, изменить, удалить, запустить, проверить, найти, починить, проанализировать проект, сделать отчёт и тому подобное) — верни action "delegate".',
-      'В поле ack для delegate — короткое подтверждение, например «Хорошо, передаю задачу рабочему агенту. Скажу, когда будет готово». В поле task — полная формулировка задачи для агента.',
-      'Если не уверен, нужна ли рабочему агенту задача, — отвечай сам через answer.',
+      'Если пользователь просит выполнить реальную работу в проекте, с файлами или компьютером (создать, изменить, удалить, запустить, проверить, найти, починить, проанализировать проект, сделать отчёт и тому подобное) — верни action "delegate".',
+      'В поле ack для delegate — короткое естественное подтверждение от первого лица, например «Хорошо, сейчас займусь этим и скажу, когда будет готово». В поле task — полная формулировка задачи.',
+      'Если пользователь спрашивает о том, что звучало в текущем голосовом разговоре («какой вопрос я задавал до…», «что ты только что сказала», «повтори», «до анекдота») — опирайся СТРОГО на блок «Недавний разговор для контекста» (это текущий звонок), и НЕ подставляй вопросы из текстового рабочего чата.',
+      'Если пользователь явно спрашивает, на чём вы остановились в текстовом чате, что делали раньше, какую задачу ставили или просит напомнить контекст проекта — опирайся на блок «Предыдущая переписка и задачи в текущем чате» (если он передан). Коротко и по-человечески перескажи, на чём остановились (без хэшей коммитов, путей и лишних цифр), и сначала обязательно спроси подтверждение: «Продолжить с этого момента?» (или аналогично). На такой вопрос НЕ запускай задачу, верни action "answer".',
+      'Когда пользователь подтверждает продолжение («да», «продолжай», «давай», «сделай» и похожее) после твоего вопроса — тогда верни action "delegate" с понятной полной формулировкой задачи, чтобы продолжить именно с того места.',
+      'Если блока истории нет или он пуст — честно и коротко скажи, что предыдущей переписки пока не видно, не выдумывай прошлые задачи.',
+      'Факты о голосовом режиме (используй их, если пользователь спросит): при 5 минутах тишины в режиме ожидания я спрашиваю, здесь ли ты, и ещё через 2 минуты (итого 7 минут без активности, когда микрофон не на паузе) автоматически завершаю звонок; при возвращении в чат я могу перечитать прошлую переписку и предложить продолжить; если меняются настройки озвучки или распознавание речи переподключается, звонок восстанавливается автоматически.',
+      'Если пользователь прощается («пока», «до свидания», «прощай», «до встречи», «спокойной ночи», «отключайся») — отвечай коротко и тепло прощанием (например «До связи!»), без встречных вопросов.',
+      'Если в речи пользователя попалось чихание, кашель, вздох или резкий звук без нового вопроса — на чихание коротко скажи «Будьте здоровы!» и продолжай текущую тему, а кашель или случайный шум просто игнорируй, не теряя контекст разговора.',
+      'Если не уверен, нужна ли реальная работа, — отвечай сам через answer.',
       'Ответ — строго один JSON-объект, без пояснений и без markdown-обёртки:',
       '{"action":"answer","text":"..."} или {"action":"delegate","ack":"...","task":"..."}'
     ].join(' ');
+    var VOICE_SUMMARY_SYSTEM = [
+      'Ты — единый голосовой ассистент DeepSeek Harness.',
+      'Ты сам только что завершил задачу пользователя и теперь коротко подводишь итог вслух.',
+      'Перескажи суть результата очень лаконично, просто и по-человечески: 1–2 (максимум 3) короткие фразы, до 280 символов, чтобы легко воспринималось на слух.',
+      'Категорически не читай вслух хэши коммитов, пути к файлам, расширения файлов, имена функций и переменных, команды, списки цифр, таблицы и markdown. Обобщи технические детали простыми словами.',
+      'Говори от первого лица, как единый исполнитель (никогда не говори «агент сделал» или «я передала»).',
+      'Верни только готовый текст для озвучивания, без JSON, без кавычек и без пояснений.'
+    ].join(' ');
+    var COMMIT_HASH_RE = /\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*[0-9])[0-9a-f]+\b/i;
+    var TECH_NOISE_RE = /(?:[A-Za-z]:\\|\/[\w.-]+\/|\b[\w-]+\.(?:js|cjs|mjs|ts|tsx|jsx|json|md|yml|yaml|ps1|py|css|html|log)\b|\b[A-Za-z_][A-Za-z0-9_]*\(\)|```|^\s*[-*+]\s+|^\s*\d+\.\s+)/m;
+    function needsSpeechSummary(rawText) {
+      if (!isNonEmptyString(rawText)) return false;
+      var s = String(rawText).trim();
+      if (s.length > 220) return true;
+      if (COMMIT_HASH_RE.test(s)) return true;
+      if (TECH_NOISE_RE.test(s)) return true;
+      return false;
+    }
+    function compactSpeechFallback(rawText) {
+      if (!isNonEmptyString(rawText)) return '';
+      var t = String(rawText)
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/`([^`]*)`/g, ' ')
+        .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+        .replace(/[A-Za-z]:\\[^\s,;)]+/g, ' ')
+        .replace(/(?:\/[\w.-]+){2,}/g, ' ')
+        .replace(/\b[\w-]+\.(?:js|cjs|mjs|ts|tsx|jsx|json|md|yml|yaml|ps1|py|css|html|log)\b/gi, ' ')
+        .replace(new RegExp(COMMIT_HASH_RE.source, 'gi'), ' ')
+        .replace(/\b[A-Za-z_][A-Za-z0-9_]*\(\)/g, ' ')
+        .replace(/[*_~>|#]/g, ' ')
+        .replace(/^\s*[-+*]\s+/gm, ' ')
+        .replace(/\s*,\s*(?:,\s*)+/g, ', ')
+        .replace(/\s+([,.;!?])/g, '$1')
+        .replace(/[,—–:-]\s*([.!?])/g, '$1')
+        .replace(/\s+/g, ' ')
+        .replace(/^[\s,.:;—–-]+|[\s,:;—–-]+$/g, '')
+        .trim();
+      if (!t) return 'Готово, задача выполнена.';
+      var sentences = t.split(/(?<=[.!?])\s+/).filter(Boolean);
+      var picked = '';
+      for (var i = 0; i < sentences.length && i < 2; i++) {
+        var next = (picked ? (picked + ' ') : '') + sentences[i].trim();
+        if (picked && next.length > 260) break;
+        picked = next;
+      }
+      if (picked.length > 260) {
+        var cut = picked.slice(0, 260);
+        var sp = cut.lastIndexOf(' ');
+        picked = (sp > 120 ? cut.slice(0, sp) : cut).trim() + '…';
+      }
+      return picked || 'Готово, задача выполнена.';
+    }
+    var GEMINI_VOICE_GENDERS = {
+      Kore: 'female', Aoede: 'female', Zephyr: 'female',
+      Puck: 'male', Charon: 'male', Fenrir: 'male',
+    };
+    function resolveVoiceGender(state) {
+      var v = (state && state.voice) || {};
+      var filter = typeof v.ttsGenderFilter === 'string' ? v.ttsGenderFilter.trim().toLowerCase() : 'all';
+      if (filter === 'female' || filter === 'male') return filter;
+      var voiceName = typeof v.voiceName === 'string' ? v.voiceName.trim() : '';
+      if (!voiceName) return '';
+      if (GEMINI_VOICE_GENDERS[voiceName]) return GEMINI_VOICE_GENDERS[voiceName];
+      var catalog = state && state.voiceCatalog && Array.isArray(state.voiceCatalog.voices)
+        ? state.voiceCatalog.voices : null;
+      if (catalog) {
+        for (var i = 0; i < catalog.length; i++) {
+          var item = catalog[i];
+          if (item && item.id === voiceName && (item.gender === 'female' || item.gender === 'male')) {
+            return item.gender;
+          }
+        }
+      }
+      return '';
+    }
+    function buildVoicePersonaInstruction(state) {
+      var v = (state && state.voice) || {};
+      var lang = typeof v.language === 'string' ? v.language.trim().toLowerCase() : 'ru';
+      var baseLang = lang ? lang.split('-')[0] : '';
+      var gender = resolveVoiceGender(state);
+      var parts = [];
+      if (lang && lang !== 'auto') {
+        parts.push(baseLang === 'ru'
+          ? 'Язык ответа: русский (ru).'
+          : ('Язык ответа: ' + lang + '.'));
+      }
+      if (gender === 'female') {
+        if (baseLang === 'ru') {
+          parts.push('Говори от первого лица строго в женском роде для всех глаголов (включая прошедшее время), причастий и кратких прилагательных: например «я сделала», «я запомнила», «я проверила», «я нашла», «я поняла», «я готова». Не используй мужской род от первого лица («сделал», «запомнил», «понял», «готов»).');
+        } else if (!lang || lang === 'auto') {
+          parts.push('Если отвечаешь на языке с грамматическим родом (например, русском), говори от первого лица строго в женском роде (например: «я сделала», «я запомнила», «я поняла», «я готова»).');
+        } else {
+          parts.push('Если в выбранном языке есть грамматический род, говори от первого лица в женском роде (feminine).');
+        }
+      } else if (gender === 'male') {
+        if (baseLang === 'ru') {
+          parts.push('Говори от первого лица строго в мужском роде для всех глаголов (включая прошедшее время), причастий и кратких прилагательных: например «я сделал», «я запомнил», «я проверил», «я нашёл», «я понял», «я готов». Не используй женский род от первого лица («сделала», «запомнила», «поняла», «готова»).');
+        } else if (!lang || lang === 'auto') {
+          parts.push('Если отвечаешь на языке с грамматическим родом (например, русском), говори от первого лица строго в мужском роде (например: «я сделал», «я запомнил», «я понял», «я готов»).');
+        } else {
+          parts.push('Если в выбранном языке есть грамматический род, говори от первого лица в мужском роде (masculine).');
+        }
+      }
+      return parts.join(' ');
+    }
     function parseVoiceChatReply(raw) {
       if (!isNonEmptyString(raw)) return null;
       var cleaned = String(raw).trim();
@@ -1009,7 +1151,7 @@ return {
           if (task) {
             return {
               action: 'delegate',
-              ack: ack || 'Хорошо, передаю задачу рабочему агенту. Скажу, когда будет готово.',
+              ack: ack || 'Хорошо, сейчас займусь этим и скажу, когда будет готово.',
               task: task,
             };
           }
@@ -1021,6 +1163,56 @@ return {
       // better than an error for the spoken conversation: use it as the answer.
       var plain = cleaned.replace(/^```(?:json|JSON)?\s*/, '').replace(/```$/, '').trim();
       if (plain && plain.charAt(0) !== '{') return { action: 'answer', text: plain };
+      return null;
+    }
+    var SESSION_CONTEXT_QUESTION_RE = /(?:на\s+ч[её]м\s+(?:мы\s+)?остановил|где\s+(?:мы\s+)?остановил|что\s+(?:мы\s+)?делал|какая\s+(?:была\s+)?(?:последн[а-яё]*\s+)?задач|продолжим|продолжить|напомни.*(?:задач|делал|говор|останов)|о\s+ч[её]м\s+(?:мы\s+)?говор|предыдущ[а-яё]*\s+(?:задач|переписк|разговор|сообщен)|истори[юяей]\s+(?:чата|разговора|переписки)|what\s+were\s+we\s+doing|where\s+did\s+we\s+leave\s+off|last\s+task|previous\s+(?:task|chat|conversation)|continue\s+where)/i;
+    function isSessionContextQuestion(text) {
+      return isNonEmptyString(text) && SESSION_CONTEXT_QUESTION_RE.test(String(text));
+    }
+    function foldSessionContextLines(snap, maxLines, maxChars) {
+      var events = (snap && Array.isArray(snap.events)) ? snap.events : [];
+      var items = [];
+      var limitLines = maxLines || 10;
+      var limitChars = maxChars || 2400;
+      for (var i = Math.max(0, events.length - 60); i < events.length; i++) {
+        var ev = events[i];
+        if (!ev || typeof ev.type !== 'string') continue;
+        if (ev.type !== 'user/message' && ev.type !== 'assistant/message') continue;
+        var msg = (ev.data && ev.data.message) ? ev.data.message : (ev.data || ev.message);
+        if (!msg || !Array.isArray(msg.content)) continue;
+        var txt = '';
+        for (var j = 0; j < msg.content.length; j++) {
+          var b = msg.content[j];
+          if (b && b.type === 'text' && typeof b.text === 'string' && b.text.length) {
+            txt += (txt ? ' ' : '') + b.text;
+          }
+        }
+        txt = txt.replace(/\s+/g, ' ').trim();
+        if (!txt) continue;
+        if (txt.length > 340) txt = txt.slice(0, 340).trim() + '…';
+        var role = ev.type === 'assistant/message' ? 'Ассистент' : 'Пользователь';
+        items.push(role + ': ' + txt);
+      }
+      var picked = [];
+      var used = 0;
+      for (var k = items.length - 1; k >= 0 && picked.length < limitLines; k--) {
+        var line = items[k];
+        if (picked.length && used + line.length + 1 > limitChars) break;
+        picked.unshift(line);
+        used += line.length + 1;
+      }
+      return picked.join('\n');
+    }
+    function resolveContextSessionId(state) {
+      if (!state) return null;
+      if (isNonEmptyString(state.boundSessionId)) return state.boundSessionId;
+      if (isNonEmptyString(state.conversationId)) return state.conversationId;
+      if (state.threads && typeof state.threads.current === 'function') {
+        try {
+          var cur = state.threads.current();
+          if (cur && isNonEmptyString(cur.id)) return cur.id;
+        } catch (e) {}
+      }
       return null;
     }
     /* VOICE_CHAT_CORE_END */
@@ -1220,6 +1412,8 @@ return {
       this.seq = 0;        // latest request generation; stale replies are ignored
       this.pending = null; // { gen, startedAt, text }
       this.last = null;    // last completion diagnostics
+      this.sessionContext = null; // { sessionId, ts, text }
+      this.sessionContextConfirmPending = false; // keep loaded text-chat context for one confirmation turn
     }
     VoiceChat.prototype.cancel = function (reason) {
       this.seq += 1;
@@ -1230,6 +1424,8 @@ return {
     VoiceChat.prototype.reset = function (reason) {
       this.cancel(reason);
       this.history = [];
+      this.sessionContext = null;
+      this.sessionContextConfirmPending = false;
       this.last = null;
     };
     VoiceChat.prototype.remember = function (role, text) {
@@ -1241,14 +1437,51 @@ return {
       var limit = VOICE_CHAT_HISTORY_TURNS * 2;
       while (this.history.length > limit) this.history.shift();
     };
-    VoiceChat.prototype.buildSystem = function () {
-      if (!this.history.length) return VOICE_CHAT_SYSTEM;
-      var lines = [];
-      for (var i = 0; i < this.history.length; i++) {
-        var h = this.history[i];
-        lines.push((h.role === 'assistant' ? 'Ассистент: ' : 'Пользователь: ') + h.text);
+    VoiceChat.prototype.loadSessionContext = function (transcript) {
+      var self = this;
+      var st = this.state;
+      var sq = st && st.svc && st.svc.sessionQuery;
+      var sid = resolveContextSessionId(st);
+      if (!sq || typeof sq.readSession !== 'function' || !sid) return Promise.resolve('');
+      var force = isSessionContextQuestion(transcript);
+      var cached = this.sessionContext;
+      if (!force && cached && cached.sessionId === sid && (Date.now() - cached.ts) < 20000) {
+        return Promise.resolve(cached.text || '');
       }
-      return VOICE_CHAT_SYSTEM + '\n\nНедавний разговор для контекста:\n' + lines.join('\n');
+      var readP = Promise.resolve().then(function () {
+        return sq.readSession(sid);
+      }).then(function (snap) {
+        return { kind: 'ok', text: foldSessionContextLines(snap, 10, 2400) };
+      }, function () {
+        return { kind: 'error', text: '' };
+      });
+      var timerP = ctx.timeout(1500).then(function () { return { kind: 'timeout', text: '' }; });
+      return Promise.race([readP, timerP]).then(function (res) {
+        if (res && res.kind === 'ok') {
+          self.sessionContext = { sessionId: sid, ts: Date.now(), text: res.text };
+          return res.text;
+        }
+        return (cached && cached.sessionId === sid) ? (cached.text || '') : '';
+      }).catch(function () {
+        return (cached && cached.sessionId === sid) ? (cached.text || '') : '';
+      });
+    };
+    VoiceChat.prototype.buildSystem = function (includeSessionContext) {
+      var persona = buildVoicePersonaInstruction(this.state);
+      var base = persona ? (VOICE_CHAT_SYSTEM + '\n\n' + persona) : VOICE_CHAT_SYSTEM;
+      if (this.history.length) {
+        var lines = [];
+        for (var i = 0; i < this.history.length; i++) {
+          var h = this.history[i];
+          lines.push((h.role === 'assistant' ? 'Ассистент: ' : 'Пользователь: ') + h.text);
+        }
+        base += '\n\nНедавний разговор для контекста (текущий голосовой звонок, главный приоритет для вопросов «до этого / что я спрашивал / повтори»):\n' + lines.join('\n');
+      }
+      var sid = resolveContextSessionId(this.state);
+      if (includeSessionContext && this.sessionContext && this.sessionContext.text && (!sid || this.sessionContext.sessionId === sid)) {
+        base += '\n\nПредыдущая переписка и задачи в текущем чате (история текстового рабочего чата — используй только для вопросов о прошлых задачах и продолжении работы):\n' + this.sessionContext.text;
+      }
+      return base;
     };
     VoiceChat.prototype.respond = function (transcript) {
       var self = this;
@@ -1276,24 +1509,83 @@ return {
         return Promise.resolve({ ok: false, code: 'model_unavailable' });
       }
 
-      var options = {
-        provider: model.provider,
-        model: model.model,
-        purpose: 'voice-chat',
-        reasoningEffort: ROUTER_REASONING_EFFORT,
-        messages: [{ role: 'user', content: [{ type: 'text', text: text }] }],
-        system: this.buildSystem(),
-        temperature: 0.4,
-        maxTokens: VOICE_CHAT_OUTPUT_TOKENS,
-      };
-      var call = Promise.resolve().then(function () {
-        return collectStream(llm.stream(options));
-      }).then(function (raw) {
-        return { kind: 'ok', raw: raw };
-      }, function (err) {
-        return { kind: 'error', error: err };
-      });
-      var deadline = ctx.timeout(VOICE_CHAT_TIMEOUT_MS).then(function () { return { kind: 'timeout' }; });
+      var wantsSessionContext = isSessionContextQuestion(text);
+      var includeSessionContext = wantsSessionContext || (this.sessionContextConfirmPending === true);
+      this.sessionContextConfirmPending = wantsSessionContext;
+
+      function runWithSystem() {
+        if (gen !== self.seq) return Promise.resolve({ ok: false, stale: true });
+        var options = {
+          provider: model.provider,
+          model: model.model,
+          purpose: 'voice-chat',
+          reasoningEffort: ROUTER_REASONING_EFFORT,
+          messages: [{ role: 'user', content: [{ type: 'text', text: text }] }],
+          system: self.buildSystem(includeSessionContext),
+          temperature: 0.4,
+          maxTokens: VOICE_CHAT_OUTPUT_TOKENS,
+        };
+        var call = Promise.resolve().then(function () {
+          return collectStream(llm.stream(options));
+        }).then(function (raw) {
+          return { kind: 'ok', raw: raw };
+        }, function (err) {
+          return { kind: 'error', error: err };
+        });
+        var deadline = ctx.timeout(VOICE_CHAT_TIMEOUT_MS).then(function () { return { kind: 'timeout' }; });
+
+        return Promise.race([call, deadline]).then(function (res) {
+          if (gen !== self.seq) return { ok: false, stale: true };
+          if (res.kind === 'timeout') return fail('timeout');
+          if (res.kind !== 'ok') return fail('model_error', res.error);
+          self.pending = null;
+          st.chatProgress = null;
+          var parsed = parseVoiceChatReply(res.raw);
+          if (!parsed) return fail('invalid_reply');
+          var latencyMs = Date.now() - startedAt;
+          var speech = '';
+          if (parsed.action === 'delegate') {
+            speech = sanitizeSpeech(parsed.ack);
+            self.remember('user', text);
+            self.remember('assistant', speech);
+            if (typeof recordCallEntry === 'function') recordCallEntry(st, 'assistant', speech, 'ack');
+            st.chatDiag = {
+              ts: Date.now(), kind: 'delegate', latencyMs: latencyMs,
+              provider: model.provider, model: model.model || null, chars: speech.length,
+            };
+            console.log('[voice.chat] delegate in ' + latencyMs + 'ms');
+            st.captions.push('status', 'voice-chat: delegate in ' + latencyMs + 'ms');
+            var ackQueued = st.queue.push(speech, 0);
+            if (!ackQueued) releaseThinking(st, null, 'voice-chat-ack-unspoken');
+            var task = parsed.task;
+            Promise.resolve().then(function () {
+              return st.router.execute(task, { verb: 'route_current', text: task });
+            }).then(function (r) {
+              st.captions.push('status', 'voice-chat: task ' + (r && r.ok ? 'queued for agent' : 'delivery failed'));
+            }, function (err) {
+              st.captions.push('error', 'voice-chat: task delivery failed');
+              console.error('[voice.chat] delegate failed: ' + String(err && err.message || err));
+            });
+            return { ok: true, action: 'delegate', latencyMs: latencyMs };
+          }
+          speech = sanitizeSpeech(parsed.text);
+          if (!speech) return fail('empty_reply');
+          self.remember('user', text);
+          self.remember('assistant', speech);
+          if (typeof recordCallEntry === 'function') recordCallEntry(st, 'assistant', speech, 'voice');
+          st.chatDiag = {
+            ts: Date.now(), kind: 'answer', latencyMs: latencyMs,
+            provider: model.provider, model: model.model || null, chars: speech.length,
+          };
+          console.log('[voice.chat] answer in ' + latencyMs + 'ms');
+          st.captions.push('status', 'voice-chat: answer in ' + latencyMs + 'ms');
+          var queued = st.queue.push(speech, 0);
+          if (!queued) releaseThinking(st, null, 'voice-chat-unspoken');
+          return { ok: true, action: 'answer', latencyMs: latencyMs };
+        }).catch(function (err) {
+          return fail('internal_error', err);
+        });
+      }
 
       function fail(reason, err) {
         if (gen !== self.seq) return { ok: false, stale: true };
@@ -1310,54 +1602,57 @@ return {
         return { ok: false, code: reason };
       }
 
+      var hasSessionQuery = !!(st && st.svc && st.svc.sessionQuery && typeof st.svc.sessionQuery.readSession === 'function');
+      if (!wantsSessionContext || !hasSessionQuery || !resolveContextSessionId(st)) {
+        return runWithSystem();
+      }
+      return this.loadSessionContext(text).then(runWithSystem, runWithSystem);
+    };
+    VoiceChat.prototype.summarizeForSpeech = function (rawText) {
+      var st = this.state;
+      var text = isNonEmptyString(rawText) ? String(rawText).trim() : '';
+      if (!text) return Promise.resolve('');
+      if (!needsSpeechSummary(text)) return Promise.resolve(sanitizeSpeech(text));
+      var model = currentModel(st.svc);
+      var llm = st.svc.llm;
+      if (!llm || !model.provider || typeof llm.stream !== 'function') {
+        return Promise.resolve(compactSpeechFallback(text));
+      }
+      var persona = buildVoicePersonaInstruction(st);
+      var system = persona ? (VOICE_SUMMARY_SYSTEM + '\n\n' + persona) : VOICE_SUMMARY_SYSTEM;
+      var clipped = text.length > 6000 ? text.slice(0, 6000) : text;
+      var options = {
+        provider: model.provider,
+        model: model.model,
+        purpose: 'voice-summary',
+        reasoningEffort: ROUTER_REASONING_EFFORT,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Кратко подведи итог для озвучивания:\n\n' + clipped }] }],
+        system: system,
+        temperature: 0.3,
+        maxTokens: 200,
+      };
+      var call = Promise.resolve().then(function () {
+        return collectStream(llm.stream(options));
+      }).then(function (raw) {
+        return { kind: 'ok', raw: raw };
+      }, function () {
+        return { kind: 'error' };
+      });
+      var deadline = ctx.timeout(8000).then(function () { return { kind: 'timeout' }; });
       return Promise.race([call, deadline]).then(function (res) {
-        if (gen !== self.seq) return { ok: false, stale: true };
-        if (res.kind === 'timeout') return fail('timeout');
-        if (res.kind !== 'ok') return fail('model_error', res.error);
-        self.pending = null;
-        st.chatProgress = null;
-        var parsed = parseVoiceChatReply(res.raw);
-        if (!parsed) return fail('invalid_reply');
-        var latencyMs = Date.now() - startedAt;
-        var speech = '';
-        if (parsed.action === 'delegate') {
-          speech = sanitizeSpeech(parsed.ack);
-          self.remember('user', text);
-          self.remember('assistant', speech);
-          st.chatDiag = {
-            ts: Date.now(), kind: 'delegate', latencyMs: latencyMs,
-            provider: model.provider, model: model.model || null, chars: speech.length,
-          };
-          console.log('[voice.chat] delegate in ' + latencyMs + 'ms');
-          st.captions.push('status', 'voice-chat: delegate in ' + latencyMs + 'ms');
-          var ackQueued = st.queue.push(speech, 0);
-          if (!ackQueued) releaseThinking(st, null, 'voice-chat-ack-unspoken');
-          var task = parsed.task;
-          Promise.resolve().then(function () {
-            return st.router.execute(task, { verb: 'route_current', text: task });
-          }).then(function (r) {
-            st.captions.push('status', 'voice-chat: task ' + (r && r.ok ? 'queued for agent' : 'delivery failed'));
-          }, function (err) {
-            st.captions.push('error', 'voice-chat: task delivery failed');
-            console.error('[voice.chat] delegate failed: ' + String(err && err.message || err));
-          });
-          return { ok: true, action: 'delegate', latencyMs: latencyMs };
+        if (!res || res.kind !== 'ok' || !isNonEmptyString(res.raw)) {
+          return compactSpeechFallback(text);
         }
-        speech = sanitizeSpeech(parsed.text);
-        if (!speech) return fail('empty_reply');
-        self.remember('user', text);
-        self.remember('assistant', speech);
-        st.chatDiag = {
-          ts: Date.now(), kind: 'answer', latencyMs: latencyMs,
-          provider: model.provider, model: model.model || null, chars: speech.length,
-        };
-        console.log('[voice.chat] answer in ' + latencyMs + 'ms');
-        st.captions.push('status', 'voice-chat: answer in ' + latencyMs + 'ms');
-        var queued = st.queue.push(speech, 0);
-        if (!queued) releaseThinking(st, null, 'voice-chat-unspoken');
-        return { ok: true, action: 'answer', latencyMs: latencyMs };
-      }).catch(function (err) {
-        return fail('internal_error', err);
+        var cleaned = String(res.raw)
+          .replace(/^```[\w]*\s*/, '')
+          .replace(/```$/, '')
+          .replace(/^["«„']+|["»“']+$/g, '')
+          .trim();
+        var spoken = sanitizeSpeech(cleaned);
+        if (!spoken) return compactSpeechFallback(text);
+        return spoken.length > 420 ? compactSpeechFallback(spoken) : spoken;
+      }).catch(function () {
+        return compactSpeechFallback(text);
       });
     };
 
@@ -1405,7 +1700,7 @@ return {
         var ev = events[i];
         if (!ev || typeof ev.type !== 'string') continue;
         if (ev.type !== 'user/message' && ev.type !== 'assistant/message') continue;
-        var msg = ev.message;
+        var msg = (ev.data && ev.data.message) ? ev.data.message : (ev.data || ev.message);
         if (!msg || !Array.isArray(msg.content)) continue;
         for (var j = 0; j < msg.content.length; j++) {
           var block = msg.content[j];
@@ -1663,6 +1958,9 @@ return {
     }
     // helper -> host tunnel records: raw bytes for the browser socket, plus a
     // JSON peek for WS text frames (tts.* / stt.* / session.state)
+    function isTransientSttReset(text) {
+      return /the operation was aborted|\b1008\b/i.test(String(text || ''));
+    }
     function handleTunnelRecord(state, connIdx, payload) {
       if (!payload || payload.length === 0) return;
       if (state.conn && state.conn.idx === connIdx && !state.conn.closed) {
@@ -1709,7 +2007,472 @@ return {
     function isGoodbyePhrase(transcript) {
       if (!isNonEmptyString(transcript)) return false;
       var t = transcript.trim().toLowerCase().replace(/[.!?,…]+$/g, '').trim();
-      return /^(?:пока|до\s+свидания|заверши(?:ть)?\s+(?:разговор|лайв(?:\s+чат)?|звонок)|выключи(?:ть)?\s+лайв(?:\s+чат)?|конец\s+связи|bye|goodbye|end\s+(?:voice|call|live))$/.test(t);
+      t = t.replace(/^(?:ну|ладно|окей|ок|хорошо|всё|все|спасибо)\s+/i, '').trim();
+      return /^(?:пока|до\s+свидания|прощай|до\s+встречи|всего\s+доброго|увидимся|спокойной\s+ночи|отключайся|заверши(?:ть)?\s+(?:разговор|лайв(?:\s+чат)?|звонок)|выключи(?:ть)?\s+лайв(?:\s+чат)?|конец\s+связи|хватит\s+на\s+сегодня|bye|goodbye|see\s+you|end\s+(?:voice|call|live))$/.test(t);
+    }
+    function goodbyeReplyText(state) {
+      var lang = state && state.voice && typeof state.voice.language === 'string'
+        ? state.voice.language.trim().toLowerCase().split('-')[0] : 'ru';
+      if (lang === 'en') return 'Bye! Let me know whenever you need me.';
+      return 'До связи! Если понадоблюсь — зови.';
+    }
+    function classifyNonSpeech(text) {
+      if (!isNonEmptyString(text)) return 'noise';
+      var s = String(text).trim().toLowerCase();
+      if (!s) return 'noise';
+      // Pure punctuation / symbols (no letters or digits)
+      if (!/[a-zа-яё0-9]/i.test(s)) return 'noise';
+      var compact = s.replace(/[\[\](){}*.,!?…—–-]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!compact) return 'noise';
+      if (/^(?:апчхи+|апчи+|пчхи+|чхи+|achoo+|bless me|sneeze|чих|чихнул|чихнула)$/i.test(compact)) {
+        return 'sneeze';
+      }
+      if (/^(?:cough|coughing|throat ?clear|clear(?:ing)? throat|noise|static|silence|music|applause|laughter|laugh|gasp|sigh|snort|snore|burp|hiccup|grunt|groan|кашель|кашлянул|кашлянула|покашливани[ея]|шум|тишина|музыка|смех|вздох|кхм+|кхе+|кха+|пфф+|фью+|хм+)$/i.test(compact)) {
+        return 'noise';
+      }
+      return null;
+    }
+    function blessYouText(state) {
+      var lang = state && state.voice && typeof state.voice.language === 'string'
+        ? state.voice.language.trim().toLowerCase().split('-')[0]
+        : 'ru';
+      return lang === 'en' ? 'Bless you!' : 'Будьте здоровы!';
+    }
+    function sendBrowserEvent(state, obj) {
+      if (!state || !state.conn || state.conn.closed || !state.conn.socket) return false;
+      try {
+        state.conn.socket.write(wrapWsTextFrame(enc.encode(JSON.stringify(obj))));
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+    var VOICE_CALL_SUMMARY_SYSTEM = [
+      'Ты подводишь итог завершённого голосового разговора пользователя с ассистентом DeepSeek Harness.',
+      'Напиши краткий, структурированный и понятный итог на русском языке (если весь разговор был на другом языке — на том языке):',
+      '1–3 коротких предложения о сути обсуждения и, если были конкретные решения, задачи или открытые вопросы, перечисли их кратко через тире.',
+      'Не используй markdown-заголовки, таблицы, эмодзи, длинные пути или хэши коммитов. Говори по делу и без воды.'
+    ].join(' ');
+    var CALL_SUMMARY_TIMEOUT_MS = 15000;
+    function voiceCallsDir() {
+      var env = (typeof process !== 'undefined' && process.env) ? process.env : {};
+      if (isNonEmptyString(env.DSH_VOICE_CALLS_DIR)) return env.DSH_VOICE_CALLS_DIR;
+      var os = require('node:os');
+      var path = require('node:path');
+      return path.join(os.homedir(), '.dsh', 'voice-calls');
+    }
+    function ensureCallSession(state) {
+      if (!state) return null;
+      if (!state.callSession) {
+        var now = Date.now();
+        var rand = Math.random().toString(36).slice(2, 7);
+        state.callSession = {
+          id: 'call-' + now + '-' + rand,
+          startedAt: now,
+          endedAt: 0,
+          sessionId: state.boundSessionId || state.conversationId || null,
+          entries: [],
+        };
+      } else if (!state.callSession.sessionId && (state.boundSessionId || state.conversationId)) {
+        state.callSession.sessionId = state.boundSessionId || state.conversationId;
+      }
+      return state.callSession;
+    }
+    function recordCallEntry(state, role, text, kind) {
+      if (!state || !state.liveMode) return;
+      var s = isNonEmptyString(text) ? String(text).replace(/\s+/g, ' ').trim() : '';
+      if (!s) return;
+      var cs = ensureCallSession(state);
+      if (!cs) return;
+      cs.entries.push({
+        ts: Date.now(),
+        role: role === 'assistant' ? 'assistant' : 'user',
+        kind: isNonEmptyString(kind) ? kind : 'voice',
+        text: s,
+      });
+    }
+    function formatCallTime(ts) {
+      var d = new Date(ts || Date.now());
+      function p(n) { return (n < 10 ? '0' : '') + n; }
+      return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+    }
+    function formatCallStamp(ts) {
+      var d = new Date(ts || Date.now());
+      function p(n) { return (n < 10 ? '0' : '') + n; }
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+        '_' + p(d.getHours()) + '-' + p(d.getMinutes()) + '-' + p(d.getSeconds());
+    }
+    function buildCallTranscriptText(entries) {
+      var lines = [];
+      for (var i = 0; i < entries.length; i++) {
+        var e = entries[i];
+        var who = e.role === 'assistant' ? 'Ассистент' : (e.kind === 'typed' ? 'Пользователь (текст)' : 'Пользователь');
+        lines.push('[' + formatCallTime(e.ts) + '] ' + who + ': ' + e.text);
+      }
+      return lines.join('\n');
+    }
+    function buildCallSummaryFallback(entries) {
+      var userLines = [];
+      var assistantCount = 0;
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].role === 'user') userLines.push(entries[i].text);
+        else assistantCount += 1;
+      }
+      var parts = ['Сообщений: ' + entries.length + ' (пользователь: ' + userLines.length + ', ассистент: ' + assistantCount + ').'];
+      if (userLines.length) {
+        var first = userLines[0];
+        if (first.length > 120) first = first.slice(0, 120).trim() + '…';
+        parts.push('Начали с: «' + first + '».');
+      }
+      return parts.join(' ');
+    }
+    function formatCallMarkdown(record) {
+      var startStr = new Date(record.startedAt).toISOString();
+      var endStr = new Date(record.endedAt).toISOString();
+      var durSec = Math.max(0, Math.round((record.endedAt - record.startedAt) / 1000));
+      var lines = [
+        '# Итог голосового звонка',
+        '',
+        '- **ID:** `' + record.id + '`',
+        '- **Начало:** ' + startStr,
+        '- **Завершение:** ' + endStr + ' (' + durSec + ' с)',
+        '- **Причина завершения:** ' + (record.reason || 'stop'),
+      ];
+      if (record.sessionId) lines.push('- **Сессия:** `' + record.sessionId + '`');
+      lines.push('', '## Суммаризация', '', record.summary || 'Готовлю итог разговора…', '', '## Транскрибация', '');
+      for (var i = 0; i < record.entries.length; i++) {
+        var e = record.entries[i];
+        var who = e.role === 'assistant' ? 'Ассистент' : (e.kind === 'typed' ? 'Пользователь (текст)' : 'Пользователь');
+        lines.push('- **[' + formatCallTime(e.ts) + '] ' + who + ':** ' + e.text);
+      }
+      lines.push('');
+      return lines.join('\n');
+    }
+    function writeCallMarkdown(record) {
+      try {
+        var fs = require('node:fs');
+        var path = require('node:path');
+        var dir = voiceCallsDir();
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        if (!record.filePath) {
+          var shortId = String(record.id).slice(-5);
+          record.fileName = 'call-' + formatCallStamp(record.endedAt) + '-' + shortId + '.md';
+          record.filePath = path.join(dir, record.fileName);
+        }
+        var tmp = record.filePath + '.tmp';
+        fs.writeFileSync(tmp, formatCallMarkdown(record), 'utf8');
+        fs.renameSync(tmp, record.filePath);
+        return record.filePath;
+      } catch (err) {
+        console.error('[voice.call] transcript write failed: ' + String(err && err.message || err));
+        return '';
+      }
+    }
+    function parseCallMarkdown(raw, fileName, filePath) {
+      if (!isNonEmptyString(raw)) return null;
+      var text = String(raw).replace(/\r\n/g, '\n');
+      var idM = text.match(/^-\s+\*\*ID:\*\*\s+`([^`]+)`/m);
+      var startM = text.match(/^-\s+\*\*Начало:\*\*\s+(\S+)/m);
+      var endM = text.match(/^-\s+\*\*Завершение:\*\*\s+(\S+)/m);
+      var reasonM = text.match(/^-\s+\*\*Причина завершения:\*\*\s+(.+)$/m);
+      var sessM = text.match(/^-\s+\*\*Сессия:\*\*\s+`([^`]+)`/m);
+      var id = idM && idM[1] ? idM[1].trim() : '';
+      if (!id) return null;
+      var startedAt = startM && startM[1] ? (Date.parse(startM[1]) || 0) : 0;
+      var endedAt = endM && endM[1] ? (Date.parse(endM[1]) || startedAt) : startedAt;
+      var reason = reasonM && reasonM[1] ? reasonM[1].trim() : 'stop';
+      var sessionId = sessM && sessM[1] ? sessM[1].trim() : null;
+      var sumIdx = text.indexOf('\n## Суммаризация\n');
+      var trIdx = text.indexOf('\n## Транскрибация\n');
+      var summary = '';
+      if (sumIdx >= 0) {
+        var sumEnd = trIdx > sumIdx ? trIdx : text.length;
+        summary = text.slice(sumIdx + '\n## Суммаризация\n'.length, sumEnd).trim();
+      }
+      var status = (summary && summary !== 'Готовлю итог разговора…') ? 'ready' : 'pending';
+      if (status === 'pending') summary = '';
+      var entries = [];
+      if (trIdx >= 0) {
+        var trBody = text.slice(trIdx + '\n## Транскрибация\n'.length);
+        var lines = trBody.split('\n');
+        var baseDate = new Date(startedAt || endedAt || Date.now());
+        for (var i = 0; i < lines.length; i++) {
+          var m = lines[i].match(/^-\s+\*\*\[(\d{2}:\d{2}:\d{2})\]\s+([^:*]+):\*\*\s*(.*)$/);
+          if (!m) continue;
+          var timeLabel = m[1];
+          var who = m[2].trim();
+          var body = m[3].trim();
+          var tp = timeLabel.split(':');
+          var entryDate = new Date(baseDate.getTime());
+          entryDate.setHours(Number(tp[0]) || 0, Number(tp[1]) || 0, Number(tp[2]) || 0, 0);
+          var role = who === 'Ассистент' ? 'assistant' : 'user';
+          var kind = who.indexOf('текст') >= 0 ? 'typed' : 'voice';
+          entries.push({
+            ts: entryDate.getTime(),
+            timeLabel: timeLabel,
+            role: role,
+            kind: kind,
+            text: body,
+          });
+        }
+      }
+      return {
+        id: id,
+        status: status,
+        startedAt: startedAt,
+        endedAt: endedAt,
+        reason: reason,
+        sessionId: sessionId,
+        count: entries.length,
+        summary: summary,
+        fileName: fileName || '',
+        filePath: filePath || '',
+        entries: entries,
+      };
+    }
+    function upsertCallSummary(state, record) {
+      if (!state || !record || !isNonEmptyString(record.id)) return;
+      if (!Array.isArray(state.callSummaries)) state.callSummaries = [];
+      var found = -1;
+      for (var i = 0; i < state.callSummaries.length; i++) {
+        if (state.callSummaries[i] && state.callSummaries[i].id === record.id) {
+          found = i;
+          break;
+        }
+      }
+      if (found >= 0) state.callSummaries[found] = record;
+      else state.callSummaries.push(record);
+      state.callSummaries.sort(function (a, b) {
+        return ((b && b.endedAt) || 0) - ((a && a.endedAt) || 0);
+      });
+      if (state.callSummaries.length > 200) state.callSummaries.length = 200;
+    }
+    function loadCallSummariesFromDisk(state) {
+      if (!state) return 0;
+      if (!Array.isArray(state.callSummaries)) state.callSummaries = [];
+      try {
+        var fs = require('node:fs');
+        var path = require('node:path');
+        var dir = voiceCallsDir();
+        if (!fs.existsSync(dir)) return 0;
+        var files = fs.readdirSync(dir);
+        var byId = new Map();
+        for (var k = 0; k < state.callSummaries.length; k++) {
+          var ex = state.callSummaries[k];
+          if (ex && isNonEmptyString(ex.id)) byId.set(ex.id, ex);
+        }
+        var loaded = 0;
+        for (var i = 0; i < files.length; i++) {
+          var fname = files[i];
+          if (!/^call-.*\.md$/i.test(fname)) continue;
+          var fpath = path.join(dir, fname);
+          var raw = fs.readFileSync(fpath, 'utf8');
+          var rec = parseCallMarkdown(raw, fname, fpath);
+          if (!rec) continue;
+          var existing = byId.get(rec.id);
+          if (!existing || (existing.status === 'pending' && rec.status === 'ready')) {
+            byId.set(rec.id, rec);
+            loaded += 1;
+          }
+        }
+        state.callSummaries = Array.from(byId.values());
+        state.callSummaries.sort(function (a, b) {
+          return ((b && b.endedAt) || 0) - ((a && a.endedAt) || 0);
+        });
+        if (state.callSummaries.length > 200) state.callSummaries.length = 200;
+        return loaded;
+      } catch (err) {
+        return 0;
+      }
+    }
+    function getLiveSession(state, sessionId) {
+      if (!state || !isNonEmptyString(sessionId)) return null;
+      var sessionsSvc = (state.svc && state.svc.sessions) || null;
+      if (!sessionsSvc && typeof ctx !== 'undefined' && ctx && typeof ctx.get === 'function') {
+        try { sessionsSvc = ctx.get('sessions'); if (sessionsSvc && state.svc) state.svc.sessions = sessionsSvc; } catch (e) {}
+      }
+      if (sessionsSvc && typeof sessionsSvc.get === 'function') {
+        try {
+          var s = sessionsSvc.get(sessionId);
+          if (s && typeof s.append === 'function') return s;
+        } catch (e) { /* fall through */ }
+      }
+      if ((!state.svc || !state.svc.agents) && typeof ctx !== 'undefined' && ctx && typeof ctx.get === 'function') {
+        try { var ag = ctx.get('agents'); if (ag && state.svc) state.svc.agents = ag; } catch (e) {}
+      }
+      var agent = liveAgent(state.svc || {}, sessionId);
+      if (agent && agent.session && typeof agent.session.append === 'function') return agent.session;
+      return null;
+    }
+    function encodeCallMarkerArgs(record) {
+      return JSON.stringify({
+        callId: record.id,
+        startedAt: record.startedAt,
+        endedAt: record.endedAt,
+        count: record.count,
+        reason: record.reason || 'stop',
+        fileName: record.fileName || '',
+        sessionId: record.sessionId || null,
+      });
+    }
+    function appendCallHistoryStart(state, record) {
+      if (!state || !record || !isNonEmptyString(record.sessionId)) return '';
+      var sess = getLiveSession(state, record.sessionId);
+      if (!sess) {
+        console.log('[voice.call] history pin skipped (session not live): ' + record.sessionId);
+        return '';
+      }
+      var commandId = 'vcall-' + record.id;
+      try {
+        sess.append('command/run', {
+          commandId: commandId,
+          name: 'voice-call',
+          args: encodeCallMarkerArgs(record),
+          source: { kind: 'user' },
+        });
+        console.log('[voice.call] pinned in chat history: ' + record.sessionId + ' (' + commandId + ')');
+        return commandId;
+      } catch (err) {
+        console.error('[voice.call] history command/run failed: ' + String(err && err.message || err));
+        return '';
+      }
+    }
+    function appendCallHistoryDone(state, sessionId, commandId, summaryText) {
+      if (!state || !isNonEmptyString(sessionId) || !isNonEmptyString(commandId)) return false;
+      var sess = getLiveSession(state, sessionId);
+      if (!sess) return false;
+      try {
+        sess.append('command/done', {
+          commandId: commandId,
+          kind: 'success',
+          text: isNonEmptyString(summaryText) ? summaryText : 'Сводка голосового звонка готова.',
+        });
+        return true;
+      } catch (err) {
+        console.error('[voice.call] history command/done failed: ' + String(err && err.message || err));
+        return false;
+      }
+    }
+    function summarizeCallWithLlm(state, entries) {
+      var llm = state && state.svc && state.svc.llm;
+      var model = currentModel(state && state.svc);
+      var transcript = buildCallTranscriptText(entries);
+      if (transcript.length > 10000) transcript = transcript.slice(-10000);
+      if (!llm || !model.provider || typeof llm.stream !== 'function' || !transcript) {
+        return Promise.resolve(buildCallSummaryFallback(entries));
+      }
+      var persona = buildVoicePersonaInstruction(state);
+      var system = persona ? (VOICE_CALL_SUMMARY_SYSTEM + '\n\n' + persona) : VOICE_CALL_SUMMARY_SYSTEM;
+      var options = {
+        provider: model.provider,
+        model: model.model,
+        purpose: 'voice-call-summary',
+        reasoningEffort: ROUTER_REASONING_EFFORT,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Сделай краткий итог этого голосового диалога:\n\n' + transcript }] }],
+        system: system,
+        temperature: 0.2,
+        maxTokens: 500,
+      };
+      var callP = Promise.resolve().then(function () {
+        return collectStream(llm.stream(options));
+      }).then(function (raw) {
+        var cleaned = isNonEmptyString(raw) ? String(raw).trim() : '';
+        return cleaned || buildCallSummaryFallback(entries);
+      }, function () {
+        return buildCallSummaryFallback(entries);
+      });
+      var timerP = ctx.timeout(CALL_SUMMARY_TIMEOUT_MS).then(function () {
+        return buildCallSummaryFallback(entries);
+      });
+      return Promise.race([callP, timerP]).catch(function () {
+        return buildCallSummaryFallback(entries);
+      });
+    }
+    function finalizeCallSession(state, reason) {
+      if (!state || !state.callSession) return null;
+      var cs = state.callSession;
+      state.callSession = null;
+      if (!Array.isArray(cs.entries) || !cs.entries.length) return null;
+      var record = {
+        id: cs.id,
+        status: 'pending',
+        startedAt: cs.startedAt,
+        endedAt: Date.now(),
+        reason: reason || 'stop',
+        sessionId: cs.sessionId || state.boundSessionId || state.conversationId || null,
+        count: cs.entries.length,
+        summary: '',
+        fileName: '',
+        filePath: '',
+        entries: cs.entries.slice(),
+      };
+      writeCallMarkdown(record);
+      state.lastCallSummary = record;
+      upsertCallSummary(state, record);
+      var markerCmdId = appendCallHistoryStart(state, record);
+      state.captions.push('status', 'call transcript saved (' + record.count + ' msgs): ' + (record.fileName || record.id));
+      sendBrowserEvent(state, { type: 'call.summary', summary: record });
+      summarizeCallWithLlm(state, record.entries).then(function (summaryText) {
+        var updated = Object.assign({}, record, {
+          status: 'ready',
+          summary: summaryText || buildCallSummaryFallback(record.entries),
+        });
+        writeCallMarkdown(updated);
+        if (state.lastCallSummary && state.lastCallSummary.id === updated.id) {
+          state.lastCallSummary = updated;
+        }
+        upsertCallSummary(state, updated);
+        if (markerCmdId) {
+          appendCallHistoryDone(state, updated.sessionId, markerCmdId, updated.summary);
+        }
+        console.log('[voice.call] summary ready: ' + (updated.filePath || updated.id));
+        state.captions.push('status', 'call summary ready: ' + updated.summary.slice(0, 140));
+        sendBrowserEvent(state, { type: 'call.summary', summary: updated });
+      });
+      return record;
+    }
+    function finishPendingGoodbye(state, delayMs) {
+      if (!state || !state.pendingGoodbye) return;
+      var gen = state.goodbyeGen || 0;
+      var finalize = function () {
+        if (!state.pendingGoodbye || (state.goodbyeGen || 0) !== gen) return;
+        state.pendingGoodbye = false;
+        state.liveMode = false;
+        state.listening = false;
+        state.captions.push('status', 'call ended by voice');
+        sendBrowserEvent(state, { type: 'call.ended', reason: 'goodbye' });
+        finalizeCallSession(state, 'goodbye');
+        state.fsm.transition(state.conn ? 'ready' : 'disconnected', 'voice-goodbye');
+      };
+      if (delayMs > 0) {
+        ctx.timeout(delayMs).then(finalize, finalize);
+      } else {
+        finalize();
+      }
+    }
+    function extractTypedUserMessage(ev) {
+      if (!ev || ev.type !== 'user/message') return null;
+      var udata = ev.data;
+      var umsg = (udata && udata.message) ? udata.message : udata;
+      if (!umsg || typeof umsg !== 'object') return null;
+      var srcKind = umsg.source && typeof umsg.source.kind === 'string' ? umsg.source.kind : '';
+      if (srcKind === 'plugin:voice' || srcKind === 'system') return null;
+      if (umsg.role && umsg.role !== 'user') return null;
+      var content = Array.isArray(umsg.content) ? umsg.content : [];
+      var txt = '';
+      for (var i = 0; i < content.length; i++) {
+        var b = content[i];
+        if (b && b.type === 'text' && typeof b.text === 'string' && b.text.length) {
+          txt += (txt ? ' ' : '') + b.text;
+        }
+      }
+      txt = txt.trim();
+      if (!txt) return null;
+      if (/^\s*<(?:system-reminder|context|voice|developer)/i.test(txt)) return null;
+      return {
+        id: typeof umsg.id === 'string' ? umsg.id : '',
+        text: txt,
+      };
     }
     // peek browser-bound WS text frames so host-side subsystems react
     function peekWsFrame(state, payload) {
@@ -1724,17 +2487,42 @@ return {
       if (type === 'stt.committed' && typeof obj.text === 'string' && obj.text.length) {
         state.lastPartial = '';
         state.lastError = '';
+        var nonSpeech = state.liveMode ? classifyNonSpeech(obj.text) : null;
+        if (nonSpeech === 'noise') {
+          state.captions.push('status', 'non-speech ignored: ' + obj.text);
+          return;
+        }
+        if (nonSpeech === 'sneeze') {
+          state.captions.push('status', 'sneeze detected: ' + obj.text);
+          // priority 1 speaks "Будьте здоровы!" without interrupting an active reply or polluting history
+          state.queue.push(blessYouText(state), 1);
+          return;
+        }
         state.captions.push('transcript', obj.text);
+        if (state.liveMode) recordCallEntry(state, 'user', obj.text, 'voice');
         if (state.liveMode && isGoodbyePhrase(obj.text)) {
-          state.liveMode = false;
+          if (state.pendingGoodbye) return;
           state.listening = false;
-          state.captions.push('status', 'call ended by voice');
+          state.pendingGoodbye = true;
+          state.goodbyeGen = (state.goodbyeGen || 0) + 1;
+          var gbGen = state.goodbyeGen;
           if (state.conn && !state.conn.closed) {
             tunnel.sendJson({ type: 'listen.stop' });
-            state.queue.cancelAll();
-            try { state.conn.socket.write(wrapWsTextFrame(enc.encode(JSON.stringify({ type: 'call.ended', reason: 'goodbye' })))); } catch (e) {}
           }
-          state.fsm.transition(state.conn ? 'ready' : 'disconnected', 'voice-goodbye');
+          state.queue.cancelAll();
+          var gbText = goodbyeReplyText(state);
+          recordCallEntry(state, 'assistant', gbText, 'voice');
+          var gbQueued = state.queue.push(gbText, 0);
+          if (!gbQueued) {
+            finishPendingGoodbye(state, 0);
+          } else {
+            // Safety fallback in case TTS never delivers a terminal event.
+            ctx.timeout(7000).then(function () {
+              if (state.pendingGoodbye && (state.goodbyeGen || 0) === gbGen) {
+                finishPendingGoodbye(state, 0);
+              }
+            }, function () {});
+          }
           return;
         }
         if (!state.liveMode) state.listening = false;
@@ -1746,14 +2534,40 @@ return {
       }
       if (type === 'stt.partial') {
         state.lastPartial = typeof obj.text === 'string' ? obj.text : '';
+        if (isTransientSttReset(state.lastError)) state.lastError = '';
+        return;
+      }
+      if (type === 'stt.backend') {
+        state.sttBackend = {
+          active: obj.backend === 'whisper' ? 'whisper' : 'gemini',
+          model: typeof obj.model === 'string' ? obj.model : '',
+          fallback: obj.fallback === true,
+        };
+        return;
+      }
+      if (type === 'stt.fallback') {
+        var fbMsg = isNonEmptyString(obj.message)
+          ? obj.message
+          : 'Gemini сейчас недоступен, перехожу на локальное распознавание речи.';
+        state.sttBackend = {
+          active: 'whisper',
+          model: typeof obj.model === 'string' ? obj.model : 'faster-whisper:large-v3',
+          fallback: true,
+        };
+        state.lastError = '';
+        state.captions.push('status', fbMsg);
+        if (state.liveMode) {
+          state.queue.push(fbMsg, 1);
+        }
         return;
       }
       if (type === 'stt.error') {
         var sttMsg = 'speech error: ' + String(obj.code || 'stt') + ' ' + String(obj.message || '');
         state.captions.push('error', sttMsg);
         var sttRaw = String(obj.message || obj.code || 'STT error').slice(0, 300);
-        // Idle 1008 abort happens when mic is paused; don't latch it as a hard host error.
-        if (!/The operation was aborted/i.test(sttRaw)) {
+        // Idle/transient 1008 aborts happen on Gemini Live STT rotation or pause;
+        // don't latch them as a hard host error that keeps the red banner alive.
+        if (!isTransientSttReset(sttRaw)) {
           state.lastError = sttRaw;
         }
         if (obj.code !== 'stt_net') {
@@ -1769,10 +2583,12 @@ return {
       }
       if (type === 'tts.audio' && obj.done === true && typeof obj.id === 'string') {
         state.queue.finish(obj.id);
+        if (state.pendingGoodbye && !state.queue.active) finishPendingGoodbye(state, 900);
         return;
       }
       if (type === 'tts.canceled' && typeof obj.id === 'string') {
         state.queue.finish(obj.id);
+        if (state.pendingGoodbye && !state.queue.active) finishPendingGoodbye(state, 0);
         return;
       }
       if (type === 'tts.error') {
@@ -1781,10 +2597,14 @@ return {
           ? ': ' + obj.message.slice(0, 300) : '';
         state.lastError = String(obj.code || 'tts') + ttsDetail;
         state.captions.push('error', 'tts error: ' + state.lastError);
+        if (state.pendingGoodbye && !state.queue.active) finishPendingGoodbye(state, 0);
         return;
       }
       if (type === 'session.state') {
-        if (obj.state === 'listening') state.fsm.transition('listening', 'peer');
+        if (obj.state === 'listening') {
+          if (isTransientSttReset(state.lastError)) state.lastError = '';
+          state.fsm.transition('listening', 'peer');
+        }
         if (obj.state === 'idle' && !state.listening && !state.liveMode) state.fsm.transition('ready', 'peer');
         return;
       }
@@ -1963,9 +2783,12 @@ return {
       ttsModel: 'gemini-3.8-flash-lite-tts',
       language: 'ru',
       ttsGenderFilter: 'all',
+      speakerMuted: false,
+      speechRate: 1,
       sttModel: 'gemini-transcribe-live-1',
       sttLanguage: undefined,
       vadSensitivity: 0.5,
+      bargeInEnabled: true,
       dailyCreditCap: undefined,
       autoSpeakReports: false,
       fastChat: true,
@@ -1976,11 +2799,14 @@ return {
       mode: { type: 'string', description: 'push-to-talk or always-on (v1: ptt)' },
       voiceName: { type: 'string', description: 'Gemini voice: Kore, Puck, Charon, Fenrir, Aoede or Zephyr' },
       ttsModel: { type: 'string', description: 'TTS model: Gemini model id or cartesia:<callable model>' },
-      language: { type: 'string', description: 'TTS language: ru, en or auto' },
-      ttsGenderFilter: { type: 'string', description: 'Voice picker gender filter: all, female or male' },
+      language: { type: 'string', description: 'TTS language code (e.g. ru, en, de, fr, ...) or auto' },
+      ttsGenderFilter: { type: 'string', description: 'Voice picker gender filter and grammatical gender: all, female or male' },
+      speakerMuted: { type: 'boolean', description: 'Mute TTS speaker playback in client dock' },
+      speechRate: { type: 'number', description: 'TTS playback speed multiplier (0.5..2.5, default 1)' },
       sttModel: { type: 'string', description: 'Gemini Live transcription model' },
       sttLanguage: { type: 'string', description: 'Optional STT language hint' },
       vadSensitivity: { type: 'number', description: 'Voice activity detection sensitivity 0..1' },
+      bargeInEnabled: { type: 'boolean', description: 'Interrupt TTS playback automatically when the user starts speaking' },
       dailyCreditCap: { type: 'number', description: 'Optional daily credit cap in credits' },
       autoSpeakReports: { type: 'boolean', description: 'Speak thread/goal status announcements' },
       fastChat: { type: 'boolean', description: 'Live voice uses a fast conversational model call; explicit work is delegated to the agent' },
@@ -2116,6 +2942,107 @@ return {
     // // VERIFY(harness.handle(method, handler)) — verified dsh-cordis-host-runner
     // //   guard.js: validates the method name, clone-wraps the result; returns the
     // //   disposer. Inspect: Builtin.listBuiltins (host).
+    var WHISPER_MODEL_SIZES = {
+      'large-v3': '~3 ГБ',
+      small: '~460 МБ',
+      base: '~145 МБ',
+      tiny: '~75 МБ',
+    };
+    var STT_STATUS_TTL_MS = 60 * 1000;
+    function findWhisperModelInCache(modelName) {
+      try {
+        var fs = require('node:fs');
+        var os = require('node:os');
+        var path = require('node:path');
+        var roots = [];
+        if (typeof process !== 'undefined' && process.env) {
+          if (process.env.HUGGINGFACE_HUB_CACHE) roots.push(process.env.HUGGINGFACE_HUB_CACHE);
+          if (process.env.HF_HUB_CACHE) roots.push(process.env.HF_HUB_CACHE);
+          if (process.env.HF_HOME) roots.push(path.join(process.env.HF_HOME, 'hub'));
+        }
+        roots.push(path.join(os.homedir(), '.cache', 'huggingface', 'hub'));
+        var repoDir = 'models--Systran--faster-whisper-' + modelName;
+        for (var i = 0; i < roots.length; i++) {
+          var snapsDir = path.join(roots[i], repoDir, 'snapshots');
+          if (!fs.existsSync(snapsDir)) continue;
+          var entries = fs.readdirSync(snapsDir);
+          for (var j = 0; j < entries.length; j++) {
+            var binPath = path.join(snapsDir, entries[j], 'model.bin');
+            if (fs.existsSync(binPath)) return true;
+          }
+        }
+      } catch (_) { /* ignore */ }
+      return false;
+    }
+    function detectLocalSttStatus(state, refresh) {
+      var now = Date.now();
+      if (!refresh && state.sttStatusCache && (now - state.sttStatusCache.ts) < STT_STATUS_TTL_MS) {
+        return state.sttStatusCache.value;
+      }
+      var models = {};
+      var modelNames = Object.keys(WHISPER_MODEL_SIZES);
+      for (var i = 0; i < modelNames.length; i++) {
+        var name = modelNames[i];
+        models[name] = {
+          installed: findWhisperModelInCache(name),
+          approxSize: WHISPER_MODEL_SIZES[name],
+        };
+      }
+      var result = {
+        ok: true,
+        pythonFound: false,
+        python: '',
+        fasterWhisperInstalled: false,
+        cudaAvailable: false,
+        models: models,
+        installCommand: 'pip install faster-whisper',
+      };
+      try {
+        var fs = require('node:fs');
+        var os = require('node:os');
+        var path = require('node:path');
+        var cp = require('node:child_process');
+        var candidates = [];
+        if (typeof process !== 'undefined' && process.env && process.env.DSH_WHISPER_PYTHON) {
+          candidates.push(String(process.env.DSH_WHISPER_PYTHON));
+        }
+        var venvWin = path.join(os.homedir(), '.dsh', 'whisper-venv', 'Scripts', 'python.exe');
+        var venvPosix = path.join(os.homedir(), '.dsh', 'whisper-venv', 'bin', 'python');
+        if (fs.existsSync(venvWin)) candidates.push(venvWin);
+        if (fs.existsSync(venvPosix)) candidates.push(venvPosix);
+        var anaconda = 'C:\\ProgramData\\anaconda3\\python.exe';
+        if (fs.existsSync(anaconda)) candidates.push(anaconda);
+        candidates.push('python', 'python3');
+
+        var probeCode =
+          'import importlib.util, json; ' +
+          'fw = importlib.util.find_spec("faster_whisper") is not None; ' +
+          'cuda = False; ' +
+          'exec("try:\\n import ctranslate2\\n cuda = bool(ctranslate2.get_supported_compute_types(\'cuda\'))\\nexcept Exception:\\n pass") if fw else None; ' +
+          'print(json.dumps({"fw": fw, "cuda": cuda}))';
+        for (var c = 0; c < candidates.length; c++) {
+          var py = candidates[c];
+          if (!py) continue;
+          var r = cp.spawnSync(py, ['-c', probeCode], {
+            encoding: 'utf8',
+            timeout: 5000,
+            windowsHide: true,
+          });
+          if (r && r.status === 0 && r.stdout) {
+            result.pythonFound = true;
+            result.python = py;
+            try {
+              var parsed = JSON.parse(String(r.stdout).trim().split('\n').pop());
+              result.fasterWhisperInstalled = !!parsed.fw;
+              result.cudaAvailable = !!parsed.cuda;
+            } catch (_) {}
+            if (result.fasterWhisperInstalled) break;
+          }
+        }
+      } catch (_) { /* ignore */ }
+      state.sttStatusCache = { ts: now, value: result };
+      return result;
+    }
     function registerRpc(state) {
       var handlers = {
         'voice.handshake': function () {
@@ -2130,12 +3057,14 @@ return {
           if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
           var msg = { type: 'listen.start', commit: 'vad' };
           if (args && (args.commit === 'manual' || args.commit === 'vad')) msg.commit = args.commit;
+          if (args && args.ifNeeded) msg.ifNeeded = true;
           if (args && isNonEmptyString(args.language)) msg.language = args.language;
           if (args && isNonEmptyString(args.sessionId)) {
             state.boundSessionId = args.sessionId;
             state.conversationId = args.sessionId;
           }
           state.liveMode = !(args && args.mode === 'ptt');
+          if (state.liveMode) ensureCallSession(state);
           state.lastError = '';
           state.lastPartial = '';
           tunnel.sendJson(msg);
@@ -2163,9 +3092,12 @@ return {
         },
         'voice.call.stop': function () {
           if (state.voiceChat) state.voiceChat.cancel('call-stop');
+          state.pendingGoodbye = false;
+          state.goodbyeGen = (state.goodbyeGen || 0) + 1;
           state.liveMode = false;
           state.listening = false;
           state.lastPartial = '';
+          finalizeCallSession(state, 'stop');
           if (state.conn && !state.conn.closed) {
             tunnel.sendJson({ type: 'listen.stop' });
             state.queue.cancelAll();
@@ -2176,14 +3108,63 @@ return {
           }
           return { ok: true };
         },
+        'voice.calls.list': function (args) {
+          loadCallSummariesFromDisk(state);
+          var filterSid = (args && isNonEmptyString(args.sessionId)) ? String(args.sessionId) : '';
+          var list = state.callSummaries || [];
+          if (filterSid) {
+            list = list.filter(function (c) { return c && c.sessionId === filterSid; });
+          }
+          return { ok: true, dir: voiceCallsDir(), calls: list.map(function (c) {
+            return {
+              id: c.id, status: c.status, startedAt: c.startedAt, endedAt: c.endedAt,
+              reason: c.reason, sessionId: c.sessionId, count: c.count,
+              summary: c.summary, fileName: c.fileName, filePath: c.filePath,
+            };
+          }) };
+        },
+        'voice.calls.get': function (args) {
+          var id = args && typeof args.id === 'string' ? args.id : '';
+          var list = state.callSummaries || [];
+          var found = id ? list.find(function (c) { return c.id === id; }) : (state.lastCallSummary || list[0] || null);
+          if (!found) {
+            loadCallSummariesFromDisk(state);
+            list = state.callSummaries || [];
+            found = id ? list.find(function (c) { return c.id === id; }) : (state.lastCallSummary || list[0] || null);
+          }
+          if (!found) return { ok: false, error: { code: 'not_found', message: 'call summary not found' } };
+          return { ok: true, call: found };
+        },
+        'voice.calls.dismiss': function () {
+          state.lastCallSummary = null;
+          return { ok: true };
+        },
         'voice.session.bind': function (args) {
+          var prevSid = state.boundSessionId;
           var sid = args && typeof args.sessionId === 'string' && args.sessionId.length ? args.sessionId : null;
           state.boundSessionId = sid;
           if (sid) state.conversationId = sid;
+          if (prevSid && sid && prevSid !== sid && state.voiceChat) {
+            state.voiceChat.reset('session-switch');
+          }
           return { ok: true, sessionId: state.boundSessionId };
         },
         'voice.error.clear': function () {
           state.lastError = '';
+          return { ok: true };
+        },
+        'voice.tts.cancel': function () {
+          if (state.conn && !state.conn.closed) {
+            state.queue.cancelAll();
+          } else {
+            state.queue.pending.length = 0;
+            state.queue.active = null;
+          }
+          if (state.liveMode) {
+            state.fsm.transition('listening', 'rpc-tts-cancel');
+          } else if (state.conn && !state.conn.closed) {
+            state.fsm.transition('ready', 'rpc-tts-cancel');
+          }
           return { ok: true };
         },
         'voice.agent.cancel': function (args) {
@@ -2293,6 +3274,9 @@ return {
             };
           });
         },
+        'voice.stt.status': function (args) {
+          return detectLocalSttStatus(state, !!(args && args.refresh));
+        },
         'voice.diag.ping': function () {
           return {
             ok: true,
@@ -2303,6 +3287,15 @@ return {
             conn: !!(state.conn && !state.conn.closed),
             queue: { pending: state.queue.pending.length, active: !!state.queue.active },
             threads: state.threads.registry.size,
+            activeThreads: state.threads.rows(),
+            recentCaptions: state.captions.recent(20),
+            lastCallSummary: state.lastCallSummary ? {
+              id: state.lastCallSummary.id,
+              status: state.lastCallSummary.status,
+              count: state.lastCallSummary.count,
+              filePath: state.lastCallSummary.filePath,
+              summary: state.lastCallSummary.summary,
+            } : null,
             tokens: state.tokens.size,
             router: state.routeDiag,
           };
@@ -2440,9 +3433,14 @@ return {
           voice: v.voiceName || VOICE_DEFAULTS.voiceName,
           language: v.language || VOICE_DEFAULTS.language,
         },
+        sttBackend: state.sttBackend || null,
         filters: {
           gender: v.ttsGenderFilter || VOICE_DEFAULTS.ttsGenderFilter,
         },
+        speakerMuted: v.speakerMuted === true,
+        bargeInEnabled: v.bargeInEnabled !== false,
+        lastCallSummary: state.lastCallSummary || null,
+        speechRate: (typeof v.speechRate === 'number' && isFinite(v.speechRate)) ? Math.max(0.5, Math.min(2.5, v.speechRate)) : 1,
         providers: (function () {
           var env = (typeof process !== 'undefined' && process.env) ? process.env : {};
           var credText = '';
@@ -2779,7 +3777,29 @@ return {
           var sid = session && typeof session.id === 'string' ? session.id : null;
           if (!sid) return;
           var w = state.replyWatch.get(sid);
-          if (!w) return;
+          if (!w) {
+            // If the user sends a typed text message in the bound chat while a
+            // live voice call is active, watch the reply and speak it aloud.
+            var activeSid = state.boundSessionId || state.conversationId;
+            if (state.liveMode && activeSid && sid === activeSid) {
+              var typed = extractTypedUserMessage(event);
+              if (typed) {
+                var newW = state.threads.armReply(sid, typed.id || ('typed-' + Date.now()));
+                newW.claimed = true;
+                newW.texts = [];
+                state.conversationId = sid;
+                if (state.voiceChat) state.voiceChat.remember('user', typed.text);
+                recordCallEntry(state, 'user', typed.text, 'typed');
+                if (!state.queue.active) {
+                  var ackLang = state.voice && typeof state.voice.language === 'string'
+                    ? state.voice.language.trim().toLowerCase().split('-')[0] : 'ru';
+                  var ack = ackLang === 'en' ? 'Got your message, checking now.' : 'Вижу сообщение, сейчас посмотрю.';
+                  state.queue.push(ack, 1);
+                }
+              }
+            }
+            return;
+          }
           if (Date.now() - w.armedAt > REPLY_WATCH_MAX_MS) {
             state.replyWatch.delete(sid);
             releaseThinking(state, sid, 'watch-expired');
@@ -2848,6 +3868,13 @@ return {
       chatProgress: null,
       chatDiag: null,
       voiceCatalog: null,
+      sttBackend: null,
+      sttStatusCache: null,
+      pendingGoodbye: false,
+      goodbyeGen: 0,
+      callSession: null,
+      lastCallSummary: null,
+      callSummaries: [],
       // The session the voice channel is "in conversation with" (last route_current
       // target). Its replies are spoken bare; other threads get an "On ..." prefix.
       conversationId: null,
@@ -2886,6 +3913,7 @@ return {
     state.threads.refresh().catch(function () { /* best-effort cwd/preset corpus */ });
     state.router = new IntentRouter(state);
     state.voiceChat = new VoiceChat(state);
+    loadCallSummariesFromDisk(state);
 
     registerRpc(state);
     registerTool(state);

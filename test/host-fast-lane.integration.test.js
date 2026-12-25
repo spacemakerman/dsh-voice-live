@@ -83,6 +83,11 @@ async function createHarness(replies) {
     ? path.join(os.tmpdir(), 'dsh-voice-settings-harness-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2) + '.json')
     : null;
   if (ownedSettingsPath) process.env.DSH_VOICE_SETTINGS_PATH = ownedSettingsPath;
+  const explicitCallsDir = process.env.DSH_VOICE_CALLS_DIR;
+  const ownedCallsDir = explicitCallsDir === undefined
+    ? path.join(os.tmpdir(), 'dsh-voice-calls-harness-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2))
+    : null;
+  if (ownedCallsDir) process.env.DSH_VOICE_CALLS_DIR = ownedCallsDir;
   const logs = [];
   const fakeConsole = { log: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')) };
   const plugin = new Function('console', '__dirname', 'require', hostSource)(fakeConsole, path.join(root, 'packages/orchestrator'), require);
@@ -131,9 +136,14 @@ async function createHarness(replies) {
   };
 
   const sentToAgent = [];
+  const sessionEvents = [];
   const agent = {
     id: 'sess-1', status: 'idle',
     send(message, target, wake) { sentToAgent.push({ message, target, wake }); },
+  };
+  const mockSession = {
+    id: 'sess-1',
+    append(type, data) { sessionEvents.push({ type, data }); },
   };
   const sessionQuery = {
     async listSessions() { return [{ header: { id: 'sess-1', createdAt: Date.now(), cwd: 'D:\\Dev\\DeepSeekHarness', agentPreset: 'standard' } }]; },
@@ -148,7 +158,8 @@ async function createHarness(replies) {
     agentDefaultModel: { currentSelection() { return { provider: 'mock', model: 'mock-fast' }; } },
     sessionQuery,
     settings: undefined, commands: undefined, tools: undefined, agentLoop: undefined,
-    sessions: undefined, subagents: undefined, agentPresets: undefined, sandboxPolicy: undefined,
+    sessions: { get(id) { return id === 'sess-1' ? mockSession : undefined; } },
+    subagents: undefined, agentPresets: undefined, sandboxPolicy: undefined,
   };
 
   const events = new Map();
@@ -206,7 +217,7 @@ async function createHarness(replies) {
   }
 
   return {
-    base, rpc, say, helpers, socket, sentToAgent, llmCalls, waitForJson, ready, attachSocket, server, logs,
+    base, rpc, say, helpers, socket, sentToAgent, sessionEvents, llmCalls, waitForJson, ready, attachSocket, server, logs,
     async close() {
       for (const d of disposers) { try { d(); } catch (e) {} }
       await new Promise((resolve) => server.close(resolve));
@@ -214,6 +225,11 @@ async function createHarness(replies) {
         if (explicitSettingsPath === undefined) delete process.env.DSH_VOICE_SETTINGS_PATH;
         else process.env.DSH_VOICE_SETTINGS_PATH = explicitSettingsPath;
         try { fs.unlinkSync(ownedSettingsPath); } catch (e) {}
+      }
+      if (ownedCallsDir) {
+        if (explicitCallsDir === undefined) delete process.env.DSH_VOICE_CALLS_DIR;
+        else process.env.DSH_VOICE_CALLS_DIR = explicitCallsDir;
+        try { fs.rmSync(ownedCallsDir, { recursive: true, force: true }); } catch (e) {}
       }
     },
   };
@@ -511,4 +527,109 @@ test('client reconnection retries when a restarting helper is not ready yet and 
   assert.match(host, /if \(state\.helper\.handle !== handle\) return; \/\/ stale child from a previous restart/);
   assert.match(host, /needsRestart && \(state\.helper\.alive \|\| state\.helper\.starting\)/);
   assert.match(host, /state\.helper\.gen = \(state\.helper\.gen \|\| 0\) \+ 1;/);
+});
+
+test('ending a live call saves full markdown transcript and generates summary', async () => {
+  const h = await createHarness([
+    '{"action":"answer","text":"Привет! Чем помочь?"}',
+    'Обсудили погоду и проверили голосовой режим.',
+  ]);
+  try {
+    h.say('Привет!');
+    await h.waitForJson((m) => m.type === 'tts.speak', 'assistant reply tts.speak');
+    const stopRes = await h.rpc('voice.call.stop');
+    assert.equal(stopRes.ok, true);
+
+    const ready = await waitFor(async () => {
+      const list = await h.rpc('voice.calls.list');
+      if (list && list.ok && list.calls.length && list.calls[0].status === 'ready') return list.calls[0];
+      return null;
+    }, 'call summary ready');
+
+    assert.equal(ready.count, 2);
+    assert.equal(ready.summary, 'Обсудили погоду и проверили голосовой режим.');
+    assert.ok(ready.filePath && fs.existsSync(ready.filePath), 'markdown transcript written to disk');
+    const md = fs.readFileSync(ready.filePath, 'utf8');
+    assert.match(md, /## Суммаризация/);
+    assert.match(md, /Обсудили погоду и проверили голосовой режим\./);
+    assert.match(md, /## Транскрибация/);
+    assert.match(md, /Привет!/);
+    assert.match(md, /Привет! Чем помочь\?/);
+
+    const diag = await h.rpc('voice.diag.ping');
+    assert.equal(diag.ok, true);
+    assert.ok(Array.isArray(diag.activeThreads));
+    assert.ok(Array.isArray(diag.recentCaptions));
+    assert.equal(diag.lastCallSummary.id, ready.id);
+
+    const dismissed = await h.rpc('voice.calls.dismiss');
+    assert.equal(dismissed.ok, true);
+    const st = await h.rpc('voice.state.get');
+    assert.equal(st.state.lastCallSummary, null);
+
+    // Pinned in the originating session's durable command log.
+    const runEv = h.sessionEvents.find((e) => e.type === 'command/run' && e.data.name === 'voice-call');
+    const doneEv = h.sessionEvents.find((e) => e.type === 'command/done' && runEv && e.data.commandId === runEv.data.commandId);
+    assert.ok(runEv, 'command/run appended to bound session');
+    assert.ok(doneEv, 'command/done appended to bound session');
+    const markerArgs = JSON.parse(runEv.data.args);
+    assert.equal(markerArgs.callId, ready.id);
+    assert.equal(markerArgs.sessionId, 'sess-1');
+    assert.equal(doneEv.data.kind, 'success');
+    assert.equal(doneEv.data.text, 'Обсудили погоду и проверили голосовой режим.');
+
+    // Strictly scoped per sessionId.
+    const mine = await h.rpc('voice.calls.list', { sessionId: 'sess-1' });
+    assert.equal(mine.calls.length, 1);
+    assert.equal(mine.calls[0].id, ready.id);
+    const other = await h.rpc('voice.calls.list', { sessionId: 'sess-other' });
+    assert.equal(other.calls.length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('call summaries reload from disk on a cold host restart and stay scoped to their session', async () => {
+  const prevDir = process.env.DSH_VOICE_CALLS_DIR;
+  const tmpDir = path.join(os.tmpdir(), 'dsh-voice-calls-persist-' + process.pid + '-' + Date.now());
+  fs.mkdirSync(tmpDir, { recursive: true });
+  process.env.DSH_VOICE_CALLS_DIR = tmpDir;
+  let h1;
+  let h2;
+  try {
+    h1 = await createHarness([
+      '{"action":"answer","text":"Да, сохраняю."}',
+      'Закрепили сводку за исходным чатом.',
+    ]);
+    h1.say('Сохрани сводку');
+    await h1.waitForJson((m) => m.type === 'tts.speak', 'assistant reply');
+    await h1.rpc('voice.call.stop');
+    const ready = await waitFor(async () => {
+      const list = await h1.rpc('voice.calls.list', { sessionId: 'sess-1' });
+      return list.ok && list.calls.length && list.calls[0].status === 'ready' ? list.calls[0] : null;
+    }, 'summary persisted');
+    await h1.close();
+    h1 = null;
+
+    h2 = await createHarness([]);
+    const listMine = await h2.rpc('voice.calls.list', { sessionId: 'sess-1' });
+    assert.equal(listMine.ok, true);
+    assert.equal(listMine.calls.length, 1);
+    assert.equal(listMine.calls[0].id, ready.id);
+    assert.equal(listMine.calls[0].summary, 'Закрепили сводку за исходным чатом.');
+
+    const listOther = await h2.rpc('voice.calls.list', { sessionId: 'sess-2' });
+    assert.equal(listOther.ok, true);
+    assert.equal(listOther.calls.length, 0);
+
+    const fetched = await h2.rpc('voice.calls.get', { id: ready.id });
+    assert.equal(fetched.ok, true);
+    assert.equal(fetched.call.entries.length, 2);
+  } finally {
+    if (h1) await h1.close();
+    if (h2) await h2.close();
+    if (prevDir === undefined) delete process.env.DSH_VOICE_CALLS_DIR;
+    else process.env.DSH_VOICE_CALLS_DIR = prevDir;
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+  }
 });

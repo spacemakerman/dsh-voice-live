@@ -56,7 +56,8 @@ for (const artifact of artifacts) {
     assert.equal(delegate.task, 'Создай отчёт о тестах');
     assert.equal(delegate.ack, 'Передаю агенту.');
     const defaultAck = JSON.parse(JSON.stringify(parse('{"action":"delegate","task":"Проверь сборку"}')));
-    assert.match(defaultAck.ack, /передаю задачу рабочему агенту/i);
+    assert.match(defaultAck.ack, /займусь этим/i);
+    assert.doesNotMatch(defaultAck.ack, /передаю задачу рабочему агенту/i);
   });
 
   test(`${artifact}: tolerates plain-text replies and rejects unusable ones`, () => {

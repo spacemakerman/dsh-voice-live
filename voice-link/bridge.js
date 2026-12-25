@@ -31,6 +31,8 @@ const {
   WsProtocolError,
 } = require('./wsio.js');
 const { SttSession } = require('./stt.js');
+const { WhisperSttSession, DEFAULT_WHISPER_MODEL } = require('./whisper-stt.js');
+const { AutoSttSession } = require('./auto-stt.js');
 const { TtsUtterance } = require('./tts.js');
 
 const HEARTBEAT_CHECK_MS = 5000;
@@ -307,41 +309,100 @@ class BrowserSession {
   }
 
   _handleListenStart(obj) {
+    if (obj && obj.ifNeeded && this.listening && this.stt && !this.stt.stopped) {
+      this._setState('listening');
+      return;
+    }
     if (this.stt && !this.stt.stopped) {
       this.log('debug', 'listen.start while already listening: restarting STT');
       this.stt.abort();
       this.stt = null;
     }
     const commitStrategy = obj.commit === 'manual' ? 'manual' : 'vad';
+    const rawSttModel = String(this.cfg.sttModel || '').trim();
+    const lowerStt = rawSttModel.toLowerCase();
+    const isWhisper = lowerStt.startsWith('faster-whisper:');
+    const isAuto = lowerStt === 'auto';
+    const langHint = typeof obj.language === 'string'
+      ? obj.language
+      : (typeof this.cfg.language === 'string' ? this.cfg.language : undefined);
+    const whisperModel = isWhisper
+      ? (rawSttModel.slice('faster-whisper:'.length).trim() || DEFAULT_WHISPER_MODEL)
+      : (this.cfg.whisperModel || DEFAULT_WHISPER_MODEL);
+    const commonHandlers = {
+      onStarted: (info) => {
+        const backend = (info && info.backend) || (isWhisper ? 'whisper' : 'gemini');
+        const activeModel = (info && info.model) || (backend === 'whisper' ? `faster-whisper:${whisperModel}` : (rawSttModel || 'gemini-transcribe-live-1'));
+        this.sendText({ type: 'stt.backend', backend, model: activeModel, fallback: !!(info && info.fallback) });
+        this._setState('listening');
+      },
+      onBackend: (backend, model, fallback) => {
+        this.sendText({ type: 'stt.backend', backend, model, fallback: !!fallback });
+      },
+      onFallback: (from, to, model, reason) => {
+        this.sendText({
+          type: 'stt.fallback',
+          from,
+          to,
+          model: `faster-whisper:${model}`,
+          message: 'Gemini сейчас недоступен, перехожу на локальное распознавание речи.',
+          reason: String(reason || ''),
+        });
+      },
+      onPartial: (text) => this.sendText({ type: 'stt.partial', text }),
+      onCommitted: (text) => this.sendText({ type: 'stt.committed', text }),
+      onError: (code, message) => {
+        this.listening = false;
+        this.sendText({ type: 'stt.error', code, message });
+        this._setState('idle');
+      },
+      onStopped: () => {
+        this.listening = false;
+        this._setState('idle');
+      },
+      log: (level, msg) => this.log(level, `[stt] ${msg}`),
+    };
     this.listening = true;
-    this.stt = new SttSession({
-      apiKey: this.apiKey,
-      connect: this.connectStt,
-      handlers: {
-        onStarted: () => {
-          this._setState('listening');
+    if (isWhisper) {
+      this.stt = new WhisperSttSession({
+        handlers: commonHandlers,
+        opts: {
+          commitStrategy,
+          languageCode: langHint,
+          whisperModel,
+          pythonPath: this.cfg.whisperPython,
         },
-        onPartial: (text) => this.sendText({ type: 'stt.partial', text }),
-        onCommitted: (text) => this.sendText({ type: 'stt.committed', text }),
-        onError: (code, message) => {
-          this.listening = false;
-          this.sendText({ type: 'stt.error', code, message });
-          this._setState('idle');
+      });
+    } else if (isAuto) {
+      this.stt = new AutoSttSession({
+        apiKey: this.apiKey,
+        connect: this.connectStt,
+        handlers: commonHandlers,
+        opts: {
+          commitStrategy,
+          languageCode: typeof obj.language === 'string' ? obj.language : undefined,
+          language: this.cfg.language,
+          primaryModelId: 'gemini-transcribe-live-1',
+          whisperModel,
+          pythonPath: this.cfg.whisperPython,
+          audioFormat: this.cfg.sttAudioFormat,
+          sampleRate: this.cfg.sttSampleRate,
         },
-        onStopped: () => {
-          this.listening = false;
-          this._setState('idle');
+      });
+    } else {
+      this.stt = new SttSession({
+        apiKey: this.apiKey,
+        connect: this.connectStt,
+        handlers: commonHandlers,
+        opts: {
+          commitStrategy,
+          languageCode: typeof obj.language === 'string' ? obj.language : undefined,
+          modelId: this.cfg.sttModel,
+          audioFormat: this.cfg.sttAudioFormat,
+          sampleRate: this.cfg.sttSampleRate,
         },
-        log: (level, msg) => this.log(level, `[stt] ${msg}`),
-      },
-      opts: {
-        commitStrategy,
-        languageCode: typeof obj.language === 'string' ? obj.language : undefined,
-        modelId: this.cfg.sttModel,
-        audioFormat: this.cfg.sttAudioFormat,
-        sampleRate: this.cfg.sttSampleRate,
-      },
-    });
+      });
+    }
     this.stt.start();
   }
 

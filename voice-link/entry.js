@@ -53,6 +53,8 @@ function defaultEnv(env) {
     ttsModel: env.GEMINI_TTS_MODEL || undefined,
     sttModel: env.GEMINI_STT_MODEL || undefined,
     language: env.GEMINI_TTS_LANGUAGE || 'ru',
+    whisperModel: env.DSH_WHISPER_MODEL || undefined,
+    whisperPython: env.DSH_WHISPER_PYTHON || undefined,
   };
 }
 
@@ -122,6 +124,8 @@ async function run({
       sttModel: cfg.sttModel,
       cartesiaApiKey: cfg.cartesiaApiKey,
       language: cfg.language,
+      whisperModel: cfg.whisperModel,
+      whisperPython: cfg.whisperPython,
     },
     connectStt,
     fetchTts,

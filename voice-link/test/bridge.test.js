@@ -427,6 +427,25 @@ test('host-injected listen.start opens an STT session without browser hello', ()
   assert.equal(sess.listening, true);
 });
 
+test('listen.start with ifNeeded preserves an active STT session and restarts when stopped', () => {
+  let creates = 0;
+  const { sess } = makeSession({ connectStt: () => { creates++; return new FakeWebSocket(`stt-${creates}`); } });
+  sess.injectJson(JSON.stringify({ type: 'listen.start', commit: 'vad' }));
+  const firstStt = sess.stt;
+  assert.equal(creates, 1);
+
+  sess.injectJson(JSON.stringify({ type: 'listen.start', commit: 'vad', ifNeeded: true }));
+  assert.equal(sess.stt, firstStt, 'active STT must not be torn down when ifNeeded=true');
+  assert.equal(creates, 1);
+
+  sess.injectJson(JSON.stringify({ type: 'listen.stop' }));
+  assert.equal(sess.listening, false);
+
+  sess.injectJson(JSON.stringify({ type: 'listen.start', commit: 'vad', ifNeeded: true }));
+  assert.equal(sess.listening, true);
+  assert.equal(creates, 2, 'stopped STT must restart when ifNeeded=true');
+});
+
 test('Bridge: v1 refuses a second concurrent attach', () => {
   const { bridge, controls } = makeBridge();
   bridge.attach('c1', `/__dsh-voice/ws?t=${TOKEN}`);
