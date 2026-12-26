@@ -1,4 +1,4 @@
-# dsh-voice-live
+# <img src="./icon.svg" alt="dsh-voice-live logo" width="32" height="32" valign="middle" /> dsh-voice-live
 
 Real-time live voice companion and orchestrator plugin for **DeepSeek Harness (DSH)**.
 
