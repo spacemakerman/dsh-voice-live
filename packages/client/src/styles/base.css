@@ -63,13 +63,14 @@
 .dvl-onboard-anchor { position: relative; display: inline-flex; align-items: center; }
 .dvl-onboard-glow { position: relative; z-index: 5; border-color: var(--dsw-alias-button-info-fill, #4d6bfe) !important; animation: dvlOnboardGlow 1.7s ease-in-out infinite !important; }
 .dvl-onboard-tip { position: absolute; bottom: calc(100% + 9px); right: 0; z-index: 40; display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 10px; background: var(--dsw-specific-menu, rgba(20, 24, 34, .96)); backdrop-filter: var(--dsw-menu-backdrop-filter, blur(16px)); border: 0.5px solid color-mix(in srgb, var(--dsw-alias-button-info-fill, #4d6bfe) 65%, transparent); color: var(--dsw-alias-label-primary, #f0f2f5); box-shadow: 0 8px 24px rgba(0, 0, 0, .38), 0 0 14px color-mix(in srgb, var(--dsw-alias-button-info-fill, #4d6bfe) 26%, transparent); font-size: 11.5px; line-height: 15px; font-weight: 500; white-space: nowrap; pointer-events: auto; cursor: pointer; }
+.dvl-onboard-tip-left { left: 0; right: auto; }
 .dvl-onboard-tip-below { top: calc(100% + 8px); bottom: auto; }
 .dvl-onboard-tip-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--dsw-alias-button-info-fill, #4d6bfe); }
 
 @media (prefers-reduced-motion: reduce) {
   .dvl-orb, .dvl-dot-p, .dvl-aurora, .dvl-aurora-2, .dvl-call-listening,
   .dvl-capsule-orb-btn, .dvl-capsule-orb-speaking, .dvl-capsule-orb-speaking svg path,
-  .dvl-capsule-orb-cooldown, .dvl-pending-dot, .dvl-onboard-glow,
+  .dvl-capsule-orb-cooldown, .dvl-pending-dot, .dvl-onboard-glow, .dvl-hint-reset-corner-active,
   .dvl-shimmer, .dvl-caret, .dvl-spin, .dvl-dock-wrap,
   .dvl-reconnect-spinner, .dvl-reconnect-fill {
     animation: none !important;

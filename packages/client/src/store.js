@@ -20,7 +20,29 @@ var GLOW_MODE_LABELS = Object.freeze({
   hybrid: 'Комбинированный',
 });
 
-var ONBOARD_HINT_KEYS = Object.freeze(['summary', 'settings', 'compose']);
+var ONBOARD_HINT_KEYS = Object.freeze(['settings_open', 'settings_close', 'glow', 'hint_reset', 'summary']);
+
+function getActiveHintStep(s) {
+  var seen = (s && s.seenHints && typeof s.seenHints === 'object') ? s.seenHints : {};
+  if (s && s.liveActive) {
+    if (!seen.settings_close) {
+      return s.drawerOpen ? 'settings_close' : 'settings_open';
+    }
+    if (!seen.glow) return 'glow';
+    if (!seen.hint_reset) return 'hint_reset';
+    return null;
+  }
+  if (!seen.summary) return 'summary';
+  return null;
+}
+
+function areHintsActive(s) {
+  var seen = (s && s.seenHints && typeof s.seenHints === 'object') ? s.seenHints : {};
+  if (s && s.liveActive) {
+    return !(seen.settings_close && seen.glow && seen.hint_reset);
+  }
+  return !(seen.settings_close && seen.glow && seen.hint_reset && seen.summary);
+}
 
 function readSeenHints() {
   try {
@@ -195,6 +217,8 @@ module.exports = {
   GLOW_MODES: GLOW_MODES,
   GLOW_MODE_LABELS: GLOW_MODE_LABELS,
   ONBOARD_HINT_KEYS: ONBOARD_HINT_KEYS,
+  getActiveHintStep: getActiveHintStep,
+  areHintsActive: areHintsActive,
   readSeenHints: readSeenHints,
   saveSeenHints: saveSeenHints,
   normalizeGlowStyle: normalizeGlowStyle,

@@ -82,9 +82,10 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       if (args && (args.commit === 'manual' || args.commit === 'vad')) msg.commit = args.commit;
       if (args && args.ifNeeded) msg.ifNeeded = true;
       if (args && isNonEmptyString(args.language)) msg.language = args.language;
-      if (args && isNonEmptyString(args.sessionId)) {
-        state.boundSessionId = args.sessionId;
-        state.conversationId = args.sessionId;
+      if (args && typeof args.sessionId === 'string') {
+        var nextBoundSid = args.sessionId.trim();
+        state.boundSessionId = nextBoundSid || null;
+        state.conversationId = nextBoundSid || null;
       }
       state.liveMode = !(args && args.mode === 'ptt');
       if (state.liveMode) ensureCallSession(state);

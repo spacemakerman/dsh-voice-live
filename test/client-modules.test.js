@@ -6,6 +6,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const {
+  ONBOARD_HINT_KEYS,
+  getActiveHintStep,
+  areHintsActive,
   createStore,
   phaseKeyOf,
   phaseLabelOf,
@@ -189,13 +192,10 @@ test('AmbientGlowOverlay and FallbackPill scope active call UI to origin chat an
   assert.equal(shell.children[1], null, 'quick compose popover hidden by default');
   const row = shell.children[2];
   assert.equal(row.props.className, 'dvl-float-row');
-  const composeAnchor = row.children[0];
-  const composeBtn = composeAnchor.children[0];
+  const composeBtn = row.children[0];
   const capsule = row.children[1];
-  assert.equal(composeAnchor.props.className, 'dvl-onboard-anchor');
   assert.match(composeBtn.props.className, /^dvl-capsule-compose-btn\b/);
-  assert.match(composeBtn.props.className, /dvl-onboard-glow/);
-  assert.ok(composeAnchor.children[1] && composeAnchor.children[1].props.className === 'dvl-onboard-tip');
+  assert.doesNotMatch(composeBtn.props.className, /dvl-onboard-glow/, 'no onboarding glow on floating compose button');
   assert.equal(capsule.props.className, 'dvl-float-capsule');
   assert.equal(capsule.children.length, 3);
   composeBtn.props.onClick();
@@ -314,17 +314,44 @@ test('sidebar transcript uses messenger-style left/right bubbles with adaptive w
   assert.match(sidebarCss, /\.dvl-sb-turn-user\s*\{[^}]*align-self:\s*flex-end/);
 });
 
-test('one-time onboarding hints define bright blue glow and respect reduced motion', () => {
+test('onboarding hints follow strict sequential order with no extra highlights', () => {
   const baseCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/base.css'), 'utf8');
   const dockCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/dock.css'), 'utf8');
   const cardSrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/VoiceCallCard.js'), 'utf8');
   const dockSrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/LiveVoiceDock.js'), 'utf8');
+  const overlaySrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/AmbientGlowOverlay.js'), 'utf8');
+
+  assert.deepEqual(ONBOARD_HINT_KEYS, ['settings_open', 'settings_close', 'glow', 'hint_reset', 'summary']);
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: {} }), 'settings_open');
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: true, seenHints: { settings_open: true } }), 'settings_close');
+  // Edge case: restarting a live call with closed drawer after opening once does not deadlock.
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: { settings_open: true } }), 'settings_open');
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: { settings_open: true, settings_close: true } }), 'glow');
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: { settings_open: true, settings_close: true, glow: true } }), 'hint_reset');
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true } }), null);
+  assert.equal(getActiveHintStep({ liveActive: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true } }), 'summary');
+  assert.equal(getActiveHintStep({ liveActive: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true, summary: true } }), null);
+
+  assert.equal(areHintsActive({ liveActive: true, seenHints: { settings_open: true, settings_close: true, glow: true } }), true);
+  assert.equal(areHintsActive({ liveActive: true, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true } }), false);
+  assert.equal(areHintsActive({ liveActive: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true } }), true);
+  assert.equal(areHintsActive({ liveActive: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true, summary: true } }), false);
+
   assert.match(baseCss, /@keyframes dvlOnboardGlow/);
-  assert.match(baseCss, /prefers-reduced-motion:\s*reduce[\s\S]*?\.dvl-onboard-glow/);
+  assert.match(baseCss, /\.dvl-onboard-tip-left/);
+  assert.match(baseCss, /prefers-reduced-motion:\s*reduce[\s\S]*?\.dvl-onboard-glow[\s\S]*?\.dvl-hint-reset-corner-active/);
+  assert.match(dockCss, /\.dvl-hint-reset-corner-active/);
+  assert.match(dockSrc, /markHintSeen\('settings_open'\)/);
+  assert.match(dockSrc, /markHintSeen\('settings_close'\)/);
+  assert.match(dockSrc, /markHintSeen\('glow'\)/);
+  assert.match(dockSrc, /markHintSeen\('hint_reset'\)/);
+  assert.match(dockSrc, /toggleHints/);
+  assert.match(dockSrc, /dvl-hint-reset-corner-active/);
+  assert.match(cardSrc, /!s\.liveActive && getActiveHintStep\(s\) === 'summary'/);
   assert.match(cardSrc, /markHintSeen\('summary'\)/);
-  assert.match(dockSrc, /markHintSeen\('settings'\)/);
-  assert.match(dockSrc, /dvl-hint-reset-corner/);
-  assert.match(dockSrc, /resetHints/);
+  assert.doesNotMatch(cardSrc, /showHeaderHint/, 'header summary button must not show onboarding highlight');
+  assert.doesNotMatch(overlaySrc, /dvl-onboard-/, 'floating capsule must not show onboarding highlight');
+
   const panelRule = dockCss.match(/\.dvl-dock-panel\s*\{[^}]*\}/);
   const bgRule = dockCss.match(/\.dvl-dock-bg\s*\{[^}]*\}/);
   assert.ok(panelRule, 'missing .dvl-dock-panel');

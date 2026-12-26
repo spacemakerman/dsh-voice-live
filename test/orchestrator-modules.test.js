@@ -11,7 +11,13 @@ const { SpeakQueue } = require('../packages/orchestrator/src/core/speak-queue.js
 const { Captions } = require('../packages/orchestrator/src/core/captions.js');
 const { VoiceChat } = require('../packages/orchestrator/src/core/voice-chat.js');
 const { ThreadManager } = require('../packages/orchestrator/src/threads/thread-manager.js');
-const { formatCallMarkdown, parseCallMarkdown } = require('../packages/orchestrator/src/calls/call-store.js');
+const {
+  formatCallMarkdown,
+  parseCallMarkdown,
+  isSessionBlank,
+  buildVoiceSessionTitle,
+  finalizeCallSession,
+} = require('../packages/orchestrator/src/calls/call-store.js');
 const { fetchCartesiaVoices } = require('../packages/orchestrator/src/catalog/cartesia-voices.js');
 const { wrapWsTextFrame } = require('../packages/orchestrator/src/tunnel/framing.js');
 const { loadPersistedVoiceSettings, savePersistedVoiceSettings, readVoice } = require('../packages/orchestrator/src/config/settings.js');
@@ -736,4 +742,122 @@ test('VoiceChat includes live agentProgress and handles interrupt action cleanly
   await state.threads.interrupt('sess-live');
   assert.equal(state.fsm.phase, 'listening');
   assert.match(state.pushes[0].text, /Останавливаю текущую задачу/);
+});
+
+test('finalizeCallSession materializes blank sessions with turn 0 and title, leaves active chats untouched', async () => {
+  const prevCallsDir = process.env.DSH_VOICE_LIVE_CALLS_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dvl-blank-call-'));
+  process.env.DSH_VOICE_LIVE_CALLS_DIR = tmpDir;
+  try {
+    assert.equal(buildVoiceSessionTitle({ entries: [] }), 'Голосовой звонок');
+    assert.equal(buildVoiceSessionTitle({ entries: [{ role: 'user', text: 'Привет, проверим связь' }] }), 'Голосовой звонок · Привет, проверим связь');
+    assert.match(
+      buildVoiceSessionTitle({ entries: [{ role: 'user', text: 'Очень длинная первая реплика пользователя для проверки аккуратной обрезки заголовка чата' }] }),
+      /^Голосовой звонок · .+…$/
+    );
+
+    const blankAppends = [];
+    const renamed = [];
+    const blankSession = {
+      id: 'sess-blank',
+      events: [],
+      append(type, data) { blankAppends.push({ type, data }); },
+    };
+    assert.equal(isSessionBlank({ svc: {} }, {}, blankSession), true);
+    assert.equal(isSessionBlank({ svc: {} }, {}, { events: [{ type: 'turn/start', data: { turn: 1 } }] }), false);
+    assert.equal(isSessionBlank({ svc: {} }, {}, { id: 'opaque' }), false);
+
+    const blankState = {
+      svc: {
+        sessions: { get: (id) => (id === 'sess-blank' ? blankSession : null) },
+        sessionQuery: { getListMetadata: (s) => ({ blank: s.id === 'sess-blank', lastPromptAt: null }) },
+        sessionTitle: { get: () => undefined, rename: (_s, title) => renamed.push(title) },
+      },
+      captions: new Captions(),
+      callSummaries: [],
+      lastCallSummary: null,
+      boundSessionId: 'sess-blank',
+      conversationId: 'sess-blank',
+      callSession: {
+        id: 'call-blank-1',
+        startedAt: Date.now() - 5000,
+        endedAt: 0,
+        sessionId: 'sess-blank',
+        entries: [
+          { ts: Date.now() - 4000, role: 'user', kind: 'voice', text: 'Расскажи короткую историю' },
+          { ts: Date.now() - 2000, role: 'assistant', kind: 'voice', text: 'Жил-был мастер.' },
+        ],
+      },
+    };
+    finalizeCallSession(blankState, neverTimeout, 'stop', silentLogger);
+    await new Promise((r) => setImmediate(r));
+
+    assert.deepEqual(
+      blankAppends.map((e) => e.type),
+      ['turn/start', 'command/run', 'turn/end', 'command/done'],
+      'blank session receives turn/start(0), command/run, turn/end(0), and command/done'
+    );
+    assert.deepEqual(blankAppends[0].data, { turn: 0 });
+    assert.equal(blankAppends[1].data.name, 'voice-call');
+    assert.deepEqual(blankAppends[2].data, { turn: 0, reason: { kind: 'completed' } });
+    assert.equal(blankAppends[3].data.commandId, 'vcall-call-blank-1');
+    assert.deepEqual(renamed, ['Голосовой звонок · Расскажи короткую историю']);
+
+    // Already-active session must NOT get extra turn/start, turn/end, or rename.
+    const activeAppends = [];
+    const activeRenamed = [];
+    const activeSession = {
+      id: 'sess-active',
+      append(type, data) { activeAppends.push({ type, data }); },
+    };
+    const activeState = {
+      svc: {
+        sessions: { get: () => activeSession },
+        sessionQuery: { getListMetadata: () => ({ blank: false, lastPromptAt: Date.now() }) },
+        sessionTitle: { get: () => ({ title: 'Существующий чат' }), rename: (_s, title) => activeRenamed.push(title) },
+      },
+      captions: new Captions(),
+      callSummaries: [],
+      lastCallSummary: null,
+      boundSessionId: 'sess-active',
+      conversationId: 'sess-active',
+      callSession: {
+        id: 'call-active-1',
+        startedAt: Date.now() - 3000,
+        endedAt: 0,
+        sessionId: 'sess-active',
+        entries: [{ ts: Date.now() - 1000, role: 'user', kind: 'voice', text: 'Ещё вопрос' }],
+      },
+    };
+    finalizeCallSession(activeState, neverTimeout, 'stop', silentLogger);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(activeAppends.map((e) => e.type), ['command/run', 'command/done']);
+    assert.deepEqual(activeRenamed, []);
+
+    // Explicit empty sessionId in voice.listen.start clears stale boundSessionId.
+    const listenState = {
+      liveMode: false,
+      listening: false,
+      lastPartial: '',
+      lastError: '',
+      boundSessionId: 'sess-old',
+      conversationId: 'sess-old',
+      conn: { closed: false },
+      voiceOverrides: { enabled: true },
+      fsm: new Fsm(silentLogger),
+      tunnel: { sendJson() {} },
+      svc: {},
+      captions: new Captions(),
+      callSession: null,
+    };
+    listenState.fsm.transition('ready', 'test');
+    const handlers = createRpcHandlers(listenState, neverTimeout, '', silentLogger);
+    handlers['voice.listen.start']({ mode: 'live', sessionId: '' });
+    assert.equal(listenState.boundSessionId, null);
+    assert.equal(listenState.conversationId, null);
+  } finally {
+    if (prevCallsDir === undefined) delete process.env.DSH_VOICE_LIVE_CALLS_DIR;
+    else process.env.DSH_VOICE_LIVE_CALLS_DIR = prevCallsDir;
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+  }
 });

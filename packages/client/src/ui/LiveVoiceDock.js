@@ -1,6 +1,6 @@
 'use strict';
 
-var { phaseKeyOf, phaseLabelOf } = require('../store.js');
+var { phaseKeyOf, phaseLabelOf, getActiveHintStep } = require('../store.js');
 var { normalizeSpeechRate, formatSpeechRate, formatDuration, formatPendingStatus } = require('../utils/format.js');
 var { rpc } = require('../transport/rpc.js');
 var { createSpokenCaption } = require('./SpokenCaption.js');
@@ -20,6 +20,24 @@ function createLiveVoiceDock(React, el, icons, rt) {
     var speedBtnRef = React.useRef(null);
     var glowPopRef = React.useRef(null);
     var statusGrpRef = React.useRef(null);
+    var prevGlowOpenRef = React.useRef(false);
+    var glowOpenedInStepRef = React.useRef(false);
+    var activeHint = getActiveHintStep(s);
+
+    React.useEffect(function () {
+      var prev = prevGlowOpenRef.current;
+      prevGlowOpenRef.current = !!s.glowPopOpen;
+      if (activeHint === 'glow') {
+        if (s.glowPopOpen) {
+          glowOpenedInStepRef.current = true;
+        } else if (prev && !s.glowPopOpen && glowOpenedInStepRef.current) {
+          glowOpenedInStepRef.current = false;
+          if (typeof rt.markHintSeen === 'function') rt.markHintSeen('glow');
+        }
+      } else {
+        glowOpenedInStepRef.current = false;
+      }
+    }, [s.glowPopOpen, activeHint]);
 
     React.useEffect(function () {
       if (!s.speedOpen || typeof document === 'undefined') return;
@@ -107,6 +125,11 @@ function createLiveVoiceDock(React, el, icons, rt) {
 
     var pk = phaseKeyOf(s);
     var label = phaseLabelOf(s);
+    var showSettingsOpenHint = s.liveActive && activeHint === 'settings_open';
+    var showSettingsCloseHint = s.liveActive && activeHint === 'settings_close';
+    var showSettingsHint = showSettingsOpenHint || showSettingsCloseHint;
+    var showGlowHint = s.liveActive && activeHint === 'glow' && !s.glowPopOpen;
+    var showHintResetHint = s.liveActive && activeHint === 'hint_reset';
 
     var captionNode = null;
     if (s.phase === 'speaking') {
@@ -192,23 +215,30 @@ function createLiveVoiceDock(React, el, icons, rt) {
           el('div', { className: 'dvl-aurora-2', 'aria-hidden': 'true' })
         ),
         el('div', { className: 'dvl-dock-head' },
-          el('div', {
-            className: 'dvl-status-group',
-            ref: statusGrpRef,
-            title: 'Двойной клик — настройки подсветки',
-            onDoubleClick: function (e) {
-              if (e && typeof e.preventDefault === 'function') e.preventDefault();
-              var next = !rt.store.get().glowPopOpen;
-              rt.store.set({ glowPopOpen: next, speedOpen: false });
+          el('span', { className: 'dvl-onboard-anchor' },
+            el('div', {
+              className: 'dvl-status-group' + (showGlowHint ? ' dvl-onboard-glow' : ''),
+              ref: statusGrpRef,
+              title: 'Двойной клик — настройки подсветки',
+              onDoubleClick: function (e) {
+                if (e && typeof e.preventDefault === 'function') e.preventDefault();
+                var next = !rt.store.get().glowPopOpen;
+                rt.store.set({ glowPopOpen: next, speedOpen: false });
+              },
             },
-          },
-            el('span', { className: 'dvl-dots dvl-dots-' + pk, 'aria-hidden': 'true' },
-              el('span', { key: 'a', className: 'dvl-dot-p' }),
-              el('span', { key: 'b', className: 'dvl-dot-p' }),
-              el('span', { key: 'c', className: 'dvl-dot-p' })
+              el('span', { className: 'dvl-dots dvl-dots-' + pk, 'aria-hidden': 'true' },
+                el('span', { key: 'a', className: 'dvl-dot-p' }),
+                el('span', { key: 'b', className: 'dvl-dot-p' }),
+                el('span', { key: 'c', className: 'dvl-dot-p' })
+              ),
+              el('span', { className: 'dvl-status-label' }, label),
+              s.liveActive ? el('span', { className: 'dvl-timer' }, formatDuration(s.callElapsedSec)) : null
             ),
-            el('span', { className: 'dvl-status-label' }, label),
-            s.liveActive ? el('span', { className: 'dvl-timer' }, formatDuration(s.callElapsedSec)) : null
+            showGlowHint ? el('span', {
+              className: 'dvl-onboard-tip dvl-onboard-tip-left',
+              role: 'note',
+              onClick: function (e) { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); if (typeof rt.markHintSeen === 'function') rt.markHintSeen('glow'); },
+            }, el('span', { className: 'dvl-onboard-tip-dot', 'aria-hidden': 'true' }), 'Двойной клик — настройка подсветки') : null
           ),
           el('div', { className: 'dvl-spacer', 'aria-hidden': 'true' }),
           el('div', { className: 'dvl-actions' },
@@ -240,23 +270,34 @@ function createLiveVoiceDock(React, el, icons, rt) {
             el('span', { className: 'dvl-onboard-anchor' },
               el('button', {
                 type: 'button',
-                className: 'dvl-icon-btn dvl-settings-btn' + (s.drawerOpen ? ' dvl-icon-btn-active dvl-settings-btn-open' : '') + (s.liveActive && !s.drawerOpen && !(s.seenHints && s.seenHints.settings) ? ' dvl-onboard-glow' : ''),
+                className: 'dvl-icon-btn dvl-settings-btn' + (s.drawerOpen ? ' dvl-icon-btn-active dvl-settings-btn-open' : '') + (showSettingsHint ? ' dvl-onboard-glow' : ''),
                 title: s.drawerOpen ? 'Свернуть настройки' : 'Настройки',
                 'aria-label': s.drawerOpen ? 'Свернуть настройки' : 'Настройки',
                 'aria-expanded': s.drawerOpen ? 'true' : 'false',
                 'aria-pressed': s.drawerOpen ? 'true' : 'false',
                 onClick: function () {
-                  if (typeof rt.markHintSeen === 'function') rt.markHintSeen('settings');
                   var next = !rt.store.get().drawerOpen;
+                  if (typeof rt.markHintSeen === 'function') {
+                    if (next) rt.markHintSeen('settings_open');
+                    else rt.markHintSeen('settings_close');
+                  }
                   rt.store.set({ drawerOpen: next, speedOpen: false });
                   if (next) rt.session.refreshThreads();
                 },
               }, icons.IconSettings(15)),
-              (s.liveActive && !s.drawerOpen && !(s.seenHints && s.seenHints.settings)) ? el('span', {
+              showSettingsHint ? el('span', {
                 className: 'dvl-onboard-tip',
                 role: 'note',
-                onClick: function (e) { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); if (typeof rt.markHintSeen === 'function') rt.markHintSeen('settings'); },
-              }, el('span', { className: 'dvl-onboard-tip-dot', 'aria-hidden': 'true' }), 'Голос и модель озвучки') : null
+                onClick: function (e) {
+                  if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+                  if (showSettingsOpenHint) {
+                    if (typeof rt.markHintsSeen === 'function') rt.markHintsSeen(['settings_open', 'settings_close']);
+                    else if (typeof rt.markHintSeen === 'function') { rt.markHintSeen('settings_open'); rt.markHintSeen('settings_close'); }
+                  } else if (typeof rt.markHintSeen === 'function') {
+                    rt.markHintSeen('settings_close');
+                  }
+                },
+              }, el('span', { className: 'dvl-onboard-tip-dot', 'aria-hidden': 'true' }), showSettingsCloseHint ? 'Нажмите снова, чтобы закрыть настройки' : 'Голос и модель озвучки') : null
             ),
             s.liveActive ? el('span', { className: 'dvl-vsep', 'aria-hidden': 'true' }) : null,
             s.liveActive ? el('button', {
@@ -349,19 +390,27 @@ function createLiveVoiceDock(React, el, icons, rt) {
         ) : null,
         drawerNode,
         el('div', {
-          className: 'dvl-hint-reset-corner',
-          'aria-hidden': 'true',
-          title: 'Двойной клик — показать подсказки снова',
+          className: 'dvl-hint-reset-corner' + (showHintResetHint ? ' dvl-hint-reset-corner-active' : ''),
+          'aria-hidden': showHintResetHint ? undefined : 'true',
+          title: 'Двойной клик — включить или выключить подсказки',
           onDoubleClick: function (e) {
             if (e && typeof e.preventDefault === 'function') e.preventDefault();
-            if (typeof rt.resetHints === 'function') rt.resetHints();
-            var notice = 'Подсказки интерфейса включены снова.';
+            var enabled = false;
+            if (typeof rt.toggleHints === 'function') enabled = rt.toggleHints();
+            else if (typeof rt.resetHints === 'function') { rt.resetHints(); enabled = true; }
+            var notice = enabled ? 'Подсказки интерфейса включены снова.' : 'Подсказки интерфейса выключены.';
             rt.store.set({ switchStatus: notice });
             rt.ctx.timeout(function () {
               if (rt.store.get().switchStatus === notice) rt.store.set({ switchStatus: '' });
             }, 2200);
           },
-        })
+        },
+          showHintResetHint ? el('span', {
+            className: 'dvl-onboard-tip',
+            role: 'note',
+            onClick: function (e) { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); if (typeof rt.markHintSeen === 'function') rt.markHintSeen('hint_reset'); },
+          }, el('span', { className: 'dvl-onboard-tip-dot', 'aria-hidden': 'true' }), 'Двойной клик — вкл/выкл подсказки') : null
+        )
       )
     );
   };

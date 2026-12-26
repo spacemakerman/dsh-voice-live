@@ -135,24 +135,14 @@ function createOverlayComponents(el, icons, rt) {
           s.quickComposeError ? el('div', { className: 'dvl-quick-compose-error', role: 'alert' }, s.quickComposeError) : null
         ) : null,
         el('div', { className: 'dvl-float-row' },
-          el('span', { className: 'dvl-onboard-anchor' },
-            el('button', {
-              type: 'button',
-              className: 'dvl-capsule-compose-btn' + (composeOpen ? ' dvl-capsule-compose-active' : '') + (!composeOpen && !(s.seenHints && s.seenHints.compose) ? ' dvl-onboard-glow' : ''),
-              title: composeOpen ? 'Скрыть поле ввода' : 'Написать сообщение текстом',
-              'aria-label': composeOpen ? 'Скрыть поле ввода' : 'Написать сообщение текстом',
-              'aria-expanded': composeOpen ? 'true' : 'false',
-              onClick: function () {
-                if (typeof rt.markHintSeen === 'function') rt.markHintSeen('compose');
-                rt.session.toggleQuickCompose();
-              },
-            }, icons.IconPencil(15)),
-            (!composeOpen && !(s.seenHints && s.seenHints.compose)) ? el('span', {
-              className: 'dvl-onboard-tip',
-              role: 'note',
-              onClick: function (e) { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); if (typeof rt.markHintSeen === 'function') rt.markHintSeen('compose'); },
-            }, el('span', { className: 'dvl-onboard-tip-dot', 'aria-hidden': 'true' }), 'Написать текстом') : null
-          ),
+          el('button', {
+            type: 'button',
+            className: 'dvl-capsule-compose-btn' + (composeOpen ? ' dvl-capsule-compose-active' : ''),
+            title: composeOpen ? 'Скрыть поле ввода' : 'Написать сообщение текстом',
+            'aria-label': composeOpen ? 'Скрыть поле ввода' : 'Написать сообщение текстом',
+            'aria-expanded': composeOpen ? 'true' : 'false',
+            onClick: rt.session.toggleQuickCompose,
+          }, icons.IconPencil(15)),
           el('div', { className: 'dvl-float-capsule', 'data-dvl-phase': pk, role: 'region', 'aria-label': 'Активный голосовой вызов' },
             el('button', {
               type: 'button',

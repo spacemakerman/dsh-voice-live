@@ -1,6 +1,7 @@
 'use strict';
 
 var { parseCallMarkerArgs } = require('../services/calls.js');
+var { getActiveHintStep } = require('../store.js');
 var { rpc } = require('../transport/rpc.js');
 var { formatCallClock, formatCallDurationLabel } = require('../utils/format.js');
 
@@ -34,7 +35,7 @@ function createCallCardComponents(React, el, icons, rt) {
       });
     }, [callId, !!(cached && cached.status === 'ready'), fallbackOpen]);
 
-    var showSummaryHint = !(s.seenHints && s.seenHints.summary) && !!s.lastCallSummary && s.lastCallSummary.id === callId;
+    var showSummaryHint = !s.liveActive && getActiveHintStep(s) === 'summary' && !!s.lastCallSummary && s.lastCallSummary.id === callId;
 
     var onOpen = function () {
       if (typeof rt.markHintSeen === 'function') rt.markHintSeen('summary');
@@ -103,25 +104,16 @@ function createCallCardComponents(React, el, icons, rt) {
     if (!sessionId || !s.sidebarRightReady) return null;
     var calls = (s.callsBySession && Array.isArray(s.callsBySession[sessionId])) ? s.callsBySession[sessionId] : [];
     if (!calls.length) return null;
-    var showHeaderHint = !(s.seenHints && s.seenHints.summary);
-    return el('span', { className: 'dvl-onboard-anchor' },
-      el('button', {
-        type: 'button',
-        className: 'dvl-header-calls-btn' + (showHeaderHint ? ' dvl-onboard-glow' : ''),
-        title: 'Открыть сводки звонков этого чата в боковой панели',
-        'aria-label': 'Сводки звонков (' + calls.length + ')',
-        onClick: function () {
-          if (typeof rt.markHintSeen === 'function') rt.markHintSeen('summary');
-          if (calls.length === 1) rt.calls.openVoiceSummaryInSidebar(sessionId, calls[0].id);
-          else rt.calls.openVoiceSummaryInSidebar(sessionId, '');
-        },
-      }, icons.IconVoiceDoc(14), el('span', null, 'Сводки (' + calls.length + ')')),
-      showHeaderHint ? el('span', {
-        className: 'dvl-onboard-tip dvl-onboard-tip-below',
-        role: 'note',
-        onClick: function (e) { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); if (typeof rt.markHintSeen === 'function') rt.markHintSeen('summary'); },
-      }, el('span', { className: 'dvl-onboard-tip-dot', 'aria-hidden': 'true' }), 'Сводки звонков здесь') : null
-    );
+    return el('button', {
+      type: 'button',
+      className: 'dvl-header-calls-btn',
+      title: 'Открыть сводки звонков этого чата в боковой панели',
+      'aria-label': 'Сводки звонков (' + calls.length + ')',
+      onClick: function () {
+        if (calls.length === 1) rt.calls.openVoiceSummaryInSidebar(sessionId, calls[0].id);
+        else rt.calls.openVoiceSummaryInSidebar(sessionId, '');
+      },
+    }, icons.IconVoiceDoc(14), el('span', null, 'Сводки (' + calls.length + ')'));
   }
 
   return {

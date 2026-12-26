@@ -9,6 +9,18 @@ Talk naturally in a continuous live call while staying synced with your working 
 
 ---
 
+## Screenshots
+
+### Live voice dock, delegated task & Right Sidebar call summary
+
+![Live voice dock, delegated agent turn, and Right Sidebar call summary](./docs/assets/preview-live-dock.png)
+
+### Background floating mini-capsule while browsing another chat
+
+![Background floating mini-capsule with quick text note](./docs/assets/preview-background-capsule.png)
+
+---
+
 ## Features
 
 - **Fast conversational live lane (`VoiceChat`):** low-latency direct LLM replies (no tools, bounded in-memory call history) with unified first-person persona and seamless handoff to the working DSH agent.

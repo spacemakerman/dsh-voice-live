@@ -282,8 +282,9 @@ function createCallSession(rt) {
 
   function startLive(sessionId) {
     rt.playback.seedPlayCtx();
-    var targetCallSid = sessionId ? String(sessionId) : (rt.store.get().activeSessionId || '');
-    if (sessionId) rt.store.set({ activeSessionId: targetCallSid });
+    var hasExplicitSid = typeof sessionId === 'string';
+    var targetCallSid = hasExplicitSid ? sessionId : (rt.store.get().activeSessionId || '');
+    if (hasExplicitSid) rt.store.set({ activeSessionId: targetCallSid });
     if (rt.probe().length) return;
     var myGen = rt.bumpLiveGen();
     rt.ws.resetReconnectFlags();

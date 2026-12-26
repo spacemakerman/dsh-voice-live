@@ -3,7 +3,7 @@
 var React = require('react');
 var { CALL_COMMAND_NAME, SIDEBAR_TAB_ID, SIDEBAR_TAB_KIND } = require('../../shared/defaults.js');
 var stylesCss = require('./styles/bundle.js');
-var { createStore, saveSeenHints } = require('./store.js');
+var { createStore, saveSeenHints, ONBOARD_HINT_KEYS, areHintsActive } = require('./store.js');
 var { insertCss } = require('./transport/rpc.js');
 var { createCallsService } = require('./services/calls.js');
 var { createCatalogService } = require('./services/catalog.js');
@@ -66,9 +66,35 @@ function apply(ctx) {
     store.set({ seenHints: next });
   }
 
+  function markHintsSeen(keys) {
+    if (!Array.isArray(keys) || !keys.length) return;
+    var cur = store.get().seenHints || {};
+    var next = Object.assign({}, cur);
+    var changed = false;
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k && !next[k]) {
+        next[k] = true;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    saveSeenHints(next);
+    store.set({ seenHints: next });
+  }
+
   function resetHints() {
     saveSeenHints({});
     store.set({ seenHints: {} });
+  }
+
+  function toggleHints() {
+    if (areHintsActive(store.get())) {
+      markHintsSeen(ONBOARD_HINT_KEYS);
+      return false;
+    }
+    resetHints();
+    return true;
   }
 
   try {
@@ -81,7 +107,9 @@ function apply(ctx) {
     useStore: useStore,
     probe: probe,
     markHintSeen: markHintSeen,
+    markHintsSeen: markHintsSeen,
     resetHints: resetHints,
+    toggleHints: toggleHints,
     getLiveGen: function () { return liveGen; },
     bumpLiveGen: function () { return ++liveGen; },
   };
