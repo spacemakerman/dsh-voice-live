@@ -1,0 +1,370 @@
+'use strict';
+
+var { phaseKeyOf, phaseLabelOf } = require('../store.js');
+var { normalizeSpeechRate, formatSpeechRate, formatDuration, formatPendingStatus } = require('../utils/format.js');
+var { rpc } = require('../transport/rpc.js');
+var { createSpokenCaption } = require('./SpokenCaption.js');
+var { renderTtsSettingsSection } = require('./TtsSettingsSection.js');
+var { renderSttSettingsSection } = require('./SttSettingsSection.js');
+var { renderSpeedPopover } = require('./SpeedPopover.js');
+var { renderGlowPopover } = require('./GlowPopover.js');
+
+function createLiveVoiceDock(React, el, icons, rt) {
+  var SpokenCaption = createSpokenCaption(el);
+
+  return function LiveVoiceDock(props) {
+    var s = rt.useStore();
+    var sessionId = props && props.sessionId ? String(props.sessionId) : '';
+    var wrapRef = React.useRef(null);
+    var speedPopRef = React.useRef(null);
+    var speedBtnRef = React.useRef(null);
+    var glowPopRef = React.useRef(null);
+    var statusGrpRef = React.useRef(null);
+
+    React.useEffect(function () {
+      if (!s.speedOpen || typeof document === 'undefined') return;
+      var onPointerDown = function (ev) {
+        var target = ev && ev.target;
+        if (speedPopRef.current && speedPopRef.current.contains(target)) return;
+        if (speedBtnRef.current && speedBtnRef.current.contains(target)) return;
+        rt.store.set({ speedOpen: false });
+      };
+      var onKeyDown = function (ev) { if (ev && ev.key === 'Escape') rt.store.set({ speedOpen: false }); };
+      document.addEventListener('pointerdown', onPointerDown, true);
+      document.addEventListener('keydown', onKeyDown, true);
+      return function () {
+        document.removeEventListener('pointerdown', onPointerDown, true);
+        document.removeEventListener('keydown', onKeyDown, true);
+      };
+    }, [s.speedOpen]);
+
+    React.useEffect(function () {
+      if (!s.glowPopOpen || typeof document === 'undefined') return;
+      var onPointerDown = function (ev) {
+        var target = ev && ev.target;
+        if (glowPopRef.current && glowPopRef.current.contains(target)) return;
+        if (statusGrpRef.current && statusGrpRef.current.contains(target)) return;
+        rt.store.set({ glowPopOpen: false });
+      };
+      var onKeyDown = function (ev) { if (ev && ev.key === 'Escape') rt.store.set({ glowPopOpen: false }); };
+      document.addEventListener('pointerdown', onPointerDown, true);
+      document.addEventListener('keydown', onKeyDown, true);
+      return function () {
+        document.removeEventListener('pointerdown', onPointerDown, true);
+        document.removeEventListener('keydown', onKeyDown, true);
+      };
+    }, [s.glowPopOpen]);
+
+    var isCallOrigin = !s.liveActive || !s.callSessionId || !sessionId || sessionId === s.callSessionId;
+
+    React.useEffect(function () {
+      if (sessionId) rt.session.bindActiveSession(sessionId);
+    }, [sessionId]);
+
+    React.useEffect(function () {
+      if (!isCallOrigin) return;
+      rt.store.set({ dockCount: rt.store.get().dockCount + 1 });
+      return function () { rt.store.set({ dockCount: Math.max(0, rt.store.get().dockCount - 1) }); };
+    }, [sessionId, isCallOrigin]);
+
+    React.useEffect(function () {
+      if (s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.phase === 'thinking') {
+        rt.glow.ensureWaveformLoop();
+      }
+    }, [s.liveActive, s.phase]);
+
+    React.useEffect(function () {
+      if (s.providers && s.providers.cartesia && s.ttsVoices === null && !s.ttsVoicesLoading && !s.ttsVoicesError) {
+        rt.catalog.loadTtsVoices(false);
+      }
+    }, [s.providers && s.providers.cartesia, s.drawerOpen]);
+
+    React.useEffect(function () {
+      if (s.drawerOpen && s.sttStatus === null && !s.sttStatusLoading) {
+        rt.catalog.loadSttStatus(false);
+      }
+    }, [s.drawerOpen]);
+
+    React.useEffect(function () {
+      var node = wrapRef.current;
+      if (!node || typeof getComputedStyle !== 'function') return;
+      var syncGap = function () {
+        var prev = node.previousElementSibling;
+        if (!prev) { node.style.marginTop = ''; return; }
+        var mb = parseFloat(getComputedStyle(prev).marginBottom || '0');
+        node.style.marginTop = (isFinite(mb) && mb < 0) ? (-mb + 2) + 'px' : '';
+      };
+      syncGap();
+      var parent = node.parentElement;
+      if (!parent || typeof MutationObserver !== 'function') return;
+      var mo = new MutationObserver(syncGap);
+      mo.observe(parent, { childList: true });
+      return function () { mo.disconnect(); };
+    }, [sessionId, isCallOrigin]);
+
+    var visible = isCallOrigin && (s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.drawerOpen || !!s.errorText || !!s.switchStatus);
+    if (!visible) return null;
+
+    var pk = phaseKeyOf(s);
+    var label = phaseLabelOf(s);
+
+    var captionNode = null;
+    if (s.phase === 'speaking') {
+      captionNode = el(SpokenCaption, { text: s.speakingText, progress: s.speakProgress });
+    } else if (s.phase === 'thinking') {
+      var progText = (s.chatProgress && s.chatProgress.text)
+        ? s.chatProgress.text
+        : ((s.agentProgress && s.agentProgress.text) ? s.agentProgress.text : 'Формулирую ответ…');
+      captionNode = el('div', { className: 'dvl-caption dvl-caption-think' },
+        s.lastCommitted ? el('span', { className: 'dvl-committed' }, s.lastCommitted) : null,
+        el('span', { className: 'dvl-shimmer' }, progText),
+        el('button', {
+          type: 'button',
+          className: 'dvl-text-btn',
+          title: 'Остановить текущий шаг агента',
+          onClick: function () {
+            rpc('voice.agent.cancel', { id: sessionId || s.activeSessionId });
+            rt.store.markLocal({ phase: s.userMuted ? 'ready' : 'listening', agentProgress: null, chatProgress: null });
+            if (s.liveActive && !s.userMuted) rt.session.ensureSttListening();
+          },
+        }, 'Прервать')
+      );
+    } else if (s.liveActive && s.pendingTurn && s.pendingTurn.status === 'reconnecting') {
+      captionNode = el('div', { className: 'dvl-caption dvl-caption-think' },
+        el('span', { className: 'dvl-shimmer' }, 'Короткая заминка — пробую восстановить связь с моделью…')
+      );
+    } else if (s.liveActive && s.pendingTurn) {
+      captionNode = el('div', { className: 'dvl-caption dvl-caption-muted' }, 'Голосовой ввод приостановлен — жду отклика рабочей модели или её смены.');
+    } else if (s.liveActive && s.userMuted) {
+      captionNode = el('div', { className: 'dvl-caption dvl-caption-muted' }, 'Микрофон на паузе — нажмите на иконку микрофона, чтобы продолжить.');
+    } else if (s.phase === 'connecting') {
+      captionNode = el('div', { className: 'dvl-caption dvl-caption-muted' }, s.switchStatus ? 'Подключаюсь…' : 'Подключаю Gemini Live и микрофон…');
+    } else if (s.liveActive) {
+      captionNode = s.partial
+        ? el('div', { className: 'dvl-caption dvl-caption-live' }, s.partial, el('span', { className: 'dvl-caret' }))
+        : el('div', { className: 'dvl-caption dvl-caption-muted' },
+            s.speakingText
+              ? s.speakingText
+              : [s.lastCommitted ? el('span', { key: 'l', className: 'dvl-last-dim' }, s.lastCommitted + ' · ') : null, 'Говорите — я слушаю…']);
+    }
+
+    function accordionHead(title, isOpen, onToggle) {
+      return el('button', {
+        type: 'button',
+        className: 'dvl-acc-head',
+        'aria-expanded': isOpen ? 'true' : 'false',
+        onClick: onToggle,
+      },
+        el('span', { className: 'dvl-drawer-label' }, title),
+        el('span', { className: 'dvl-acc-spacer' }),
+        el('span', { className: 'dvl-acc-toggle', title: isOpen ? 'Свернуть' : 'Развернуть' }, icons.IconChevron(isOpen, 13))
+      );
+    }
+
+    var drawerNode = s.drawerOpen ? el('div', { className: 'dvl-drawer' },
+      el('div', { className: 'dvl-drawer-section' },
+        accordionHead('TTS-модель', s.secTtsOpen, function () { rt.store.set({ secTtsOpen: !rt.store.get().secTtsOpen }); }),
+        s.secTtsOpen ? renderTtsSettingsSection(el, rt, s) : null
+      ),
+      el('div', { className: 'dvl-drawer-section dvl-acc-sep' },
+        accordionHead('Голосовой ввод (STT)', s.secSttOpen, function () { rt.store.set({ secSttOpen: !rt.store.get().secSttOpen }); }),
+        s.secSttOpen ? renderSttSettingsSection(el, rt, s) : null
+      )
+    ) : null;
+
+    return el('div', {
+      className: 'dvl-dock-wrap',
+      ref: function (n) { wrapRef.current = n; rt.glow.refs.glowTarget = n; },
+      'data-dvl-phase': pk,
+      'data-dvl-glow-mode': s.glowStyle || 'grid',
+    },
+      el('div', { className: 'dvl-dock-ambient', 'aria-hidden': 'true' }),
+      renderGlowPopover(el, rt, s, glowPopRef),
+      renderSpeedPopover(el, rt, s, speedPopRef),
+      el('div', { className: 'dvl-dock-panel' },
+        el('div', { className: 'dvl-dock-bg', 'aria-hidden': 'true' },
+          (s.glowStyle === 'grid' || s.glowStyle === 'hybrid' || !s.glowStyle) ? el('canvas', {
+            ref: function (n) { rt.glow.refs.dockDotsCanvas = n; },
+            className: 'dvl-dock-dots-canvas',
+            'aria-hidden': 'true',
+          }) : null,
+          el('div', { className: 'dvl-aurora', 'aria-hidden': 'true' }),
+          el('div', { className: 'dvl-aurora-2', 'aria-hidden': 'true' })
+        ),
+        el('div', { className: 'dvl-dock-head' },
+          el('div', {
+            className: 'dvl-status-group',
+            ref: statusGrpRef,
+            title: 'Двойной клик — настройки подсветки',
+            onDoubleClick: function (e) {
+              if (e && typeof e.preventDefault === 'function') e.preventDefault();
+              var next = !rt.store.get().glowPopOpen;
+              rt.store.set({ glowPopOpen: next, speedOpen: false });
+            },
+          },
+            el('span', { className: 'dvl-dots dvl-dots-' + pk, 'aria-hidden': 'true' },
+              el('span', { key: 'a', className: 'dvl-dot-p' }),
+              el('span', { key: 'b', className: 'dvl-dot-p' }),
+              el('span', { key: 'c', className: 'dvl-dot-p' })
+            ),
+            el('span', { className: 'dvl-status-label' }, label),
+            s.liveActive ? el('span', { className: 'dvl-timer' }, formatDuration(s.callElapsedSec)) : null
+          ),
+          el('div', { className: 'dvl-spacer', 'aria-hidden': 'true' }),
+          el('div', { className: 'dvl-actions' },
+            s.liveActive ? el('button', {
+              type: 'button',
+              className: 'dvl-icon-btn' + ((s.userMuted || !!s.pendingTurn) ? ' dvl-icon-btn-muted' : ''),
+              disabled: !!s.pendingTurn,
+              title: s.pendingTurn ? 'Голосовой ввод приостановлен до ответа или смены модели' : (s.userMuted ? 'Включить микрофон' : 'Заглушить микрофон'),
+              'aria-label': s.pendingTurn ? 'Голосовой ввод приостановлен' : (s.userMuted ? 'Включить микрофон' : 'Заглушить микрофон'),
+              onClick: rt.session.toggleUserMute,
+            }, (s.userMuted || !!s.pendingTurn) ? icons.IconMicOff(15) : icons.IconMic(15)) : null,
+            (s.liveActive || s.phase === 'speaking' || s.drawerOpen) ? el('button', {
+              type: 'button',
+              className: 'dvl-icon-btn' + (s.speakerMuted ? ' dvl-icon-btn-muted' : ''),
+              title: s.speakerMuted ? 'Включить звук ответа' : 'Заглушить звук ответа',
+              'aria-label': s.speakerMuted ? 'Включить звук ответа' : 'Заглушить звук ответа',
+              'aria-pressed': s.speakerMuted ? 'true' : 'false',
+              onClick: rt.session.toggleSpeakerMute,
+            }, s.speakerMuted ? icons.IconVolumeOff(15) : icons.IconVolume(15)) : null,
+            (s.liveActive || s.phase === 'speaking' || s.drawerOpen) ? el('button', {
+              type: 'button',
+              ref: speedBtnRef,
+              className: 'dvl-icon-btn dvl-speed-btn' + ((s.speedOpen || normalizeSpeechRate(s.speechRate) !== 1) ? ' dvl-icon-btn-active' : ''),
+              title: 'Скорость речи: ' + formatSpeechRate(s.speechRate),
+              'aria-label': 'Скорость речи ' + formatSpeechRate(s.speechRate),
+              'aria-expanded': s.speedOpen ? 'true' : 'false',
+              onClick: function () { rt.store.set({ speedOpen: !rt.store.get().speedOpen }); },
+            }, icons.IconSpeed(15), icons.IconChevronUp(s.speedOpen, 11)) : null,
+            el('span', { className: 'dvl-onboard-anchor' },
+              el('button', {
+                type: 'button',
+                className: 'dvl-icon-btn dvl-settings-btn' + (s.drawerOpen ? ' dvl-icon-btn-active dvl-settings-btn-open' : '') + (s.liveActive && !s.drawerOpen && !(s.seenHints && s.seenHints.settings) ? ' dvl-onboard-glow' : ''),
+                title: s.drawerOpen ? 'Свернуть настройки' : 'Настройки',
+                'aria-label': s.drawerOpen ? 'Свернуть настройки' : 'Настройки',
+                'aria-expanded': s.drawerOpen ? 'true' : 'false',
+                'aria-pressed': s.drawerOpen ? 'true' : 'false',
+                onClick: function () {
+                  if (typeof rt.markHintSeen === 'function') rt.markHintSeen('settings');
+                  var next = !rt.store.get().drawerOpen;
+                  rt.store.set({ drawerOpen: next, speedOpen: false });
+                  if (next) rt.session.refreshThreads();
+                },
+              }, icons.IconSettings(15)),
+              (s.liveActive && !s.drawerOpen && !(s.seenHints && s.seenHints.settings)) ? el('span', {
+                className: 'dvl-onboard-tip',
+                role: 'note',
+                onClick: function (e) { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); if (typeof rt.markHintSeen === 'function') rt.markHintSeen('settings'); },
+              }, el('span', { className: 'dvl-onboard-tip-dot', 'aria-hidden': 'true' }), 'Голос и модель озвучки') : null
+            ),
+            s.liveActive ? el('span', { className: 'dvl-vsep', 'aria-hidden': 'true' }) : null,
+            s.liveActive ? el('button', {
+              type: 'button',
+              className: 'dvl-end-pill',
+              title: 'Завершить лайв-чат',
+              'aria-label': 'Завершить лайв-чат',
+              onClick: rt.session.stopLive,
+            }, icons.IconClose(13), el('span', null, 'Завершить')) : el('button', {
+              type: 'button',
+              className: 'dvl-icon-btn',
+              title: 'Скрыть панель',
+              'aria-label': 'Скрыть панель',
+              onClick: function () { rt.store.set({ drawerOpen: false, errorText: '' }); },
+            }, icons.IconClose(15))
+          )
+        ),
+        captionNode,
+        s.pendingTurn ? (s.pendingTurn.status === 'reconnecting'
+          ? el('div', { className: 'dvl-pending-bar dvl-pending-reconnecting', role: 'status', 'aria-live': 'polite' },
+              el('div', { className: 'dvl-pending-row' },
+                el('span', { className: 'dvl-reconnect-spinner', 'aria-hidden': 'true' }),
+                el('span', { className: 'dvl-pending-text' }, formatPendingStatus(s.pendingTurn)),
+                el('button', {
+                  type: 'button',
+                  className: 'dvl-icon-btn dvl-icon-btn-sm',
+                  title: 'Отменить сохранённое сообщение',
+                  'aria-label': 'Отменить сохранённое сообщение',
+                  onClick: rt.session.dismissPendingTurn,
+                }, icons.IconClose(12))
+              ),
+              el('div', { className: 'dvl-reconnect-track', 'aria-hidden': 'true' },
+                el('div', { className: 'dvl-reconnect-fill' })
+              )
+            )
+          : el('div', { className: 'dvl-pending-bar', role: 'status', 'aria-live': 'polite' },
+              el('div', { className: 'dvl-pending-main' },
+                el('div', { className: 'dvl-pending-row' },
+                  el('span', { className: 'dvl-pending-dot' + (s.pendingTurn.status === 'exhausted' ? ' dvl-pending-dot-paused' : ''), 'aria-hidden': 'true' }),
+                  el('span', {
+                    className: 'dvl-pending-text',
+                    title: s.pendingTurn.lastError || undefined,
+                  }, formatPendingStatus(s.pendingTurn))
+                ),
+                el('div', { className: 'dvl-pending-hint' },
+                  s.pendingTurn.status === 'exhausted'
+                    ? 'Голосовые команды приостановлены. Выберите другую модель внизу чата или скопируйте текст.'
+                    : 'Голосовые команды приостановлены. Проверяю модель в фоне — отвечу сразу или после смены модели внизу чата.'
+                )
+              ),
+              el('div', { className: 'dvl-pending-actions' },
+                s.pendingTurn.status !== 'retrying' ? el('button', {
+                  type: 'button',
+                  className: 'dvl-text-btn',
+                  onClick: rt.session.retryPendingTurn,
+                }, 'Повторить сейчас') : null,
+                s.pendingTurn.text ? el('button', {
+                  type: 'button',
+                  className: 'dvl-text-btn',
+                  title: 'Скопировать текст в буфер обмена',
+                  onClick: rt.session.takePendingToCompose,
+                }, 'Скопировать') : null,
+                el('button', {
+                  type: 'button',
+                  className: 'dvl-icon-btn dvl-icon-btn-sm',
+                  title: 'Отменить сохранённое сообщение',
+                  'aria-label': 'Отменить сохранённое сообщение',
+                  onClick: rt.session.dismissPendingTurn,
+                }, icons.IconClose(12))
+              )
+            )
+        ) : null,
+        s.switchStatus && !s.errorText ? el('div', { className: 'dvl-switch-bar', role: 'status', 'aria-live': 'polite' },
+          el('span', { className: 'dvl-switch-dot', 'aria-hidden': 'true' }),
+          el('span', { className: 'dvl-switch-text' }, s.switchStatus)
+        ) : null,
+        s.errorText ? el('div', { className: 'dvl-error-bar' },
+          el('span', { className: 'dvl-error-text' }, s.errorText),
+          !s.liveActive ? el('button', {
+            type: 'button',
+            className: 'dvl-text-btn',
+            onClick: function () { rt.session.startLive(sessionId); },
+          }, 'Повторить') : null,
+          el('button', {
+            type: 'button',
+            className: 'dvl-icon-btn dvl-icon-btn-sm',
+            title: 'Закрыть',
+            onClick: rt.session.dismissError,
+          }, icons.IconClose(12))
+        ) : null,
+        drawerNode,
+        el('div', {
+          className: 'dvl-hint-reset-corner',
+          'aria-hidden': 'true',
+          title: 'Двойной клик — показать подсказки снова',
+          onDoubleClick: function (e) {
+            if (e && typeof e.preventDefault === 'function') e.preventDefault();
+            if (typeof rt.resetHints === 'function') rt.resetHints();
+            var notice = 'Подсказки интерфейса включены снова.';
+            rt.store.set({ switchStatus: notice });
+            rt.ctx.timeout(function () {
+              if (rt.store.get().switchStatus === notice) rt.store.set({ switchStatus: '' });
+            }, 2200);
+          },
+        })
+      )
+    );
+  };
+}
+
+module.exports = { createLiveVoiceDock: createLiveVoiceDock };

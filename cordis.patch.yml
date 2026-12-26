@@ -1,0 +1,6 @@
+# dsh-voice-live bundle for DeepSeek Harness.
+# One dual-face package: the Loader starts the host half from package main,
+# while the Web client composes ./client from the same row.
+- insert:
+    - id: dsh-voice-live
+      name: dsh-voice-live

@@ -1,0 +1,18 @@
+{
+  "name": "dsh-voice-live-client",
+  "description": "dsh-voice-live browser UI: composer dock, live call controls, ambient glow, and sidebar call summaries",
+  "version": "1.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web"
+    }
+  }
+}

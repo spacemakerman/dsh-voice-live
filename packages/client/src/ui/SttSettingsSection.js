@@ -1,0 +1,129 @@
+'use strict';
+
+var { DEFAULT_GEMINI_STT_MODEL } = require('../../../shared/catalog.js');
+
+function renderSttSettingsSection(el, rt, s) {
+  var currentStt = (s.models && s.models.stt) || DEFAULT_GEMINI_STT_MODEL;
+  var activeBackend = s.sttBackend;
+  var sttInfo = s.sttStatus;
+  var fwReady = !!(sttInfo && sttInfo.fasterWhisperInstalled);
+  var statusKnown = !!sttInfo;
+
+  function modelStatus(name) {
+    return (sttInfo && sttInfo.models && sttInfo.models[name]) || null;
+  }
+
+  function whisperOptionLabel(baseLabel, modelName) {
+    if (!statusKnown) return baseLabel;
+    if (!fwReady) return baseLabel + ' · не установлено';
+    var ms = modelStatus(modelName);
+    if (ms && ms.installed) return baseLabel + ' · установлено';
+    return baseLabel + ' · не скачано' + (ms && ms.approxSize ? ', ' + ms.approxSize : '');
+  }
+
+  var largeMs = modelStatus('large-v3');
+  var autoAvailable = !statusKnown || (fwReady && largeMs && largeMs.installed);
+  var backendLabel = '';
+  if (activeBackend && activeBackend.active === 'whisper') {
+    var wName = String(activeBackend.model || 'faster-whisper:large-v3').replace(/^faster-whisper:/i, '');
+    backendLabel = 'Активно: Faster-Whisper (' + wName + ')' + (activeBackend.fallback ? ' · автопереключение' : '');
+  } else if (activeBackend && activeBackend.active === 'gemini') {
+    backendLabel = 'Активно: Gemini Live';
+  } else if (currentStt === 'auto') {
+    if (statusKnown && !fwReady) backendLabel = 'Авто: сейчас только Gemini (локальный резерв не установлен)';
+    else if (statusKnown && largeMs && !largeMs.installed) backendLabel = 'Авто: скачайте Large v3 для локального резерва';
+    else backendLabel = 'Режим авто: при сбое Gemini переключится на Faster-Whisper Large v3';
+  } else if (currentStt.indexOf('faster-whisper:') === 0) {
+    var selName = currentStt.slice('faster-whisper:'.length);
+    var selMs = modelStatus(selName);
+    if (statusKnown && !fwReady) backendLabel = 'Локальный Faster-Whisper не установлен';
+    else if (statusKnown && selMs && !selMs.installed) backendLabel = 'Модель ' + selName + ' не скачана (' + (selMs.approxSize || '') + ')';
+    else if (fwReady) backendLabel = 'Локально · ' + (sttInfo.cudaAvailable ? 'CUDA' : 'CPU') + (selMs && selMs.installed ? ' · установлено' : '');
+    else backendLabel = 'Локально на GPU без облачных лимитов';
+  }
+
+  var installCmd = (sttInfo && sttInfo.installCommand) || 'pip install faster-whisper';
+  var vadEngine = s.vadEngine === 'silero' ? 'silero' : (s.vadEngine === 'off' ? 'off' : 'energy');
+  var sileroVadReady = !(sttInfo && sttInfo.sileroVadInstalled === false);
+  var sileroVadInstallCmd = (sttInfo && sttInfo.sileroVadInstallCommand) || 'pip install silero-vad onnxruntime';
+
+  return el('div', { className: 'dvl-acc-body' },
+    el('div', { className: 'dvl-model-row' },
+      el('span', { className: 'dvl-model-label' }, 'Модель'),
+      el('select', {
+        className: 'dvl-model-select',
+        value: currentStt,
+        onChange: function (e) {
+          var val = e.target && e.target.value;
+          if (!val) return;
+          var nextModels = Object.assign({}, rt.store.get().models || {}, { stt: val });
+          rt.store.set({ models: nextModels, sttBackend: null });
+          rt.catalog.switchVoiceConfig({ sttModel: val }, 'Переключаю распознавание речи…');
+        },
+      },
+        el('option', { value: DEFAULT_GEMINI_STT_MODEL }, 'Gemini Live (облако, по умолчанию)'),
+        el('option', { value: 'auto' }, autoAvailable ? 'Авто (Gemini → Faster-Whisper Large v3)' : 'Авто (Gemini, резерв не готов)'),
+        el('option', { value: 'faster-whisper:large-v3', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Large v3 (локально, рекомендовано)', 'large-v3')),
+        el('option', { value: 'faster-whisper:small', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Small (локально, быстрая)', 'small')),
+        el('option', { value: 'faster-whisper:base', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Base (локально, лёгкая)', 'base')),
+        el('option', { value: 'faster-whisper:tiny', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Tiny (локально, ультрабыстрая)', 'tiny'))
+      ),
+      el('button', {
+        type: 'button',
+        className: 'dvl-text-btn',
+        title: 'Проверить локальные модели',
+        style: { padding: '3px 7px', flexShrink: '0' },
+        onClick: function () { rt.catalog.loadSttStatus(true); },
+      }, s.sttStatusLoading ? '…' : '↻')
+    ),
+    backendLabel ? el('div', { className: 'dvl-model-meta' }, backendLabel) : null,
+    el('div', { className: 'dvl-model-row' },
+      el('span', { className: 'dvl-model-label dvl-label-with-help' },
+        'VAD',
+        el('span', { className: 'dvl-help-wrap', tabIndex: 0, 'aria-label': 'Что такое VAD?' },
+          el('sup', { className: 'dvl-help-sup' }, '?'),
+          el('span', { className: 'dvl-help-tip', role: 'tooltip' },
+            'VAD (детектор голосовой активности) определяет начало и конец речи для локального распознавания и перебивания голосом. «Энергетический» реагирует на громкость — лёгкий, для тихой комнаты. «Silero VAD» точнее отличает голос от шума. «Отключено» полностью выключает локальный VAD и автоперебивание голосом (у Gemini Live остаётся облачное определение пауз).'
+          )
+        )
+      ),
+      el('select', {
+        className: 'dvl-model-select',
+        value: vadEngine,
+        onChange: function (e) {
+          var raw = e.target && e.target.value;
+          var val = raw === 'silero' ? 'silero' : (raw === 'off' ? 'off' : 'energy');
+          rt.store.markLocal({ vadEngine: val });
+          rt.catalog.switchVoiceConfig({ vadEngine: val }, val === 'off' ? 'Отключаю детектор речи…' : 'Переключаю детектор речи…');
+        },
+      },
+        el('option', { value: 'energy' }, 'Энергетический (RMS, по умолчанию)'),
+        el('option', { value: 'silero', disabled: statusKnown && !sileroVadReady }, sileroVadReady ? 'Silero VAD (ONNX, точнее в шуме)' : 'Silero VAD (ONNX) · не установлено'),
+        el('option', { value: 'off' }, 'Отключено (без локального VAD)')
+      )
+    ),
+    (vadEngine === 'off') ? el('div', { className: 'dvl-model-meta' },
+      'Локальный VAD и автоперебивание голосом отключены.'
+    ) : null,
+    (vadEngine === 'silero' && statusKnown && !sileroVadReady) ? el('div', { className: 'dvl-model-meta' },
+      'Для Silero VAD: ' + sileroVadInstallCmd
+    ) : null,
+    (statusKnown && !fwReady) ? el('div', { className: 'dvl-model-meta', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+      el('span', null, 'Установка: ' + installCmd),
+      el('button', {
+        type: 'button',
+        className: 'dvl-text-btn',
+        onClick: function () {
+          if (globalThis.navigator && navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(installCmd).then(function () {
+              rt.store.set({ sttCopyHint: 'Скопировано' });
+              rt.ctx.timeout(function () { rt.store.set({ sttCopyHint: '' }); }, 2000);
+            }).catch(function () {});
+          }
+        },
+      }, s.sttCopyHint || 'Скопировать')
+    ) : null
+  );
+}
+
+module.exports = { renderSttSettingsSection: renderSttSettingsSection };

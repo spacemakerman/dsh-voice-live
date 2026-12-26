@@ -1,0 +1,10 @@
+{
+  "name": "dsh-voice-live-orchestrator",
+  "description": "dsh-voice-live host orchestrator: modular Cordis plugin bundled to plugin.cjs",
+  "version": "1.0.0-alpha.1",
+  "private": true,
+  "main": "plugin.cjs",
+  "engines": {
+    "node": ">=22"
+  }
+}
