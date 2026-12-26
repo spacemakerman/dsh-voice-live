@@ -1,5 +1,11 @@
 # <img src="./icon.svg" alt="dsh-voice-live logo" width="32" height="32" valign="middle" /> dsh-voice-live
 
+[![CI](https://github.com/spacemakerman/dsh-voice-live/actions/workflows/test.yml/badge.svg)](https://github.com/spacemakerman/dsh-voice-live/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/spacemakerman/dsh-voice-live?include_prereleases&label=release)](https://github.com/spacemakerman/dsh-voice-live/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Node >= 22](https://img.shields.io/badge/node-%3E%3D22-339933.svg)](./package.json)
+[![Dependencies: 0](https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg)](./package.json)
+
 Real-time live voice companion and orchestrator plugin for **DeepSeek Harness (DSH)**.
 
 Talk naturally in a continuous live call while staying synced with your working DSH chat: quick conversational turns answer immediately through a fast tool-free lane (`VoiceChat`), real project tasks are acknowledged right away and delegated to the bound agent thread, and completed calls are pinned chronologically in the chat and readable in the Right Sidebar.
