@@ -43,6 +43,9 @@ function renderSttSettingsSection(el, rt, s) {
   }
 
   var installCmd = (sttInfo && sttInfo.installCommand) || 'pip install faster-whisper';
+  var vadEngine = s.vadEngine === 'silero' ? 'silero' : (s.vadEngine === 'off' ? 'off' : 'energy');
+  var sileroVadReady = !(sttInfo && sttInfo.sileroVadInstalled === false);
+  var sileroVadInstallCmd = (sttInfo && sttInfo.sileroVadInstallCommand) || 'pip install silero-vad onnxruntime';
 
   return el('div', { className: 'dvl-acc-body' },
     el('div', { className: 'dvl-model-row' },
@@ -74,6 +77,37 @@ function renderSttSettingsSection(el, rt, s) {
       }, s.sttStatusLoading ? '…' : '↻')
     ),
     backendLabel ? el('div', { className: 'dvl-model-meta' }, backendLabel) : null,
+    el('div', { className: 'dvl-model-row' },
+      el('span', { className: 'dvl-model-label dvl-label-with-help' },
+        'VAD',
+        el('span', { className: 'dvl-help-wrap', tabIndex: 0, 'aria-label': 'Что такое VAD?' },
+          el('sup', { className: 'dvl-help-sup' }, '?'),
+          el('span', { className: 'dvl-help-tip', role: 'tooltip' },
+            'VAD (детектор голосовой активности) определяет начало и конец речи для локального распознавания и перебивания голосом. «Энергетический» реагирует на громкость — лёгкий, для тихой комнаты. «Silero VAD» точнее отличает голос от шума. «Отключено» полностью выключает локальный VAD и автоперебивание голосом (у Gemini Live остаётся облачное определение пауз).'
+          )
+        )
+      ),
+      el('select', {
+        className: 'dvl-model-select',
+        value: vadEngine,
+        onChange: function (e) {
+          var raw = e.target && e.target.value;
+          var val = raw === 'silero' ? 'silero' : (raw === 'off' ? 'off' : 'energy');
+          rt.store.markLocal({ vadEngine: val });
+          rt.catalog.switchVoiceConfig({ vadEngine: val }, val === 'off' ? 'Отключаю детектор речи…' : 'Переключаю детектор речи…');
+        },
+      },
+        el('option', { value: 'energy' }, 'Энергетический (RMS, по умолчанию)'),
+        el('option', { value: 'silero', disabled: statusKnown && !sileroVadReady }, sileroVadReady ? 'Silero VAD (ONNX, точнее в шуме)' : 'Silero VAD (ONNX) · не установлено'),
+        el('option', { value: 'off' }, 'Отключено (без локального VAD)')
+      )
+    ),
+    (vadEngine === 'off') ? el('div', { className: 'dvl-model-meta' },
+      'Локальный VAD и автоперебивание голосом отключены.'
+    ) : null,
+    (vadEngine === 'silero' && statusKnown && !sileroVadReady) ? el('div', { className: 'dvl-model-meta' },
+      'Для Silero VAD: ' + sileroVadInstallCmd
+    ) : null,
     (statusKnown && !fwReady) ? el('div', { className: 'dvl-model-meta', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
       el('span', null, 'Установка: ' + installCmd),
       el('button', {

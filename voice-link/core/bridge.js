@@ -33,7 +33,7 @@ const {
 const { SttSession } = require('../providers/stt/gemini-live.js');
 const { WhisperSttSession, DEFAULT_WHISPER_MODEL } = require('../providers/stt/faster-whisper.js');
 const { AutoSttSession } = require('../providers/stt/auto-failover.js');
-const { TtsUtterance } = require('../providers/tts/registry.js');
+const { TtsUtterance, shutdownEdgeDaemons, shutdownSileroDaemons } = require('../providers/tts/registry.js');
 const { WS_PATH, LEGACY_WS_PATH } = require('../../packages/shared/protocol.js');
 
 const HEARTBEAT_CHECK_MS = 5000;
@@ -372,6 +372,7 @@ class BrowserSession {
           languageCode: langHint,
           whisperModel,
           pythonPath: this.cfg.whisperPython,
+          vadEngine: this.cfg.vadEngine,
         },
       });
     } else if (isAuto) {
@@ -386,6 +387,7 @@ class BrowserSession {
           primaryModelId: 'gemini-transcribe-live-1',
           whisperModel,
           pythonPath: this.cfg.whisperPython,
+          vadEngine: this.cfg.vadEngine,
           audioFormat: this.cfg.sttAudioFormat,
           sampleRate: this.cfg.sttSampleRate,
         },
@@ -438,8 +440,24 @@ class BrowserSession {
           this.sendText({ type: 'tts.start', id: obj.id, text: obj.text });
           this._setState('speaking');
         },
-        onAudio: (b64, done) => {
-          this.sendText({ type: 'tts.audio', id: obj.id, b64, done: !!done });
+        onBackend: (backend, model, fallback) => {
+          this.sendText({ type: 'tts.backend', backend, model, fallback: !!fallback });
+        },
+        onFallback: (from, to, model, message, reason) => {
+          this.sendText({
+            type: 'tts.fallback',
+            from,
+            to,
+            model,
+            message: message || 'Переключаюсь на резервную озвучку…',
+            reason: String(reason || ''),
+          });
+        },
+        onAudio: (b64, done, mime, stream) => {
+          const frame = { type: 'tts.audio', id: obj.id, b64, done: !!done };
+          if (mime && mime !== 'audio/wav') frame.mime = mime;
+          if (stream === true) frame.stream = true;
+          this.sendText(frame);
           if (done) {
             this.ttsActive.delete(obj.id);
             this._setState('idle');
@@ -450,12 +468,14 @@ class BrowserSession {
           this.sendText({ type: 'tts.canceled', id: obj.id });
           this._setState('idle');
         },
-        onError: (code, message) => {
+        onError: (code, message, provider) => {
           this.ttsActive.delete(obj.id);
           // Host FSM/queue trigger (INTEGRATION.md §4.6): TTS failures emit
           // type 'tts.error' carrying the utterance id — one of the three
           // exact-once terminals (tts.audio{done:true} | tts.canceled | tts.error).
-          this.sendText({ type: 'tts.error', id: obj.id, code, message });
+          const frame = { type: 'tts.error', id: obj.id, code, message };
+          if (provider) frame.provider = provider;
+          this.sendText(frame);
           this._setState('idle');
         },
         log: (level, msg) => this.log(level, `[tts:${obj.id}] ${msg}`),
@@ -465,6 +485,9 @@ class BrowserSession {
         modelId: this.cfg.ttsModel,
         cartesiaApiKey: this.cfg.cartesiaApiKey,
         language: this.cfg.language,
+        genderFilter: this.cfg.genderFilter,
+        whisperPython: this.cfg.whisperPython,
+        enableFallback: this.cfg.ttsFallback !== false,
         voiceSettings: this.cfg.voiceSettings,
         maxChars: this.cfg.ttsMaxChars,
       },
@@ -741,6 +764,8 @@ class Bridge {
     this.conns.clear();
     this.connOrder.length = 0;
     this.connByIdx.clear();
+    try { shutdownEdgeDaemons(); } catch (_) { /* ignore */ }
+    try { shutdownSileroDaemons(); } catch (_) { /* ignore */ }
   }
 }
 

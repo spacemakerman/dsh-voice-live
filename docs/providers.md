@@ -14,10 +14,14 @@ Model lists, defaults, supported Gemini voices, voice genders, and retired-model
 
 ## Active TTS providers (`voice-link/providers/tts/`)
 
+Live utterances run through an automatic fallback chain: **`Cartesia → Gemini → Edge TTS → Silero`** (Silero Tail is enabled for `ru` / `auto`). On auth, quota/429/balance, or network failures, the same utterance is re-synthesized by the next provider using a matching language/gender voice, and the UI shows a neutral `.dvl-switch-bar` notice.
+
 | Value of `ttsModel` | Provider | Key | Notes |
 | :--- | :--- | :--- | :--- |
 | `gemini-3.8-flash-lite-tts` (default), `gemini-3.8-flash-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` | `gemini-rest.js` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Free-tier daily quotas vary per model. PCM-only models are auto-wrapped as RIFF/WAV. |
 | `cartesia:sonic-3.6` (recommended), `cartesia:sonic-3.5`, `cartesia:sonic-3` | `cartesia-rest.js` | `CARTESIA_API_KEY` | Retired IDs (`sonic`, `sonic-2`, `sonic-turbo`, `sonic-latest`) auto-migrate to `sonic-3.6`. Live voice catalog fetched via paginated `GET /voices?limit=100` (5 min cache). |
+| `edge:default` | `edge-tts.js` + `edge_tts_bridge.py` | None (optional Python pkg) | Cross-platform free neural TTS fallback (MP3 `audio/mpeg`) via warm daemon. Requires `pip install "edge-tts>=7.3.0"`. Uses an **unofficial** Microsoft Edge endpoint. |
+| `silero:v4_ru` | `silero-tts.js` + `silero_tts_bridge.py` | None (optional Python pkg) | Local offline Russian TTS (WAV 24 kHz) via warm daemon. Requires `pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf`. Downloads **only** from official `models.silero.ai` (supports optional SHA-256 verification via `DSH_SILERO_SHA256_V4_RU`). Standard models are **CC BY-NC 4.0** (non-commercial). |
 
 ElevenLabs is intentionally omitted from the UI until a real adapter is implemented in `voice-link/providers/tts/`.
 

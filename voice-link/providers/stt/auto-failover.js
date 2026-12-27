@@ -13,6 +13,51 @@ const DEFAULT_START_TIMEOUT_MS = 7000;
 const DEFAULT_NET_ERROR_THRESHOLD = 2;
 const MAX_REPLAY_BYTES = 16000 * 2 * 4; // last ~4s of 16 kHz mono s16le
 
+const COOLDOWN_AUTH_MS = 10 * 60 * 1000;
+const COOLDOWN_OVERLOAD_MS = 2 * 60 * 1000;
+const COOLDOWN_TIMEOUT_MS = 60 * 1000;
+const COOLDOWN_NET_MS = 60 * 1000;
+
+const INSTANT_FALLBACK_RE = /\b(1011|429|503|504)\b|high demand|overloaded|resource.?exhausted|quota|rate.?limit|unavailable|try again later|internal error/i;
+
+let geminiCooldownUntil = 0;
+let geminiCooldownReason = '';
+
+function isInstantFallbackError(code, message) {
+  if (code === 'stt_auth' || code === 'stt_proto') return true;
+  return INSTANT_FALLBACK_RE.test(String(message || ''));
+}
+
+function cooldownMsFor(code, message) {
+  if (code === 'stt_auth') return COOLDOWN_AUTH_MS;
+  if (INSTANT_FALLBACK_RE.test(String(message || '')) || code === 'stt_proto') return COOLDOWN_OVERLOAD_MS;
+  return COOLDOWN_NET_MS;
+}
+
+function markGeminiCooldown(ms, reason, nowMs) {
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  const until = now + Math.max(0, ms || COOLDOWN_OVERLOAD_MS);
+  if (until > geminiCooldownUntil) {
+    geminiCooldownUntil = until;
+    geminiCooldownReason = String(reason || 'Gemini temporarily unavailable');
+  }
+}
+
+function getGeminiCooldown(nowMs) {
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  if (geminiCooldownUntil <= now) return null;
+  return {
+    until: geminiCooldownUntil,
+    remainingMs: geminiCooldownUntil - now,
+    reason: geminiCooldownReason,
+  };
+}
+
+function resetGeminiCooldown() {
+  geminiCooldownUntil = 0;
+  geminiCooldownReason = '';
+}
+
 class AutoSttSession {
   constructor({
     apiKey,
@@ -58,13 +103,21 @@ class AutoSttSession {
 
   start() {
     if (this.stopped || this.active) return;
-    this.backend = 'gemini';
-    this._emit('onBackend', 'gemini', this.o.primaryModelId || 'gemini-transcribe-live-1', false);
 
     if (!this.apiKey) {
       this._switchToFallback('Gemini API key missing');
       return;
     }
+
+    // Pre-check: skip connecting to Gemini entirely while it is in overload/error cooldown.
+    const cooldown = this.o.ignoreCooldown ? null : getGeminiCooldown();
+    if (cooldown) {
+      this._switchToFallback(cooldown.reason || 'Gemini temporarily unavailable');
+      return;
+    }
+
+    this.backend = 'gemini';
+    this._emit('onBackend', 'gemini', this.o.primaryModelId || 'gemini-transcribe-live-1', false);
 
     const primary = this.primaryFactory({
       apiKey: this.apiKey,
@@ -75,26 +128,31 @@ class AutoSttSession {
           this._clearStartTimer();
           this.started = true;
           this.netErrorCount = 0;
+          resetGeminiCooldown();
           this._emit('onStarted', { backend: 'gemini', ...(info || {}) });
         },
         onPartial: (text) => {
           if (this.stopped || this.active !== primary) return;
           this.netErrorCount = 0;
+          resetGeminiCooldown();
           this._emit('onPartial', text);
         },
         onCommitted: (text) => {
           if (this.stopped || this.active !== primary) return;
           this.netErrorCount = 0;
+          resetGeminiCooldown();
           this._emit('onCommitted', text);
         },
         onError: (code, message) => {
           if (this.stopped || this.active !== primary) return;
-          if (code === 'stt_auth' || code === 'stt_proto') {
+          if (isInstantFallbackError(code, message)) {
+            markGeminiCooldown(cooldownMsFor(code, message), message || code);
             this._switchToFallback(message || code);
             return;
           }
           this.netErrorCount += 1;
           if (this.netErrorCount >= this.netErrorThreshold) {
+            markGeminiCooldown(COOLDOWN_NET_MS, message || 'Gemini Live connection unstable');
             this._switchToFallback(message || 'Gemini Live connection unstable');
             return;
           }
@@ -115,6 +173,7 @@ class AutoSttSession {
     this.active = primary;
     this.startTimer = setTimeout(() => {
       if (this.stopped || this.active !== primary || this.started) return;
+      markGeminiCooldown(COOLDOWN_TIMEOUT_MS, 'Gemini Live startup timed out');
       this._switchToFallback('Gemini Live startup timed out');
     }, this.startTimeoutMs);
     this.startTimer.unref?.();
@@ -215,4 +274,8 @@ module.exports = {
   AutoSttSession,
   DEFAULT_START_TIMEOUT_MS,
   DEFAULT_NET_ERROR_THRESHOLD,
+  isInstantFallbackError,
+  markGeminiCooldown,
+  getGeminiCooldown,
+  resetGeminiCooldown,
 };

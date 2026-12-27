@@ -118,6 +118,7 @@ function createPlaybackEngine(rt) {
   function finishPlayback(id) {
     var u = play.utts[id];
     if (!u) return;
+    u.canceled = true;
     if (u.audio) {
       if (speakSync.audioEl === u.audio) speakSync.audioEl = null;
       try { u.audio.onended = null; u.audio.onerror = null; } catch (e) {}
@@ -246,14 +247,106 @@ function createPlaybackEngine(rt) {
     });
   }
 
-  function playChunk(id, b64, done) {
+  function maybeFinishStream(id, u) {
+    if (play.utts[id] !== u || u.canceled) return;
+    if (u.streamDone && u.pendingDecode <= 0 && u.pendingSources <= 0) {
+      finishPlayback(id);
+    }
+  }
+
+  function enqueueStreamChunk(id, u, b64) {
+    var ctxP = ensurePlayCtx();
+    if (!ctxP) {
+      if (u.streamDone) cancelPlayback(id);
+      return;
+    }
+    u.pendingDecode += 1;
+    if (!u.decodeChain) u.decodeChain = Promise.resolve();
+    u.decodeChain = u.decodeChain.then(function () {
+      if (play.utts[id] !== u || u.canceled) return null;
+      return ctxP.decodeAudioData(b64ToBytes(b64).buffer.slice(0)).catch(function () { return null; });
+    }).then(function (buf) {
+      u.pendingDecode = Math.max(0, u.pendingDecode - 1);
+      if (play.utts[id] !== u || u.canceled) return;
+      if (!buf) {
+        maybeFinishStream(id, u);
+        return;
+      }
+      var rate = normalizeSpeechRate(rt.store.get().speechRate);
+      var startAt = Math.max(ctxP.currentTime + 0.02, u.nextAt || 0);
+      if (!u.streamStarted) {
+        u.streamStarted = true;
+        speakSync.active = true;
+        speakSync.audioEl = null;
+        speakSync.ctxStart = startAt;
+        speakSync.rawDuration = buf.duration;
+        speakSync.rate = rate;
+        speakSync.duration = buf.duration / rate;
+      } else {
+        speakSync.rawDuration += buf.duration;
+        speakSync.duration = speakSync.rawDuration / rate;
+      }
+      var dest = play.analyser || play.gain || ctxP.destination;
+      var src = ctxP.createBufferSource();
+      src.buffer = buf;
+      if (src.playbackRate) { try { src.playbackRate.value = rate; } catch (e) {} }
+      src.connect(dest);
+      u.pendingSources += 1;
+      src.onended = function () {
+        u.pendingSources = Math.max(0, u.pendingSources - 1);
+        maybeFinishStream(id, u);
+      };
+      src.start(startAt);
+      u.sources.push(src);
+      u.nextAt = startAt + buf.duration / rate;
+      rt.glow.ensureWaveformLoop();
+    });
+  }
+
+  function playChunk(id, b64, done, mime, stream) {
     if (!b64 && !done) return;
     var u = play.utts[id];
     if (!u) {
-      u = play.utts[id] = { chunks: [], sources: [], nextAt: 0, audio: null, audioUrl: null, mediaNode: null };
+      u = play.utts[id] = {
+        chunks: [],
+        sources: [],
+        nextAt: 0,
+        audio: null,
+        audioUrl: null,
+        mediaNode: null,
+        mime: mime || 'audio/wav',
+        streaming: stream === true,
+        streamDone: false,
+        streamStarted: false,
+        pendingDecode: 0,
+        pendingSources: 0,
+        decodeChain: null,
+        canceled: false,
+      };
       play.activeCount++;
       rt.mic.state.suppress = true;
+    } else {
+      if (mime) u.mime = mime;
+      if (stream === true) u.streaming = true;
     }
+
+    if (u.streaming) {
+      if (b64) {
+        u.chunks.push(b64);
+        enqueueStreamChunk(id, u, b64);
+      }
+      if (done) {
+        u.streamDone = true;
+        if (!u.chunks.length) {
+          finishPlayback(id);
+          rt.store.set({ phase: rt.store.get().liveActive ? 'listening' : 'ready', speakingText: '', speakProgress: 0 });
+          return;
+        }
+        maybeFinishStream(id, u);
+      }
+      return;
+    }
+
     if (b64) u.chunks.push(b64);
     if (!done) return;
     if (!u.chunks.length) {
@@ -270,7 +363,7 @@ function createPlaybackEngine(rt) {
     );
     if (canUseHtmlAudio) {
       try {
-        var blob = new Blob([b64ToBytes(u.chunks[0])], { type: 'audio/wav' });
+        var blob = new Blob([b64ToBytes(u.chunks[0])], { type: u.mime || 'audio/wav' });
         var url = URL.createObjectURL(blob);
         var audio = new Audio(url);
         audio.preservesPitch = true;

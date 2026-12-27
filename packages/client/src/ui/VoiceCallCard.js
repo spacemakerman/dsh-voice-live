@@ -1,8 +1,9 @@
 'use strict';
 
 var { parseCallMarkerArgs } = require('../services/calls.js');
+var { getActiveHintStep } = require('../store.js');
 var { rpc } = require('../transport/rpc.js');
-var { formatCallClock, formatCallDurationLabel } = require('../utils/format.js');
+var { formatCallClock, formatCallDurationLabel, formatCallReasonLabel } = require('../utils/format.js');
 
 function createCallCardComponents(React, el, icons, rt) {
   function VoiceCallCommandCard(props) {
@@ -34,7 +35,10 @@ function createCallCardComponents(React, el, icons, rt) {
       });
     }, [callId, !!(cached && cached.status === 'ready'), fallbackOpen]);
 
+    var showSummaryHint = !s.liveActive && getActiveHintStep(s) === 'summary' && !!s.lastCallSummary && s.lastCallSummary.id === callId;
+
     var onOpen = function () {
+      if (typeof rt.markHintSeen === 'function') rt.markHintSeen('summary');
       if (rt.calls.openVoiceSummaryInSidebar(cardSessionId, callId)) return;
       setFallbackOpen(!fallbackOpen);
       if (callId && (!cached || !Array.isArray(cached.entries) || !cached.entries.length)) {
@@ -44,10 +48,12 @@ function createCallCardComponents(React, el, icons, rt) {
       }
     };
 
+    var reason = (cached && cached.reason) || meta.reason || '';
     var metaParts = [];
     if (count) metaParts.push(String(count) + ' репл.');
     if (startedAt && endedAt && endedAt >= startedAt) metaParts.push(formatCallDurationLabel(startedAt, endedAt));
     if (endedAt) metaParts.push(formatCallClock(endedAt));
+    if (reason === 'idle') metaParts.push(formatCallReasonLabel(reason));
 
     return el('div', {
       className: 'dvl-chat-call-card dvl-chat-call-clickable',
@@ -62,14 +68,25 @@ function createCallCardComponents(React, el, icons, rt) {
         el('span', { className: 'dvl-chat-call-title' }, 'Голосовой звонок'),
         metaParts.length ? el('span', { className: 'dvl-chat-call-meta' }, metaParts.join(' · ')) : null,
         el('span', { className: 'dvl-acc-spacer' }),
-        el('button', {
-          type: 'button',
-          className: 'dvl-text-btn dvl-chat-call-open',
-          onClick: function (e) { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); onOpen(); },
-        }, s.sidebarRightReady ? 'Открыть в боковой панели' : (fallbackOpen ? 'Скрыть текст' : 'Показать текст'))
+        el('span', { className: 'dvl-onboard-anchor' },
+          el('button', {
+            type: 'button',
+            className: 'dvl-text-btn dvl-chat-call-open' + (showSummaryHint ? ' dvl-onboard-glow' : ''),
+            onClick: function (e) { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); onOpen(); },
+          }, s.sidebarRightReady ? 'Открыть в боковой панели' : (fallbackOpen ? 'Скрыть текст' : 'Показать текст')),
+          showSummaryHint ? el('span', {
+            className: 'dvl-onboard-tip',
+            role: 'note',
+            onClick: function (e) { if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); if (typeof rt.markHintSeen === 'function') rt.markHintSeen('summary'); },
+          }, el('span', { className: 'dvl-onboard-tip-dot', 'aria-hidden': 'true' }), 'Здесь итог и транскрипт звонка') : null
+        )
       ),
       el('div', { className: 'dvl-chat-call-body' },
-        summaryText ? summaryText : (isPending ? el('span', { className: 'dvl-shimmer' }, 'Готовлю итог разговора…') : 'Сводка голосового звонка')
+        summaryText
+          ? summaryText
+          : (reason === 'idle'
+            ? 'Связь автоматически завершена из-за отсутствия активности.'
+            : (isPending ? el('span', { className: 'dvl-shimmer' }, 'Готовлю итог разговора…') : 'Сводка голосового звонка'))
       ),
       (fallbackOpen && entries.length) ? el('div', { className: 'dvl-hist-list dvl-summary-transcript' },
         entries.map(function (e, i) {

@@ -9,6 +9,7 @@ var {
   isGoodbyePhrase,
   goodbyeReplyText,
   classifyNonSpeech,
+  isNonSpeechText,
   blessYouText,
 } = require('../../../shared/text-utils.js');
 var { readVoice } = require('../config/settings.js');
@@ -54,6 +55,7 @@ function finishPendingGoodbye(state, ctx, delayMs, logger) {
     state.pendingGoodbye = false;
     state.liveMode = false;
     state.listening = false;
+    if (state.idleWatchdog) state.idleWatchdog.stop();
     state.captions.push('status', 'call ended by voice');
     sendBrowserEvent(state, { type: 'call.ended', reason: 'goodbye' });
     finalizeCallSession(state, ctx, 'goodbye', logger);
@@ -61,6 +63,34 @@ function finishPendingGoodbye(state, ctx, delayMs, logger) {
   }
   if (delayMs > 0) ctx.timeout(delayMs).then(finalize, finalize);
   else finalize();
+}
+
+function beginPendingGoodbye(state, ctx, replyText, logger) {
+  if (!state || state.pendingGoodbye) return false;
+  var log = logger || console;
+  var lang = state.voice && state.voice.language;
+  state.listening = false;
+  state.pendingGoodbye = true;
+  state.goodbyeGen = (state.goodbyeGen || 0) + 1;
+  var gbGen = state.goodbyeGen;
+  if (state.idleWatchdog) state.idleWatchdog.stop();
+  if (state.conn && !state.conn.closed) state.tunnel.sendJson({ type: 'listen.stop' });
+  if (state.queue && typeof state.queue.cancelAll === 'function') state.queue.cancelAll();
+  var gbText = isNonEmptyString(replyText) ? replyText.trim() : goodbyeReplyText(lang);
+  recordCallEntry(state, 'assistant', gbText, 'voice');
+  var gbQueued = state.queue && typeof state.queue.push === 'function'
+    ? state.queue.push(gbText, 0, { source: 'chat' })
+    : false;
+  if (!gbQueued) {
+    finishPendingGoodbye(state, ctx, 0, log);
+  } else {
+    ctx.timeout(7000).then(function () {
+      if (state.pendingGoodbye && (state.goodbyeGen || 0) === gbGen) {
+        finishPendingGoodbye(state, ctx, 0, log);
+      }
+    }, function () {});
+  }
+  return true;
 }
 
 function handleControl(state, obj, logger) {
@@ -104,34 +134,22 @@ function peekWsFrame(state, ctx, payload, logger) {
     }
     if (nonSpeech === 'sneeze') {
       state.captions.push('status', 'sneeze detected: ' + obj.text);
-      state.queue.push(blessYouText(lang), 1);
+      state.queue.push(blessYouText(lang), 1, { source: 'system' });
       return;
     }
     state.captions.push('transcript', obj.text);
+    if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
     if (state.liveMode) recordCallEntry(state, 'user', obj.text, 'voice');
     if (state.liveMode && isGoodbyePhrase(obj.text)) {
-      if (state.pendingGoodbye) return;
-      state.listening = false;
-      state.pendingGoodbye = true;
-      state.goodbyeGen = (state.goodbyeGen || 0) + 1;
-      var gbGen = state.goodbyeGen;
-      if (state.conn && !state.conn.closed) state.tunnel.sendJson({ type: 'listen.stop' });
-      state.queue.cancelAll();
-      var gbText = goodbyeReplyText(lang);
-      recordCallEntry(state, 'assistant', gbText, 'voice');
-      var gbQueued = state.queue.push(gbText, 0);
-      if (!gbQueued) {
-        finishPendingGoodbye(state, ctx, 0, log);
-      } else {
-        ctx.timeout(7000).then(function () {
-          if (state.pendingGoodbye && (state.goodbyeGen || 0) === gbGen) {
-            finishPendingGoodbye(state, ctx, 0, log);
-          }
-        }, function () {});
-      }
+      beginPendingGoodbye(state, ctx, goodbyeReplyText(lang), log);
       return;
     }
     if (!state.liveMode) state.listening = false;
+    if (state.liveMode && state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+      state.captions.push('status', 'voice input ignored while working model is unavailable');
+      return;
+    }
+    state.lastUserTurnText = obj.text;
     state.fsm.transition('thinking', 'committed');
     state.router.route(obj.text).catch(function (err) {
       log.error('[dsh-voice-live] router chain failed: ' + String(err && err.message || err));
@@ -139,8 +157,16 @@ function peekWsFrame(state, ctx, payload, logger) {
     return;
   }
   if (type === 'stt.partial') {
+    if (state.liveMode && state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+      state.lastPartial = '';
+      return;
+    }
     state.lastPartial = typeof obj.text === 'string' ? obj.text : '';
+    if (state.liveMode && state.lastPartial.trim() && !isNonSpeechText(state.lastPartial) && state.idleWatchdog) {
+      state.idleWatchdog.touchActivity();
+    }
     if (isTransientSttReset(state.lastError)) state.lastError = '';
+    if (!state.lastPartial && state.queue && typeof state.queue.pump === 'function') state.queue.pump();
     return;
   }
   if (type === 'stt.backend') {
@@ -162,7 +188,11 @@ function peekWsFrame(state, ctx, payload, logger) {
     };
     state.lastError = '';
     state.captions.push('status', fbMsg);
-    if (state.liveMode) state.queue.push(fbMsg, 1);
+    var nowFb = Date.now();
+    if (state.liveMode && (!state.lastSttFallbackAnnouncedAt || (nowFb - state.lastSttFallbackAnnouncedAt) > 5 * 60 * 1000)) {
+      state.lastSttFallbackAnnouncedAt = nowFb;
+      state.queue.push(fbMsg, 1, { source: 'system' });
+    }
     return;
   }
   if (type === 'stt.error') {
@@ -172,11 +202,33 @@ function peekWsFrame(state, ctx, payload, logger) {
     if (obj.code !== 'stt_net') {
       state.listening = false;
       state.liveMode = false;
+      if (state.idleWatchdog) state.idleWatchdog.stop();
     }
     state.fsm.transition(state.conn ? 'ready' : 'disconnected', 'stt-error');
     return;
   }
   if (type === 'tts.start') { state.fsm.transition('speaking', 'tts-start'); return; }
+  if (type === 'tts.backend') {
+    state.ttsBackend = {
+      active: (obj.backend === 'cartesia' || obj.backend === 'edge' || obj.backend === 'silero') ? obj.backend : 'gemini',
+      model: typeof obj.model === 'string' ? obj.model : '',
+      fallback: obj.fallback === true,
+    };
+    return;
+  }
+  if (type === 'tts.fallback') {
+    var ttsFbMsg = isNonEmptyString(obj.message)
+      ? obj.message
+      : 'Переключаюсь на резервную озвучку…';
+    state.ttsBackend = {
+      active: (obj.to === 'cartesia' || obj.to === 'edge' || obj.to === 'silero') ? obj.to : 'gemini',
+      model: typeof obj.model === 'string' ? obj.model : '',
+      fallback: true,
+    };
+    state.lastError = '';
+    state.captions.push('status', ttsFbMsg);
+    return;
+  }
   if (type === 'tts.audio' && obj.done === true && typeof obj.id === 'string') {
     state.queue.finish(obj.id);
     if (state.pendingGoodbye && !state.queue.active) finishPendingGoodbye(state, ctx, 900, log);
@@ -264,8 +316,14 @@ function startHelper(state, ctx, pkgDir, logger) {
     if (isNonEmptyString(state.voice.sttModel) && state.voice.sttModel !== VOICE_DEFAULTS.sttModel) {
       helperEnv[ENV_KEYS.STT_MODEL] = state.voice.sttModel;
     }
+    if (isNonEmptyString(state.voice.vadEngine) && state.voice.vadEngine !== VOICE_DEFAULTS.vadEngine) {
+      helperEnv[ENV_KEYS.VAD_ENGINE] = state.voice.vadEngine;
+    }
     if (isNonEmptyString(state.voice.language)) {
       helperEnv[ENV_KEYS.TTS_LANGUAGE] = state.voice.language;
+    }
+    if (isNonEmptyString(state.voice.ttsGenderFilter) && state.voice.ttsGenderFilter !== VOICE_DEFAULTS.ttsGenderFilter) {
+      helperEnv[ENV_KEYS.TTS_GENDER_FILTER] = state.voice.ttsGenderFilter;
     }
     if (Object.keys(helperEnv).length > 0) spec.env = helperEnv;
 
@@ -363,6 +421,7 @@ module.exports = {
   installedHelperPath: installedHelperPath,
   writeCtrl: writeCtrl,
   closeConn: closeConn,
+  beginPendingGoodbye: beginPendingGoodbye,
   handleControl: handleControl,
   peekWsFrame: peekWsFrame,
   handleTunnelRecord: handleTunnelRecord,

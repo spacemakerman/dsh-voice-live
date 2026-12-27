@@ -26,6 +26,9 @@ function createCatalogService(store) {
         store.set({ switchStatus: '', errorText: message });
         return res;
       }
+      if (res.restarted === false && store.get().switchStatus) {
+        store.set({ switchStatus: '' });
+      }
       return res;
     }, function (err) {
       var message = 'Не удалось применить настройки озвучки: ' + String(err && err.message || err);

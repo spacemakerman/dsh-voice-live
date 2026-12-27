@@ -23,8 +23,9 @@ function releaseThinking(state, id, reason) {
   if (state.agentProgress && (!id || state.agentProgress.sessionId === id)) {
     state.agentProgress = null;
   }
+  var paused = !!(state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause());
   if (state.fsm && state.fsm.phase === 'thinking') {
-    state.fsm.transition((state.listening || state.liveMode) ? 'listening' : (state.conn ? 'ready' : 'disconnected'), reason || 'thinking-done');
+    state.fsm.transition((!paused && (state.listening || state.liveMode)) ? 'listening' : (state.conn ? 'ready' : 'disconnected'), reason || 'thinking-done');
   }
 }
 

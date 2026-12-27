@@ -91,14 +91,22 @@ function buildCallTranscriptText(entries) {
   return lines.join('\n');
 }
 
-function buildCallSummaryFallback(entries) {
+function buildCallSummaryFallback(entries, reason) {
+  var isIdle = reason === 'idle';
   var userLines = [];
   var assistantCount = 0;
   for (var i = 0; i < entries.length; i++) {
     if (entries[i].role === 'user') userLines.push(entries[i].text);
     else assistantCount += 1;
   }
-  var parts = ['Сообщений: ' + entries.length + ' (пользователь: ' + userLines.length + ', ассистент: ' + assistantCount + ').'];
+  var parts = [];
+  if (isIdle) {
+    parts.push('Связь автоматически завершена из-за отсутствия активности.');
+  }
+  if (!userLines.length && isIdle) {
+    return parts[0];
+  }
+  parts.push('Сообщений: ' + entries.length + ' (пользователь: ' + userLines.length + ', ассистент: ' + assistantCount + ').');
   if (userLines.length) {
     var first = userLines[0];
     if (first.length > 120) first = first.slice(0, 120).trim() + '…';
@@ -303,6 +311,71 @@ function encodeCallMarkerArgs(record) {
   });
 }
 
+function isSessionBlank(state, ctx, sess) {
+  if (!sess) return false;
+  var sq = (state && state.svc && state.svc.sessionQuery) || null;
+  if (!sq && ctx && typeof ctx.get === 'function') {
+    try {
+      sq = ctx.get('sessionQuery');
+      if (sq && state && state.svc) state.svc.sessionQuery = sq;
+    } catch (e) { /* ignore */ }
+  }
+  if (sq && typeof sq.getListMetadata === 'function') {
+    try {
+      var meta = sq.getListMetadata(sess);
+      if (meta && typeof meta.blank === 'boolean') return meta.blank === true;
+    } catch (e) { /* fall through */ }
+  }
+  if (Array.isArray(sess.events)) {
+    for (var i = 0; i < sess.events.length; i++) {
+      if (sess.events[i] && sess.events[i].type === 'turn/start') return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function buildVoiceSessionTitle(record) {
+  var prefix = 'Голосовой звонок';
+  var entries = (record && Array.isArray(record.entries)) ? record.entries : [];
+  var firstUser = '';
+  for (var i = 0; i < entries.length; i++) {
+    var e = entries[i];
+    if (e && e.role === 'user' && isNonEmptyString(e.text)) {
+      firstUser = String(e.text).replace(/\s+/g, ' ').trim();
+      break;
+    }
+  }
+  if (!firstUser) return prefix;
+  if (firstUser.length > 38) {
+    var cut = firstUser.slice(0, 38);
+    var sp = cut.lastIndexOf(' ');
+    firstUser = (sp > 16 ? cut.slice(0, sp) : cut).trim() + '…';
+  }
+  return prefix + ' · ' + firstUser;
+}
+
+function ensureVoiceSessionTitle(state, ctx, sess, record, logger) {
+  if (!sess) return false;
+  var titles = (state && state.svc && state.svc.sessionTitle) || null;
+  if (!titles && ctx && typeof ctx.get === 'function') {
+    try {
+      titles = ctx.get('sessionTitle');
+      if (titles && state && state.svc) state.svc.sessionTitle = titles;
+    } catch (e) { /* ignore */ }
+  }
+  if (!titles || typeof titles.rename !== 'function') return false;
+  try {
+    var existing = typeof titles.get === 'function' ? titles.get(sess) : null;
+    if (existing && isNonEmptyString(existing.title)) return false;
+    titles.rename(sess, buildVoiceSessionTitle(record));
+    return true;
+  } catch (err) {
+    (logger || console).log('[dsh-voice-live:call] session title skipped: ' + String(err && err.message || err));
+    return false;
+  }
+}
+
 function appendCallHistoryStart(state, ctx, record, logger) {
   var log = logger || console;
   if (!state || !record || !isNonEmptyString(record.sessionId)) return '';
@@ -312,16 +385,32 @@ function appendCallHistoryStart(state, ctx, record, logger) {
     return '';
   }
   var commandId = 'vcall-' + record.id;
+  var blankSession = isSessionBlank(state, ctx, sess);
+  var openedTurn = false;
   try {
+    // DSH keeps a session blank (hiding command cards and reusing the chat on "New chat")
+    // until a turn/start event exists. DSH v4 requires turn numbers to start at 1 (strictly
+    // lastTurn + 1); agent-loop will continue from turn 2 on the first real user turn.
+    if (blankSession) {
+      sess.append('turn/start', { turn: 1 });
+      openedTurn = true;
+    }
     sess.append('command/run', {
       commandId: commandId,
       name: CALL_COMMAND_NAME,
       args: encodeCallMarkerArgs(record),
       source: { kind: 'user' },
     });
-    log.log('[dsh-voice-live:call] pinned in chat history: ' + record.sessionId + ' (' + commandId + ')');
+    if (openedTurn) {
+      sess.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      ensureVoiceSessionTitle(state, ctx, sess, record, log);
+    }
+    log.log('[dsh-voice-live:call] pinned in chat history: ' + record.sessionId + ' (' + commandId + (openedTurn ? ', materialized blank chat' : '') + ')');
     return commandId;
   } catch (err) {
+    if (openedTurn) {
+      try { sess.append('turn/end', { turn: 0, reason: { kind: 'completed' } }); } catch (_) {}
+    }
     log.error('[dsh-voice-live:call] history command/run failed: ' + String(err && err.message || err));
     return '';
   }
@@ -344,13 +433,14 @@ function appendCallHistoryDone(state, ctx, sessionId, commandId, summaryText, lo
   }
 }
 
-function summarizeCallWithLlm(state, ctx, entries) {
+function summarizeCallWithLlm(state, ctx, entries, reason) {
   var llm = state && state.svc && state.svc.llm;
   var model = currentModel(state && state.svc);
   var transcript = buildCallTranscriptText(entries);
+  var paused = !!(state && state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause());
   if (transcript.length > 10000) transcript = transcript.slice(-10000);
-  if (!llm || !model.provider || typeof llm.stream !== 'function' || !transcript) {
-    return Promise.resolve(buildCallSummaryFallback(entries));
+  if (paused || !llm || !model.provider || typeof llm.stream !== 'function' || !transcript) {
+    return Promise.resolve(buildCallSummaryFallback(entries, reason));
   }
   var persona = buildVoicePersonaInstruction(state);
   var system = persona ? (VOICE_CALL_SUMMARY_SYSTEM + '\n\n' + persona) : VOICE_CALL_SUMMARY_SYSTEM;
@@ -368,15 +458,19 @@ function summarizeCallWithLlm(state, ctx, entries) {
     return collectStream(llm.stream(options));
   }).then(function (raw) {
     var cleaned = isNonEmptyString(raw) ? String(raw).trim() : '';
-    return cleaned || buildCallSummaryFallback(entries);
+    if (!cleaned) return buildCallSummaryFallback(entries, reason);
+    if (reason === 'idle' && !/неактив|отсутств/i.test(cleaned)) {
+      return 'Связь автоматически завершена из-за отсутствия активности. ' + cleaned;
+    }
+    return cleaned;
   }, function () {
-    return buildCallSummaryFallback(entries);
+    return buildCallSummaryFallback(entries, reason);
   });
   var timerP = ctx.timeout(TIMING.CALL_SUMMARY_TIMEOUT_MS).then(function () {
-    return buildCallSummaryFallback(entries);
+    return buildCallSummaryFallback(entries, reason);
   });
   return Promise.race([callP, timerP]).catch(function () {
-    return buildCallSummaryFallback(entries);
+    return buildCallSummaryFallback(entries, reason);
   });
 }
 
@@ -399,16 +493,28 @@ function finalizeCallSession(state, ctx, reason, logger) {
     filePath: '',
     entries: cs.entries.slice(),
   };
+  var hasUserTurn = record.entries.some(function (e) { return e && e.role === 'user'; });
+  var idleOnly = record.reason === 'idle' && !hasUserTurn;
+  if (idleOnly) {
+    record.status = 'ready';
+    record.summary = 'Связь автоматически завершена из-за отсутствия активности.';
+  }
   writeCallMarkdown(record, log);
   state.lastCallSummary = record;
   upsertCallSummary(state, record);
   var markerCmdId = appendCallHistoryStart(state, ctx, record, log);
   state.captions.push('status', 'call transcript saved (' + record.count + ' msgs): ' + (record.fileName || record.id));
   sendBrowserEvent(state, { type: 'call.summary', summary: record });
-  summarizeCallWithLlm(state, ctx, record.entries).then(function (summaryText) {
+  if (idleOnly) {
+    if (markerCmdId) {
+      appendCallHistoryDone(state, ctx, record.sessionId, markerCmdId, record.summary, log);
+    }
+    return record;
+  }
+  summarizeCallWithLlm(state, ctx, record.entries, record.reason).then(function (summaryText) {
     var updated = Object.assign({}, record, {
       status: 'ready',
-      summary: summaryText || buildCallSummaryFallback(record.entries),
+      summary: summaryText || buildCallSummaryFallback(record.entries, record.reason),
     });
     writeCallMarkdown(updated, log);
     if (state.lastCallSummary && state.lastCallSummary.id === updated.id) {
@@ -435,6 +541,8 @@ module.exports = {
   upsertCallSummary: upsertCallSummary,
   loadCallSummariesFromDisk: loadCallSummariesFromDisk,
   buildCallSummaryFallback: buildCallSummaryFallback,
+  buildVoiceSessionTitle: buildVoiceSessionTitle,
+  isSessionBlank: isSessionBlank,
   finalizeCallSession: finalizeCallSession,
 };
     }
@@ -627,6 +735,7 @@ function detectProviders() {
   return {
     gemini: hasAny([REF_KEY_PRIMARY, REF_KEY_FALLBACK]),
     cartesia: hasAny([REF_KEY_CARTESIA]),
+    edge: true,
   };
 }
 
@@ -873,14 +982,229 @@ function releaseThinking(state, id, reason) {
   if (state.agentProgress && (!id || state.agentProgress.sessionId === id)) {
     state.agentProgress = null;
   }
+  var paused = !!(state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause());
   if (state.fsm && state.fsm.phase === 'thinking') {
-    state.fsm.transition((state.listening || state.liveMode) ? 'listening' : (state.conn ? 'ready' : 'disconnected'), reason || 'thinking-done');
+    state.fsm.transition((!paused && (state.listening || state.liveMode)) ? 'listening' : (state.conn ? 'ready' : 'disconnected'), reason || 'thinking-done');
   }
 }
 
 module.exports = {
   Fsm: Fsm,
   releaseThinking: releaseThinking,
+};
+    }
+  },
+  "packages/orchestrator/src/core/idle-watchdog.js": {
+    deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../../../shared/text-utils.js":"packages/shared/text-utils.js","../calls/call-store.js":"packages/orchestrator/src/calls/call-store.js","../tunnel/framing.js":"packages/orchestrator/src/tunnel/framing.js"},
+    fn: function (module, exports, require, __dirname) {
+'use strict';
+
+var { TIMING } = require('../../../shared/defaults.js');
+var { isNonEmptyString, buildVoicePersonaInstruction } = require('../../../shared/text-utils.js');
+var { recordCallEntry, finalizeCallSession } = require('../calls/call-store.js');
+var { sendBrowserEvent } = require('../tunnel/framing.js');
+
+function langBase(state) {
+  var lang = state && state.voice && typeof state.voice.language === 'string'
+    ? state.voice.language.trim().toLowerCase().split('-')[0]
+    : 'ru';
+  return lang || 'ru';
+}
+
+function defaultIdleWarnText(state) {
+  if (langBase(state) === 'en') {
+    return 'Are you still there? If I do not hear from you, I will disconnect in a couple of minutes.';
+  }
+  return 'Вы ещё здесь? Если не будет новых команд, я отключусь через пару минут.';
+}
+
+function defaultIdleDropText(state) {
+  if (langBase(state) === 'en') {
+    return 'Voice call ended automatically due to inactivity.';
+  }
+  return 'Связь автоматически завершена из-за отсутствия активности.';
+}
+
+function buildIdleCheckInPrompt(state) {
+  var lang = langBase(state);
+  var persona = buildVoicePersonaInstruction(state);
+  var base = lang === 'en'
+    ? 'You are a live voice assistant. The user has been silent for 5 minutes. Say ONE short, warm, natural sentence asking if they are still there and letting them know you will disconnect automatically in a couple of minutes if there are no new commands. Plain text only, no markdown, no quotes.'
+    : 'Ты голосовой ассистент в живом звонке. Пользователь молчит уже 5 минут. Скажи ОДНУ короткую, тёплую и естественную фразу: спроси, здесь ли он, и предупреди, что если не будет новых команд, ты отключишься через пару минут. Верни только текст для озвучивания, без JSON, без кавычек и без markdown.';
+  return persona ? (base + ' ' + persona) : base;
+}
+
+function IdleWatchdog(state, ctx, logger, opts) {
+  var o = opts || {};
+  this.state = state;
+  this.ctx = ctx;
+  this.logger = logger || console;
+  this.warnMs = (typeof o.warnMs === 'number' && o.warnMs > 0) ? o.warnMs : TIMING.IDLE_WARN_MS;
+  this.dropMs = (typeof o.dropMs === 'number' && o.dropMs > 0) ? o.dropMs : TIMING.IDLE_DROP_MS;
+  this.tickMs = (typeof o.tickMs === 'number' && o.tickMs > 0) ? o.tickMs : 1000;
+  this.nowFn = typeof o.nowFn === 'function' ? o.nowFn : function () { return Date.now(); };
+  this.setIntervalFn = typeof o.setIntervalFn === 'function' ? o.setIntervalFn : setInterval;
+  this.clearIntervalFn = typeof o.clearIntervalFn === 'function' ? o.clearIntervalFn : clearInterval;
+  this.timer = null;
+  this.active = false;
+  this.lastActivityAt = 0;
+  this.warnedAt = 0;
+  this.warnInFlight = false;
+  this.gen = 0;
+}
+
+IdleWatchdog.prototype._clearTimer = function () {
+  if (this.timer) {
+    try { this.clearIntervalFn(this.timer); } catch (_) { /* ignore */ }
+    this.timer = null;
+  }
+};
+
+IdleWatchdog.prototype.start = function () {
+  var now = this.nowFn();
+  this.gen += 1;
+  this.active = true;
+  this.lastActivityAt = now;
+  this.warnedAt = 0;
+  this.warnInFlight = false;
+  if (this.state) {
+    this.state.idleWarning = null;
+    this.state.lastIdleNotice = '';
+  }
+  this._clearTimer();
+  var self = this;
+  this.timer = this.setIntervalFn(function () {
+    self.tick();
+  }, this.tickMs);
+  if (this.timer && typeof this.timer.unref === 'function') this.timer.unref();
+};
+
+IdleWatchdog.prototype.stop = function () {
+  this.gen += 1;
+  this.active = false;
+  this.lastActivityAt = 0;
+  this.warnedAt = 0;
+  this.warnInFlight = false;
+  this._clearTimer();
+  if (this.state) {
+    this.state.idleWarning = null;
+  }
+};
+
+IdleWatchdog.prototype.touchActivity = function () {
+  if (!this.active) return;
+  this.gen += 1;
+  this.lastActivityAt = this.nowFn();
+  this.warnedAt = 0;
+  this.warnInFlight = false;
+  if (this.state) {
+    this.state.idleWarning = null;
+    if (this.state.lastIdleNotice) this.state.lastIdleNotice = '';
+  }
+};
+
+IdleWatchdog.prototype._deliverWarning = function (text, warnedAt) {
+  var st = this.state;
+  if (!st || !st.liveMode) return;
+  var msg = isNonEmptyString(text) ? text.trim() : defaultIdleWarnText(st);
+  st.idleWarning = { text: msg, warnedAt: warnedAt, dropAt: warnedAt + this.dropMs };
+  st.lastIdleNotice = msg;
+  recordCallEntry(st, 'assistant', msg, 'idle-warn');
+  if (st.captions) st.captions.push('status', msg);
+  this.logger.log('[dsh-voice-live:idle] warning sent: ' + msg);
+  sendBrowserEvent(st, { type: 'call.idle.warning', text: msg, warnedAt: warnedAt, dropInMs: this.dropMs });
+  if (st.queue && typeof st.queue.push === 'function') {
+    st.queue.push(msg, 1, { source: 'system' });
+  }
+};
+
+IdleWatchdog.prototype._triggerWarning = function (now) {
+  var self = this;
+  var st = this.state;
+  this.warnedAt = now;
+  this.warnInFlight = true;
+  var myGen = ++this.gen;
+  var fallback = defaultIdleWarnText(st);
+  var paused = !!(st.pendingTurns && typeof st.pendingTurns.hasActivePause === 'function' && st.pendingTurns.hasActivePause());
+  var canAskAgent = !paused && st.voiceChat && typeof st.voiceChat.idleCheckIn === 'function' && (!st.voice || st.voice.fastChat !== false);
+
+  if (!canAskAgent) {
+    this.warnInFlight = false;
+    this._deliverWarning(fallback, now);
+    return Promise.resolve(fallback);
+  }
+
+  return Promise.resolve().then(function () {
+    return st.voiceChat.idleCheckIn(fallback);
+  }).then(function (reply) {
+    if (!self.active || !st.liveMode || self.gen !== myGen) return '';
+    self.warnInFlight = false;
+    var text = isNonEmptyString(reply) ? reply.trim() : fallback;
+    self._deliverWarning(text, now);
+    return text;
+  }, function () {
+    if (!self.active || !st.liveMode || self.gen !== myGen) return '';
+    self.warnInFlight = false;
+    self._deliverWarning(fallback, now);
+    return fallback;
+  });
+};
+
+IdleWatchdog.prototype._triggerDrop = function () {
+  var st = this.state;
+  this.stop();
+  if (!st || !st.liveMode) return '';
+  var dropText = defaultIdleDropText(st);
+  this.logger.log('[dsh-voice-live:idle] disconnecting call due to inactivity');
+  if (st.voiceChat && typeof st.voiceChat.cancel === 'function') st.voiceChat.cancel('idle-timeout');
+  if (st.pendingTurns && typeof st.pendingTurns.clear === 'function') st.pendingTurns.clear('idle-timeout');
+  st.pendingGoodbye = false;
+  st.goodbyeGen = (st.goodbyeGen || 0) + 1;
+  st.liveMode = false;
+  st.listening = false;
+  st.lastPartial = '';
+  st.lastIdleNotice = dropText;
+  st.idleWarning = null;
+  recordCallEntry(st, 'assistant', dropText, 'idle-drop');
+  if (st.captions) st.captions.push('status', dropText);
+  sendBrowserEvent(st, { type: 'call.ended', reason: 'idle', message: dropText });
+  finalizeCallSession(st, this.ctx, 'idle', this.logger);
+  if (st.conn && !st.conn.closed) {
+    if (st.tunnel && typeof st.tunnel.sendJson === 'function') {
+      st.tunnel.sendJson({ type: 'listen.stop' });
+    }
+    if (st.queue && typeof st.queue.cancelAll === 'function') st.queue.cancelAll();
+    if (st.fsm && typeof st.fsm.transition === 'function') st.fsm.transition('ready', 'idle-timeout');
+  } else if (st.queue) {
+    if (Array.isArray(st.queue.pending)) st.queue.pending.length = 0;
+    st.queue.active = null;
+    if (st.fsm && typeof st.fsm.transition === 'function') st.fsm.transition('disconnected', 'idle-timeout');
+  }
+  return dropText;
+};
+
+IdleWatchdog.prototype.tick = function () {
+  var st = this.state;
+  if (!this.active) return;
+  if (!st || !st.liveMode) {
+    this.stop();
+    return;
+  }
+  var now = this.nowFn();
+  if (!this.warnedAt && now - this.lastActivityAt >= this.warnMs) {
+    this._triggerWarning(now);
+    return;
+  }
+  if (this.warnedAt && now - this.warnedAt >= this.dropMs) {
+    this._triggerDrop();
+  }
+};
+
+module.exports = {
+  defaultIdleWarnText: defaultIdleWarnText,
+  defaultIdleDropText: defaultIdleDropText,
+  buildIdleCheckInPrompt: buildIdleCheckInPrompt,
+  IdleWatchdog: IdleWatchdog,
 };
     }
   },
@@ -1008,10 +1332,23 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
     });
   }
   if (verb === 'interrupt') {
+    var preferredInterruptId = (st.agentProgress && st.agentProgress.sessionId) || st.boundSessionId || st.conversationId;
     if (st.voiceChat) st.voiceChat.cancel('user-interrupt');
-    var t2 = resolveTarget(tm, parsed.threadTitle);
+    if (st.pendingTurns && typeof st.pendingTurns.clear === 'function') st.pendingTurns.clear('user-interrupt');
+    st.chatProgress = null;
+    st.agentProgress = null;
+    if (st.conn && !st.conn.closed && st.queue && typeof st.queue.cancelAll === 'function') {
+      st.queue.cancelAll();
+    }
+    var t2 = null;
+    if (!isNonEmptyString(parsed.threadTitle)) {
+      if (isNonEmptyString(preferredInterruptId) && tm.isLive(preferredInterruptId)) {
+        t2 = { id: preferredInterruptId };
+      }
+    }
+    if (!t2) t2 = resolveTarget(tm, parsed.threadTitle);
     if (!t2) return Promise.resolve({ verb: verb, ok: false, code: 'no_such_thread' });
-    return tm.interrupt(t2.id).then(function (r) { return { verb: verb, ok: r.ok, id: t2.id }; });
+    return tm.interrupt(t2.id, { keepInbox: false }).then(function (r) { return { verb: verb, ok: r.ok, id: t2.id }; });
   }
   if (verb === 'summarize') {
     var t3 = resolveTarget(tm, parsed.threadTitle);
@@ -1043,6 +1380,597 @@ module.exports = {
 };
     }
   },
+  "packages/orchestrator/src/core/pending-turns.js": {
+    deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../../../shared/text-utils.js":"packages/shared/text-utils.js","../utils.js":"packages/orchestrator/src/utils.js"},
+    fn: function (module, exports, require, __dirname) {
+'use strict';
+
+var { TIMING } = require('../../../shared/defaults.js');
+var { isNonEmptyString } = require('../../../shared/text-utils.js');
+var { currentModel } = require('../utils.js');
+
+var DAILY_QUOTA_RE = /per[ _-]?day|daily[ _-]?limit|daily[ _-]?quota|insufficient[ _-]?(?:quota|balance|credit|funds?)|billing|payment[ _-]?required|credits?[ _-]?depleted|exhausted.*day|дневн[а-яё]*\s+лимит|закончил(?:ись|ся)\s+(?:кредит|баланс|квот)/i;
+var RATE_LIMIT_RE = /\b429\b|\b502\b|\b503\b|\b504\b|\b529\b|resource[ _-]?exhausted|rate[ _-]?limit|too many requests|quota|per[ _-]?minute|\brpm\b|\btpm\b|high demand|overloaded|temporarily unavailable|try again later|retry[ _-]?after|limit[ _-]?reached|usage[ _-]?limit|cool(?:ing)?[ _-]?down|throttl|all accounts|no available|fetch failed|econnreset|лимит|подожд|квот|перегруж|недоступ/i;
+var TIMEOUT_RE = /timeout|timed out|etimedout|deadline[ _-]?exceeded|request aborted/i;
+var AUTH_RE = /\b401\b|\b403\b|unauthenticated|invalid[ _-]?api[ _-]?key|permission[ _-]?denied/i;
+
+function errorTextOf(err) {
+  if (!err) return '';
+  if (typeof err === 'string') return err;
+  var parts = [];
+  function pushObj(obj, depth) {
+    if (!obj || depth > 2) return;
+    if (typeof obj === 'string') { parts.push(obj); return; }
+    if (typeof obj !== 'object') return;
+    if (typeof obj.status === 'number' || typeof obj.status === 'string') parts.push(String(obj.status));
+    if (typeof obj.statusCode === 'number' || typeof obj.statusCode === 'string') parts.push(String(obj.statusCode));
+    if (typeof obj.code === 'number' || typeof obj.code === 'string') parts.push(String(obj.code));
+    if (typeof obj.message === 'string') parts.push(obj.message);
+    if (obj.error) pushObj(obj.error, depth + 1);
+    if (obj.cause) pushObj(obj.cause, depth + 1);
+    if (obj.data) pushObj(obj.data, depth + 1);
+    if (obj.response && typeof obj.response === 'object') pushObj(obj.response, depth + 1);
+  }
+  pushObj(err, 0);
+  return parts.join(' ').trim();
+}
+
+function parseRetryAfterMs(err, rawText) {
+  var rawVal = null;
+  if (err && typeof err === 'object') {
+    if (err.retryAfter !== undefined && err.retryAfter !== null) rawVal = err.retryAfter;
+    else if (err.retryAfterMs !== undefined && err.retryAfterMs !== null) {
+      var nMs = Number(err.retryAfterMs);
+      if (isFinite(nMs) && nMs > 0) return Math.min(TIMING.MODEL_RETRY_MAX_DELAY_MS, Math.max(3000, Math.round(nMs)));
+    } else if (err.headers) {
+      if (typeof err.headers.get === 'function') rawVal = err.headers.get('retry-after');
+      else if (err.headers['retry-after'] !== undefined) rawVal = err.headers['retry-after'];
+      else if (err.headers['Retry-After'] !== undefined) rawVal = err.headers['Retry-After'];
+    }
+  }
+  if (rawVal !== null && rawVal !== '') {
+    var sec = Number(rawVal);
+    if (isFinite(sec) && sec > 0) {
+      return Math.min(TIMING.MODEL_RETRY_MAX_DELAY_MS, Math.max(3000, Math.round(sec * 1000)));
+    }
+  }
+  var text = String(rawText || '');
+  var m = text.match(/retry[ _-]?(?:after|in)\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|seconds?|m|min|minutes?)?/i);
+  if (m) {
+    var num = parseFloat(m[1]);
+    var unit = (m[2] || 's').toLowerCase();
+    if (isFinite(num) && num > 0) {
+      var mult = unit.indexOf('ms') === 0 ? 1 : (unit.indexOf('m') === 0 ? 60000 : 1000);
+      return Math.min(TIMING.MODEL_RETRY_MAX_DELAY_MS, Math.max(3000, Math.round(num * mult)));
+    }
+  }
+  return null;
+}
+
+function classifyModelPause(reason, err) {
+  var r = String(reason || '').trim().toLowerCase();
+  var text = errorTextOf(err);
+  var combined = (r + ' ' + text).trim();
+  if (!combined) return null;
+  if (AUTH_RE.test(combined)) return null;
+  if (r === 'empty_reply' || r === 'model_unavailable') return null;
+
+  var retryAfterMs = parseRetryAfterMs(err, combined);
+  if (DAILY_QUOTA_RE.test(combined)) {
+    return { kind: 'quota_daily', retryAfterMs: null, detail: text.slice(0, 220) || 'daily quota reached' };
+  }
+  if (RATE_LIMIT_RE.test(combined)) {
+    return { kind: 'rate_limit', retryAfterMs: retryAfterMs, detail: text.slice(0, 220) || 'rate limited' };
+  }
+  if (r === 'timeout' || TIMEOUT_RE.test(combined)) {
+    return { kind: 'timeout', retryAfterMs: retryAfterMs, detail: text.slice(0, 220) || 'request timed out' };
+  }
+  return null;
+}
+
+function speakerForms(state) {
+  var gender = state && state.voice && state.voice.ttsGenderFilter;
+  var lang = state && state.voice && typeof state.voice.language === 'string'
+    ? state.voice.language.trim().toLowerCase().split('-')[0]
+    : 'ru';
+  if (lang === 'en') {
+    return {
+      lang: 'en',
+      savedRate: function () {
+        return 'The working model hit a temporary limit, so voice input is paused and I am not accepting new voice commands for now. Your last message is saved. You can switch models at the bottom of the chat to continue, or wait while I check quietly in the background.';
+      },
+      savedTimeout: function () {
+        return 'The working model is taking too long, so voice input is paused and I am not accepting new voice commands for now. Your last message is saved. You can switch models at the bottom of the chat to continue, or wait while I check quietly in the background.';
+      },
+      savedModelError: function () {
+        return 'The working model is unavailable, so voice input is paused and I am not accepting new voice commands for now. Your last message is saved. You can switch models at the bottom of the chat to continue, or wait while I check quietly in the background.';
+      },
+      added: 'Added to your saved message.',
+      exhausted: 'The working model reached its daily limit, so voice input is paused. Your message is saved — select another model at the bottom of the chat to continue.',
+      modelUnavailable: 'No working chat model is available, so voice input is paused. Your message is saved — select a model at the bottom of the chat to continue.',
+    };
+  }
+  var male = gender === 'male';
+  return {
+    lang: 'ru',
+    savedRate: function () {
+      return 'Рабочая модель недоступна из-за лимита, поэтому я больше не принимаю голосовые команды. Ваше сообщение сохранено. Можно выбрать другую модель внизу чата, чтобы продолжить, либо просто подождать — я буду тихо проверять текущую модель в фоне.';
+    },
+    savedTimeout: function () {
+      return 'Рабочая модель отвечает слишком долго, поэтому я больше не принимаю голосовые команды. Ваше сообщение сохранено. Можно выбрать другую модель внизу чата, чтобы продолжить, либо просто подождать — я буду тихо проверять текущую модель в фоне.';
+    },
+    savedModelError: function () {
+      return 'Рабочая модель сейчас недоступна, поэтому я больше не принимаю голосовые команды. Ваше сообщение сохранено. Можно выбрать другую модель внизу чата, чтобы продолжить, либо просто подождать — я буду тихо проверять текущую модель в фоне.';
+    },
+    added: (male ? 'Добавил' : 'Добавила') + ' к сохранённому сообщению.',
+    exhausted: 'У рабочей модели закончился дневной лимит, поэтому голосовые команды приостановлены. Сообщение сохранено — выберите другую модель внизу чата, чтобы продолжить.',
+    modelUnavailable: 'Рабочая модель чата не выбрана или недоступна, поэтому голосовые команды приостановлены. Сообщение сохранено — выберите модель внизу чата, чтобы продолжить.',
+  };
+}
+
+function PendingTurns(state, ctx, logger) {
+  this.state = state;
+  this.ctx = ctx;
+  this.logger = logger || console;
+  this.items = [];
+  this.timer = null;
+  this.graceTimer = null;
+  this.seq = 0;
+  this.probeGen = 0;
+  this.graceGen = 0;
+  this.announcedCycle = false;
+  this.announcedPassive = false;
+  this.lastAnnouncedAt = 0;
+  this.activeRetry = false;
+}
+
+PendingTurns.prototype._clearProbeTimer = function () {
+  this.probeGen += 1;
+  if (this.timer) {
+    try { clearTimeout(this.timer); } catch (_) { /* ignore */ }
+    this.timer = null;
+  }
+};
+
+PendingTurns.prototype._clearGraceTimer = function () {
+  this.graceGen += 1;
+  if (this.graceTimer) {
+    try { clearTimeout(this.graceTimer); } catch (_) { /* ignore */ }
+    this.graceTimer = null;
+  }
+};
+
+PendingTurns.prototype._clearTimer = function () {
+  this._clearProbeTimer();
+  this._clearGraceTimer();
+};
+
+PendingTurns.prototype._scheduleProbeTimer = function (delayMs) {
+  this._clearProbeTimer();
+  var self = this;
+  var myGen = this.probeGen;
+  this.timer = setTimeout(function () {
+    if (myGen !== self.probeGen) return;
+    self.timer = null;
+    if (!self.state.liveMode) return;
+    self.probeSilently();
+  }, delayMs);
+  if (this.timer && typeof this.timer.unref === 'function') this.timer.unref();
+};
+
+PendingTurns.prototype._speakPauseNotice = function (kind) {
+  var st = this.state;
+  if (!st || !st.liveMode || !st.queue || typeof st.queue.push !== 'function') return;
+  var forms = speakerForms(st);
+  this.announcedCycle = true;
+  this.lastAnnouncedAt = Date.now();
+  var say = kind === 'timeout'
+    ? forms.savedTimeout()
+    : (kind === 'model_error' ? forms.savedModelError() : forms.savedRate());
+  st.queue.push(say, 1, { source: 'system' });
+};
+
+PendingTurns.prototype._escalateFromGrace = function () {
+  if (!this.items.length) return null;
+  var head = this.items[0];
+  if (head.status !== 'reconnecting') return null;
+  var st = this.state;
+  var now = Date.now();
+  this._clearGraceTimer();
+  head.graceUntil = 0;
+
+  var backoff = TIMING.MODEL_RETRY_BACKOFF_MS || [15000, 30000, 60000, 120000];
+  var delayMs = head.pendingRetryAfterMs || backoff[0];
+  delayMs = Math.min(TIMING.MODEL_RETRY_MAX_DELAY_MS, Math.max(3000, delayMs));
+  var retryAt = now + delayMs;
+  head.status = 'waiting';
+  head.retryAt = retryAt;
+  for (var wi = 1; wi < this.items.length; wi++) {
+    this.items[wi].status = 'waiting';
+    this.items[wi].retryAt = retryAt;
+  }
+
+  var waitSec = Math.max(1, Math.round(delayMs / 1000));
+  st.captions.push('status', 'pending turn waiting ' + waitSec + 's (' + head.kind + ', after reconnect grace)');
+  this.logger.log('[dsh-voice-live:pending] reconnect grace elapsed (' + head.kind + '); waiting ' + waitSec + 's');
+
+  if (!this.announcedCycle && (now - this.lastAnnouncedAt > 5 * 60 * 1000)) {
+    this._speakPauseNotice(head.kind);
+  }
+  this._scheduleProbeTimer(delayMs);
+  return this.snapshot();
+};
+
+PendingTurns.prototype._combinedText = function () {
+  var parts = [];
+  for (var i = 0; i < this.items.length; i++) {
+    if (this.items[i] && isNonEmptyString(this.items[i].text)) parts.push(this.items[i].text);
+  }
+  var joined = parts.join('\n');
+  if (joined.length > TIMING.VOICE_CHAT_MAX_INPUT_CHARS) {
+    return joined.slice(0, TIMING.VOICE_CHAT_MAX_INPUT_CHARS);
+  }
+  return joined;
+};
+
+PendingTurns.prototype._currentModelKey = function () {
+  var m = currentModel(this.state && this.state.svc);
+  if (!m || !m.provider) return '';
+  return String(m.provider) + ':' + String(m.model || '');
+};
+
+PendingTurns.prototype._pauseListening = function () {
+  var st = this.state;
+  if (!st) return;
+  st.listening = false;
+  st.lastPartial = '';
+  if (st.conn && !st.conn.closed && st.tunnel && typeof st.tunnel.sendJson === 'function') {
+    try { st.tunnel.sendJson({ type: 'listen.stop' }); } catch (_) { /* ignore */ }
+  }
+  if (st.fsm && st.fsm.phase === 'listening' && typeof st.fsm.transition === 'function') {
+    st.fsm.transition('ready', 'model-paused');
+  }
+};
+
+PendingTurns.prototype.checkModelSwitch = function () {
+  if (!this.hasActivePause()) return false;
+  var curKey = this._currentModelKey();
+  var head = this.items[0];
+  if (!curKey || !head.modelKey || curKey === head.modelKey) return false;
+  this.logger.log('[dsh-voice-live:pending] chat model switched ' + head.modelKey + ' -> ' + curKey + '; checking new model');
+  head.modelKey = curKey;
+  head.attempts = 0;
+  head.failedProbes = 0;
+  head.graceStartedAt = 0;
+  head.graceUntil = 0;
+  head.pendingRetryAfterMs = null;
+  head.status = 'retrying';
+  head.retryAt = 0;
+  this.announcedCycle = false;
+  this.lastAnnouncedAt = 0;
+  this._clearTimer();
+  this.probeSilently();
+  return true;
+};
+
+PendingTurns.prototype.hasActivePause = function () {
+  if (!this.items.length) return false;
+  var head = this.items[0];
+  return head.status === 'reconnecting' || head.status === 'waiting' || head.status === 'waiting_passive' || head.status === 'exhausted';
+};
+
+PendingTurns.prototype.enqueue = function (text, opts) {
+  var s = isNonEmptyString(text) ? String(text).replace(/\s+/g, ' ').trim() : '';
+  if (!s) return { ok: false };
+  var source = (opts && opts.source) || 'voice';
+  var speakAck = !(opts && opts.silent === true);
+  var existing = this.items.find(function (it) { return it && it.text === s; });
+  if (existing) {
+    return { ok: true, appended: false, item: existing, count: this.items.length };
+  }
+  var item = {
+    id: 'pt-' + (++this.seq),
+    text: s,
+    source: source,
+    createdAt: Date.now(),
+    attempts: 0,
+    status: this.items.length ? this.items[0].status : 'waiting',
+    kind: this.items.length ? this.items[0].kind : 'rate_limit',
+    retryAt: this.items.length ? this.items[0].retryAt : 0,
+    lastError: this.items.length ? this.items[0].lastError : '',
+  };
+  if (this.items.length >= 10) {
+    var last = this.items[this.items.length - 1];
+    last.text = (last.text + '\n' + s).slice(0, TIMING.VOICE_CHAT_MAX_INPUT_CHARS);
+    item = last;
+  } else {
+    this.items.push(item);
+  }
+  if (speakAck && this.state.liveMode && this.state.queue && typeof this.state.queue.push === 'function') {
+    this.state.queue.push(speakerForms(this.state).added, 1, { source: 'system' });
+  }
+  this.state.captions.push('status', 'pending turn queued (' + this.items.length + ')');
+  return { ok: true, appended: true, item: item, count: this.items.length };
+};
+
+PendingTurns.prototype.schedulePause = function (text, info, opts) {
+  var st = this.state;
+  var now = Date.now();
+  var source = (opts && opts.source) || 'voice';
+  var clean = isNonEmptyString(text) ? String(text).replace(/\s+/g, ' ').trim() : '';
+  var pause = info || { kind: 'rate_limit', retryAfterMs: null, detail: '' };
+  var isSilentProbe = !!(opts && opts.silent === true);
+  var graceMs = (opts && typeof opts.graceMs === 'number' && isFinite(opts.graceMs))
+    ? Math.max(0, opts.graceMs)
+    : (TIMING.MODEL_RECONNECT_GRACE_MS || 0);
+  this.activeRetry = false;
+
+  if (!this.items.length && clean) {
+    this.items.push({
+      id: 'pt-' + (++this.seq),
+      text: clean,
+      source: source,
+      createdAt: now,
+      attempts: 0,
+      status: 'waiting',
+      kind: pause.kind,
+      retryAt: 0,
+      graceStartedAt: 0,
+      graceUntil: 0,
+      pendingRetryAfterMs: null,
+      lastError: pause.detail || '',
+      modelKey: this._currentModelKey(),
+    });
+  } else if (!this.items.length) {
+    return null;
+  }
+
+  var head = this.items[0];
+  if (!head.modelKey) head.modelKey = this._currentModelKey();
+  var escalatingFromGrace = head.status === 'reconnecting';
+  this._pauseListening();
+  head.kind = pause.kind;
+  head.lastError = pause.detail || head.lastError || '';
+
+  var forms = speakerForms(st);
+  var hardStop = pause.kind === 'quota_daily' || pause.kind === 'model_unavailable';
+  var waitedTooLong = (now - head.createdAt) >= TIMING.MODEL_RETRY_PASSIVE_MAX_MS;
+  var canSpeakNotice = (!isSilentProbe || escalatingFromGrace) && !this.announcedCycle && (now - this.lastAnnouncedAt > 5 * 60 * 1000);
+
+  if (hardStop || waitedTooLong) {
+    this._clearTimer();
+    head.graceUntil = 0;
+    head.attempts += 1;
+    if (isSilentProbe) {
+      head.failedProbes = (head.failedProbes || 0) + 1;
+      head.lastProbeAt = now;
+    }
+    head.status = 'exhausted';
+    head.retryAt = 0;
+    for (var ei = 1; ei < this.items.length; ei++) {
+      this.items[ei].status = 'exhausted';
+      this.items[ei].retryAt = 0;
+    }
+    st.captions.push('status', 'pending turn exhausted: ' + pause.kind);
+    this.logger.log('[dsh-voice-live:pending] exhausted (' + pause.kind + ') after ' + head.attempts + ' attempt(s)');
+    if (canSpeakNotice && st.liveMode && st.queue && typeof st.queue.push === 'function') {
+      this.announcedCycle = true;
+      this.lastAnnouncedAt = now;
+      var exhaustedSay = pause.kind === 'model_unavailable' ? forms.modelUnavailable : forms.exhausted;
+      st.queue.push(exhaustedSay, 1, { source: 'system' });
+    }
+    return this.snapshot();
+  }
+
+  // Stay silent inside an active 5-second reconnect grace window and keep retrying quietly.
+  if (escalatingFromGrace && head.graceUntil > now) {
+    this._clearProbeTimer();
+    if (pause.retryAfterMs) head.pendingRetryAfterMs = pause.retryAfterMs;
+    var remainingGrace = head.graceUntil - now;
+    if (pause.retryAfterMs && pause.retryAfterMs > remainingGrace) {
+      head.retryAt = head.graceUntil;
+    } else if (remainingGrace >= 1200) {
+      var nextRetryMs = Math.min(TIMING.MODEL_RECONNECT_RETRY_MS || 2000, Math.max(800, remainingGrace - 400));
+      head.retryAt = now + nextRetryMs;
+      this._scheduleProbeTimer(nextRetryMs);
+    } else {
+      head.retryAt = head.graceUntil;
+    }
+    for (var gi = 1; gi < this.items.length; gi++) {
+      this.items[gi].status = 'reconnecting';
+      this.items[gi].retryAt = head.retryAt;
+    }
+    this.logger.log('[dsh-voice-live:pending] reconnect grace retry failed (' + pause.kind + '), ' + Math.max(1, Math.ceil(remainingGrace / 1000)) + 's left');
+    return this.snapshot();
+  }
+
+  // Start a fresh 5-second silent reconnect animation before speaking any unavailability alert.
+  if (!isSilentProbe && !this.announcedCycle && graceMs > 0 && !head.graceStartedAt && !escalatingFromGrace) {
+    this._clearTimer();
+    head.attempts += 1;
+    head.graceStartedAt = now;
+    head.graceUntil = now + graceMs;
+    head.pendingRetryAfterMs = pause.retryAfterMs || null;
+    head.status = 'reconnecting';
+    var skipEarlyProbe = !!(pause.retryAfterMs && pause.retryAfterMs > graceMs);
+    var firstRetryMs = skipEarlyProbe
+      ? graceMs
+      : (pause.retryAfterMs
+        ? Math.min(pause.retryAfterMs, Math.max(400, graceMs - 400))
+        : Math.min(TIMING.MODEL_RECONNECT_RETRY_MS || 2000, Math.max(400, graceMs - 400)));
+    head.retryAt = now + firstRetryMs;
+    for (var ri = 1; ri < this.items.length; ri++) {
+      this.items[ri].status = 'reconnecting';
+      this.items[ri].retryAt = head.retryAt;
+    }
+    var graceSec = Math.max(1, Math.round(graceMs / 1000));
+    st.captions.push('status', 'pending turn reconnecting ' + graceSec + 's (' + pause.kind + ')');
+    this.logger.log('[dsh-voice-live:pending] pause ' + pause.kind + ' (reconnecting silently for ' + graceSec + 's)');
+
+    var selfGrace = this;
+    var myGraceGen = this.graceGen;
+    this.graceTimer = setTimeout(function () {
+      if (myGraceGen !== selfGrace.graceGen) return;
+      selfGrace.graceTimer = null;
+      if (!selfGrace.state.liveMode) return;
+      selfGrace._escalateFromGrace();
+    }, graceMs);
+    if (this.graceTimer && typeof this.graceTimer.unref === 'function') this.graceTimer.unref();
+
+    if (!skipEarlyProbe) {
+      this._scheduleProbeTimer(firstRetryMs);
+    }
+    return this.snapshot();
+  }
+
+  this._clearTimer();
+  head.graceUntil = 0;
+  if (!escalatingFromGrace) head.attempts += 1;
+  if (isSilentProbe && !escalatingFromGrace) {
+    head.failedProbes = (head.failedProbes || 0) + 1;
+    head.lastProbeAt = now;
+  }
+
+  var isPassive = head.attempts > TIMING.MODEL_RETRY_MAX_ATTEMPTS;
+  var backoff = TIMING.MODEL_RETRY_BACKOFF_MS || [15000, 30000, 60000, 120000];
+  var idx = Math.min(backoff.length - 1, Math.max(0, head.attempts - 1));
+  var delayMs = isPassive
+    ? (pause.retryAfterMs || head.pendingRetryAfterMs || TIMING.MODEL_RETRY_PASSIVE_INTERVAL_MS || 120000)
+    : (pause.retryAfterMs || head.pendingRetryAfterMs || backoff[idx]);
+  delayMs = Math.min(TIMING.MODEL_RETRY_MAX_DELAY_MS, Math.max(3000, delayMs));
+  var retryAt = now + delayMs;
+  var nextStatus = isPassive ? 'waiting_passive' : 'waiting';
+  head.status = nextStatus;
+  head.retryAt = retryAt;
+  for (var wi = 1; wi < this.items.length; wi++) {
+    this.items[wi].status = nextStatus;
+    this.items[wi].retryAt = retryAt;
+  }
+
+  var waitSec = Math.max(1, Math.round(delayMs / 1000));
+  if (!isSilentProbe || escalatingFromGrace) {
+    st.captions.push('status', 'pending turn ' + nextStatus + ' ' + waitSec + 's (' + pause.kind + ', attempt ' + head.attempts + ')');
+  }
+  this.logger.log('[dsh-voice-live:pending] pause ' + pause.kind + ' (' + nextStatus + ') next silent check in ' + waitSec + 's (attempt ' + head.attempts + ', failedProbes=' + (head.failedProbes || 0) + ')');
+
+  // Announce ONLY ONCE per pause cycle — never repeat voice alerts on background probes or quick retries.
+  if (canSpeakNotice) {
+    this._speakPauseNotice(pause.kind);
+  }
+
+  this._scheduleProbeTimer(delayMs);
+  return this.snapshot();
+};
+
+PendingTurns.prototype.probeSilently = function () {
+  var st = this.state;
+  if (!this.items.length) return Promise.resolve({ ok: false, code: 'no_pending' });
+  var text = this._combinedText();
+  if (!text) {
+    this.clear('empty');
+    return Promise.resolve({ ok: false, code: 'empty' });
+  }
+  if (st.voiceChat && typeof st.voiceChat.respond === 'function') {
+    return Promise.resolve().then(function () {
+      return st.voiceChat.respond(text, { silent: true });
+    }).catch(function () {
+      return { ok: false, code: 'probe_error' };
+    });
+  }
+  return Promise.resolve({ ok: false, code: 'no_voice_chat' });
+};
+
+PendingTurns.prototype.retryNow = function () {
+  var st = this.state;
+  if (!this.items.length) return Promise.resolve({ ok: false, code: 'no_pending' });
+  if (!st.router || typeof st.router.route !== 'function') return Promise.resolve({ ok: false, code: 'no_router' });
+  this._clearTimer();
+  var text = this._combinedText();
+  if (!text) {
+    this.clear('empty');
+    return Promise.resolve({ ok: false, code: 'empty' });
+  }
+  this.activeRetry = true;
+  for (var i = 0; i < this.items.length; i++) {
+    this.items[i].status = 'retrying';
+    this.items[i].retryAt = 0;
+  }
+  st.lastUserTurnText = text;
+  st.lastPartial = '';
+  st.lastError = '';
+  if (st.fsm && typeof st.fsm.transition === 'function') st.fsm.transition('thinking', 'pending-retry');
+  st.captions.push('status', 'pending turn retrying (' + this.items.length + ')');
+  var self = this;
+  return Promise.resolve().then(function () {
+    return st.router.route(text);
+  }).catch(function (err) {
+    self.logger.error('[dsh-voice-live:pending] retry failed: ' + String(err && err.message || err));
+    return { ok: false, code: 'retry_error' };
+  });
+};
+
+PendingTurns.prototype.markDelivered = function () {
+  if (!this.items.length) return;
+  this._clearTimer();
+  this.items.length = 0;
+  this.announcedCycle = false;
+  this.announcedPassive = false;
+  this.lastAnnouncedAt = 0;
+  this.activeRetry = false;
+  this.state.captions.push('status', 'pending turn delivered');
+};
+
+PendingTurns.prototype.takeText = function () {
+  var text = this._combinedText();
+  this.clear('taken');
+  return text;
+};
+
+PendingTurns.prototype.dismiss = function () {
+  this.clear('dismissed');
+};
+
+PendingTurns.prototype.clear = function (reason) {
+  this._clearTimer();
+  if (this.items.length && reason) {
+    this.state.captions.push('status', 'pending turn cleared (' + reason + ')');
+  }
+  this.items.length = 0;
+  this.announcedCycle = false;
+  this.announcedPassive = false;
+  this.activeRetry = false;
+};
+
+PendingTurns.prototype.snapshot = function () {
+  if (!this.items.length) return null;
+  var head = this.items[0];
+  var combined = this._combinedText();
+  var remainingSec = head.retryAt > 0 ? Math.max(0, Math.ceil((head.retryAt - Date.now()) / 1000)) : 0;
+  return {
+    id: head.id,
+    status: head.status,
+    kind: head.kind,
+    count: this.items.length,
+    preview: combined.length > 140 ? combined.slice(0, 140).trim() + '…' : combined,
+    text: combined,
+    attempts: head.attempts,
+    failedProbes: head.failedProbes || 0,
+    lastProbeAt: head.lastProbeAt || 0,
+    maxAttempts: TIMING.MODEL_RETRY_MAX_ATTEMPTS,
+    graceUntil: head.graceUntil || 0,
+    retryAt: head.retryAt || 0,
+    remainingSec: remainingSec,
+    lastError: head.lastError || '',
+  };
+};
+
+module.exports = {
+  classifyModelPause: classifyModelPause,
+  parseRetryAfterMs: parseRetryAfterMs,
+  PendingTurns: PendingTurns,
+};
+    }
+  },
   "packages/orchestrator/src/core/speak-queue.js": {
     deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../../../shared/text-utils.js":"packages/shared/text-utils.js"},
     fn: function (module, exports, require, __dirname) {
@@ -1051,53 +1979,155 @@ module.exports = {
 var { TIMING } = require('../../../shared/defaults.js');
 var { clampInt, isNonEmptyString } = require('../../../shared/text-utils.js');
 
-function SpeakQueue(state) {
+function taskLeadIn(state) {
+  var lang = (state && state.voice && typeof state.voice.language === 'string')
+    ? state.voice.language.trim().toLowerCase().split('-')[0]
+    : 'ru';
+  if (lang === 'en') return 'By the way, the task is finished — here is the summary. ';
+  return 'Кстати, задача уже выполнена — сейчас расскажу. ';
+}
+
+function normalizeQueueKey(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function SpeakQueue(state, opts) {
   this.state = state;
   this.pending = [];
   this.active = null;
   this.seq = 0;
   this.lastPeerAck = null;
+  this.taskGapMs = (opts && typeof opts.taskGapMs === 'number' && opts.taskGapMs > 0) ? Math.floor(opts.taskGapMs) : 0;
+  this.taskCooldownUntil = 0;
+  this.deferTimer = null;
 }
+
+SpeakQueue.prototype._clearDeferTimer = function () {
+  if (this.deferTimer) {
+    try { clearTimeout(this.deferTimer); } catch (_) { /* ignore */ }
+    this.deferTimer = null;
+  }
+};
+
+SpeakQueue.prototype._schedulePump = function (delayMs) {
+  if (this.deferTimer) return;
+  var self = this;
+  this.deferTimer = setTimeout(function () {
+    self.deferTimer = null;
+    self.pump();
+  }, Math.max(50, Math.round(delayMs || 100)));
+  if (this.deferTimer && typeof this.deferTimer.unref === 'function') this.deferTimer.unref();
+};
 
 SpeakQueue.prototype.count = function () {
   return this.pending.length + (this.active ? 1 : 0);
 };
 
-SpeakQueue.prototype.push = function (text, priority) {
+SpeakQueue.prototype.isUserSpeaking = function () {
+  var st = this.state;
+  return !!(st && typeof st.lastPartial === 'string' && st.lastPartial.trim().length > 0);
+};
+
+SpeakQueue.prototype.isDialogActive = function () {
+  var st = this.state;
+  if (this.active && (this.active.source === 'chat' || this.active.source === 'ack')) return true;
+  if (st && st.voiceChat && st.voiceChat.pending) return true;
+  if (this.isUserSpeaking()) return true;
+  return false;
+};
+
+SpeakQueue.prototype.hasDuplicateTask = function (taskId, text) {
+  var key = normalizeQueueKey(text);
+  if (!key) return false;
+  function matches(entry) {
+    if (!entry || entry.source !== 'task') return false;
+    if (taskId && entry.taskId && entry.taskId !== taskId) return false;
+    return normalizeQueueKey(entry.rawText || entry.text) === key;
+  }
+  if (matches(this.active)) return true;
+  for (var i = 0; i < this.pending.length; i++) {
+    if (matches(this.pending[i])) return true;
+  }
+  return false;
+};
+
+SpeakQueue.prototype.push = function (text, priority, meta) {
   var st = this.state;
   if (!isNonEmptyString(text)) return false;
   var p = clampInt(priority, 0, 3, 1);
+  var info = (meta && typeof meta === 'object') ? meta : {};
+  var source = (info.source === 'chat' || info.source === 'ack' || info.source === 'task' || info.source === 'system')
+    ? info.source
+    : (p === 0 ? 'chat' : (p >= 2 ? 'system' : 'system'));
+  var taskId = typeof info.taskId === 'string' ? info.taskId : '';
+
+  if (source === 'task' && this.hasDuplicateTask(taskId, text)) {
+    st.captions.push('status', 'duplicate task summary suppressed');
+    return false;
+  }
+
   st.captions.push('tts', text);
   if (!st.voice.enabled) return false;
   if (st.muted) return false;
-  if (p >= 2 && this.count() > TIMING.SPEAK_CAP) {
+  if (source === 'system' && p >= 2 && this.count() > TIMING.SPEAK_CAP) {
     st.captions.push('status', 'announcement dropped (queue full)');
     return false;
   }
   if (this.count() >= TIMING.QUEUE_ABS_CAP) return false;
+
   var now = Date.now();
-  if (this.active && p < this.active.priority) {
+  var deferred = source === 'task' && (this.isDialogActive() || this.pending.some(function (e) {
+    return e && (e.source === 'chat' || e.source === 'ack');
+  }));
+
+  // Never interrupt an active conversational reply (chat/ack) with a task or system announcement.
+  var activeIsDialog = this.active && (this.active.source === 'chat' || this.active.source === 'ack');
+  var canPreempt = this.active && p < this.active.priority && !(activeIsDialog && (source === 'task' || source === 'system'));
+  if (canPreempt) {
     st.tunnel.sendJson({ type: 'tts.cancel', id: this.active.id });
     this.active = null;
-    this.pending.unshift({ id: this.mint(), text: text, priority: p, ts: now });
+    this.pending.unshift({
+      id: this.mint(),
+      text: text,
+      rawText: text,
+      priority: p,
+      source: source,
+      taskId: taskId,
+      deferred: false,
+      ts: now,
+    });
     this.pump();
     return true;
   }
-  if (this.active && this.active.priority === p && now - this.active.ts < TIMING.COALESCE_WINDOW_MS) {
-    this.active.text = text;
-    this.active.ts = now;
-    return true;
-  }
-  if (this.pending.length && this.pending[0].priority === p && now - this.pending[0].ts < TIMING.COALESCE_WINDOW_MS) {
+
+  // Only coalesce repeated low-priority system announcements inside the queue; never overwrite active speech.
+  if (
+    source === 'system' &&
+    this.pending.length &&
+    this.pending[0].source === 'system' &&
+    this.pending[0].priority === p &&
+    now - this.pending[0].ts < TIMING.COALESCE_WINDOW_MS
+  ) {
     this.pending[0].text = text;
+    this.pending[0].rawText = text;
     this.pending[0].ts = now;
     this.pump();
     return true;
   }
-  var entry = { id: this.mint(), text: text, priority: p, ts: now };
+
+  var entry = {
+    id: this.mint(),
+    text: text,
+    rawText: text,
+    priority: p,
+    source: source,
+    taskId: taskId,
+    deferred: deferred,
+    ts: now,
+  };
   var idx = this.pending.length;
   for (var i = 0; i < this.pending.length; i++) {
-    if (this.pending[i].priority >= p) { idx = i; break; }
+    if (this.pending[i].priority > p) { idx = i; break; }
   }
   this.pending.splice(idx, 0, entry);
   this.pump();
@@ -1114,7 +2144,38 @@ SpeakQueue.prototype.pump = function () {
   if (!st.conn || !st.helper.ready) return;
   if (this.active) return;
   if (this.pending.length === 0) return;
-  var entry = this.pending.shift();
+
+  // Hold task/system announcements while VoiceChat is composing, user is speaking, or breathing gap after dialog is active.
+  var nextIdx = 0;
+  var chatThinking = !!(st.voiceChat && st.voiceChat.pending);
+  var userSpeaking = this.isUserSpeaking();
+  var now = Date.now();
+  var inTaskGap = this.taskCooldownUntil > now;
+  if (chatThinking || userSpeaking || inTaskGap) {
+    nextIdx = -1;
+    for (var i = 0; i < this.pending.length; i++) {
+      var cand = this.pending[i];
+      if (!cand) continue;
+      if (cand.source === 'chat' || cand.source === 'ack') {
+        nextIdx = i;
+        break;
+      }
+      if (cand.source === 'task' && (userSpeaking || inTaskGap)) cand.deferred = true;
+    }
+    if (nextIdx < 0) {
+      if (!chatThinking && !userSpeaking && inTaskGap) {
+        this._schedulePump(this.taskCooldownUntil - now);
+      }
+      return;
+    }
+  }
+
+  this._clearDeferTimer();
+  var entry = this.pending.splice(nextIdx, 1)[0];
+  if (entry.source === 'task' && entry.deferred && !/^кстати,|^by the way,/i.test(entry.text.trim())) {
+    entry.text = taskLeadIn(st) + entry.text;
+    entry.deferred = false;
+  }
   this.active = entry;
   st.fsm.transition('speaking', 'queue');
   st.tunnel.sendJson({ type: 'tts.speak', id: entry.id, text: entry.text, priority: entry.priority });
@@ -1122,13 +2183,20 @@ SpeakQueue.prototype.pump = function () {
 
 SpeakQueue.prototype.finish = function (id) {
   if (this.active && this.active.id === id) {
+    var wasDialog = this.active.source === 'chat' || this.active.source === 'ack';
     this.active = null;
-    this.state.fsm.transition((this.state.listening || this.state.liveMode) ? 'listening' : 'ready', 'tts-end');
+    if (wasDialog && this.taskGapMs > 0) {
+      this.taskCooldownUntil = Date.now() + this.taskGapMs;
+    }
+    var paused = !!(this.state.pendingTurns && typeof this.state.pendingTurns.hasActivePause === 'function' && this.state.pendingTurns.hasActivePause());
+    this.state.fsm.transition((!paused && (this.state.listening || this.state.liveMode)) ? 'listening' : 'ready', 'tts-end');
     this.pump();
   }
 };
 
 SpeakQueue.prototype.cancelAll = function () {
+  this._clearDeferTimer();
+  this.taskCooldownUntil = 0;
   this.pending.length = 0;
   if (this.active) {
     var activeId = this.active.id;
@@ -1141,7 +2209,7 @@ module.exports = { SpeakQueue: SpeakQueue };
     }
   },
   "packages/orchestrator/src/core/voice-chat.js": {
-    deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../../../shared/protocol.js":"packages/shared/protocol.js","../../../shared/text-utils.js":"packages/shared/text-utils.js","../utils.js":"packages/orchestrator/src/utils.js","./fsm.js":"packages/orchestrator/src/core/fsm.js","../calls/call-store.js":"packages/orchestrator/src/calls/call-store.js"},
+    deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../../../shared/protocol.js":"packages/shared/protocol.js","../../../shared/text-utils.js":"packages/shared/text-utils.js","../utils.js":"packages/orchestrator/src/utils.js","./fsm.js":"packages/orchestrator/src/core/fsm.js","./pending-turns.js":"packages/orchestrator/src/core/pending-turns.js","../calls/call-store.js":"packages/orchestrator/src/calls/call-store.js"},
     fn: function (module, exports, require, __dirname) {
 'use strict';
 
@@ -1153,11 +2221,13 @@ var {
   sanitizeSpeech,
   needsSpeechSummary,
   compactSpeechFallback,
+  goodbyeReplyText,
   buildVoicePersonaInstruction,
   parseVoiceChatReply,
 } = require('../../../shared/text-utils.js');
 var { currentModel, collectStream, foldSessionContextLines, resolveContextSessionId } = require('../utils.js');
 var { releaseThinking } = require('./fsm.js');
+var { classifyModelPause } = require('./pending-turns.js');
 var { recordCallEntry } = require('../calls/call-store.js');
 
 var VOICE_CHAT_SYSTEM = [
@@ -1169,16 +2239,18 @@ var VOICE_CHAT_SYSTEM = [
   'Ты сам отвечаешь на приветствия, светскую беседу, вопросы о себе, общие вопросы, объяснения и советы. Для этого верни action "answer".',
   'Если пользователь просит выполнить реальную работу в проекте, с файлами или компьютером (создать, изменить, удалить, запустить, проверить, найти, починить, проанализировать проект, сделать отчёт и тому подобное) — верни action "delegate".',
   'В поле ack для delegate — короткое естественное подтверждение от первого лица, например «Хорошо, сейчас займусь этим и скажу, когда будет готово». В поле task — полная формулировка задачи.',
+  'Если пользователь просит остановить, прервать или отменить текущую выполняющуюся задачу («отмени это», «останови работу», «больше не нужно», «хватит делать») — верни action "interrupt" с коротким подтверждением в поле ack, например «Хорошо, останавливаю текущую задачу.».',
+  'Если пользователь спрашивает, что ты сейчас делаешь, на каком шаге работа или как идёт задача — опирайся СТРОГО на блок «Текущее состояние выполнения задачи» (если он передан). Отвечай честно и коротко: какой шаг или инструмент сейчас идёт, либо честно скажи, что сейчас ничего не выполняется и ты в режиме ожидания. Не выдумывай действия, которых нет в блоке.',
   'Если пользователь спрашивает о том, что звучало в текущем голосовом разговоре («какой вопрос я задавал до…», «что ты только что сказала», «повтори», «до анекдота») — опирайся СТРОГО на блок «Недавний разговор для контекста» (это текущий звонок), и НЕ подставляй вопросы из текстового рабочего чата.',
   'Если пользователь явно спрашивает, на чём вы остановились в текстовом чате, что делали раньше, какую задачу ставили или просит напомнить контекст проекта — опирайся на блок «Предыдущая переписка и задачи в текущем чате» (если он передан). Коротко и по-человечески перескажи, на чём остановились (без хэшей коммитов, путей и лишних цифр), и сначала обязательно спроси подтверждение: «Продолжить с этого момента?» (или аналогично). На такой вопрос НЕ запускай задачу, верни action "answer".',
   'Когда пользователь подтверждает продолжение («да», «продолжай», «давай», «сделай» и похожее) после твоего вопроса — тогда верни action "delegate" с понятной полной формулировкой задачи, чтобы продолжить именно с того места.',
   'Если блока истории нет или он пуст — честно и коротко скажи, что предыдущей переписки пока не видно, не выдумывай прошлые задачи.',
   'Факты о голосовом режиме (используй их, если пользователь спросит): при 5 минутах тишины в режиме ожидания я спрашиваю, здесь ли ты, и ещё через 2 минуты (итого 7 минут без активности, когда микрофон не на паузе) автоматически завершаю звонок; при возвращении в чат я могу перечитать прошлую переписку и предложить продолжить; если меняются настройки озвучки или распознавание речи переподключается, звонок восстанавливается автоматически.',
-  'Если пользователь прощается («пока», «до свидания», «прощай», «до встречи», «спокойной ночи», «отключайся») — отвечай коротко и тепло прощанием (например «До связи!»), без встречных вопросов.',
+  'Если пользователь прощается или явно завершает звонок («пока», «ладно, пока», «до свидания», «прощай», «до встречи», «до завтра», «спокойной ночи», «отключайся», «закругляемся», «мне пора, пока», «на сегодня всё») — верни action "goodbye" с короткой тёплой прощальной фразой в поле text (например «До связи!»), без встречных вопросов.',
   'Если в речи пользователя попалось чихание, кашель, вздох или резкий звук без нового вопроса — на чихание коротко скажи «Будьте здоровы!» и продолжай текущую тему, а кашель или случайный шум просто игнорируй, не теряя контекст разговора.',
   'Если не уверен, нужна ли реальная работа, — отвечай сам через answer.',
   'Ответ — строго один JSON-объект, без пояснений и без markdown-обёртки:',
-  '{"action":"answer","text":"..."} или {"action":"delegate","ack":"...","task":"..."}',
+  '{"action":"answer","text":"..."} или {"action":"delegate","ack":"...","task":"..."} или {"action":"interrupt","ack":"..."} или {"action":"goodbye","text":"..."}',
 ].join(' ');
 
 var VOICE_SUMMARY_SYSTEM = [
@@ -1207,6 +2279,7 @@ VoiceChat.prototype.cancel = function (reason) {
   this.pending = null;
   this.state.chatProgress = null;
   if (reason) this.logger.log('[dsh-voice-live:chat] cancelled (' + reason + ')');
+  if (this.state.queue && typeof this.state.queue.pump === 'function') this.state.queue.pump();
 };
 
 VoiceChat.prototype.reset = function (reason) {
@@ -1269,15 +2342,34 @@ VoiceChat.prototype.buildSystem = function (includeSessionContext) {
     base += '\n\nНедавний разговор для контекста (текущий голосовой звонок, главный приоритет для вопросов «до этого / что я спрашивал / повтори»):\n' + lines.join('\n');
   }
   var sid = resolveContextSessionId(this.state);
+  var ap = this.state && this.state.agentProgress;
+  var tm = this.state && this.state.threads;
+  var statusLines = [];
+  if (ap && ap.busy) {
+    var apDetail = ap.text || (ap.tool ? ('Вызываю инструмент: ' + ap.tool) : (ap.step ? ('Шаг ' + ap.step) : 'Выполняется задача'));
+    var elapsed = ap.updatedAt ? Math.max(0, Math.round((Date.now() - ap.updatedAt) / 1000)) : 0;
+    statusLines.push('Активная задача в процессе: ' + apDetail + (ap.step ? (' (шаг ' + ap.step + ')') : '') + (elapsed >= 5 ? (' · обновление ' + elapsed + ' с назад') : '') + '.');
+  } else if (sid && tm && tm.registry && typeof tm.registry.get === 'function') {
+    var regEntry = tm.registry.get(sid);
+    if (regEntry && regEntry.status === 'running') {
+      statusLines.push('Текущая рабочая сессия помечена как выполняющаяся (детали шага пока не поступили).');
+    } else {
+      statusLines.push('Сейчас никакая задача не выполняется — режим ожидания.');
+    }
+  } else {
+    statusLines.push('Сейчас никакая задача не выполняется — режим ожидания.');
+  }
+  base += '\n\nТекущее состояние выполнения задачи:\n' + statusLines.join('\n');
   if (includeSessionContext && this.sessionContext && this.sessionContext.text && (!sid || this.sessionContext.sessionId === sid)) {
     base += '\n\nПредыдущая переписка и задачи в текущем чате (история текстового рабочего чата — используй только для вопросов о прошлых задачах и продолжении работы):\n' + this.sessionContext.text;
   }
   return base;
 };
 
-VoiceChat.prototype.respond = function (transcript) {
+VoiceChat.prototype.respond = function (transcript, opts) {
   var self = this;
   var st = this.state;
+  var silent = !!(opts && opts.silent === true);
   var text = isNonEmptyString(transcript) ? transcript.trim() : '';
   if (!text) return Promise.resolve({ ok: false, code: 'bad_args' });
   if (text.length > TIMING.VOICE_CHAT_MAX_INPUT_CHARS) text = text.slice(0, TIMING.VOICE_CHAT_MAX_INPUT_CHARS);
@@ -1286,16 +2378,25 @@ VoiceChat.prototype.respond = function (transcript) {
   var startedAt = Date.now();
   var model = currentModel(st.svc);
   var llm = st.svc.llm;
-  this.pending = { gen: gen, startedAt: startedAt, text: text.slice(0, 280) };
-  st.chatProgress = { text: 'Формулирую ответ…', startedAt: startedAt };
+  if (!silent) {
+    this.pending = { gen: gen, startedAt: startedAt, text: text.slice(0, 280) };
+    st.chatProgress = { text: 'Формулирую ответ…', startedAt: startedAt };
+  }
 
   if (!llm || !model.provider || typeof llm.stream !== 'function') {
-    this.pending = null;
-    st.chatProgress = null;
+    if (!silent) {
+      this.pending = null;
+      st.chatProgress = null;
+    }
     st.chatDiag = { ts: Date.now(), kind: 'error', reason: 'model_unavailable', latencyMs: Date.now() - startedAt };
-    st.captions.push('error', 'voice-chat: fast model unavailable');
-    var failed = st.queue.push('Извини, не получается быстро ответить. Проверь модель в настройках и попробуй ещё раз.', 0);
-    if (!failed) releaseThinking(st, null, 'voice-chat-unavailable');
+    if (!silent) st.captions.push('error', 'voice-chat: fast model unavailable');
+    if (st.liveMode && st.pendingTurns && typeof st.pendingTurns.schedulePause === 'function') {
+      st.pendingTurns.schedulePause(text, { kind: 'model_unavailable', retryAfterMs: null, detail: 'model_unavailable' }, { source: silent ? 'probe' : 'voice', silent: silent });
+      if (!silent) releaseThinking(st, null, 'voice-chat-unavailable');
+      return Promise.resolve({ ok: false, code: 'model_unavailable', paused: true, pauseKind: 'model_unavailable' });
+    }
+    var failed = st.queue.push('Рабочая модель сейчас недоступна. Сообщение сохранено — выберите модель в настройках и повторите попытку.', 0, { source: 'chat' });
+    if (!failed && !silent) releaseThinking(st, null, 'voice-chat-unavailable');
     return Promise.resolve({ ok: false, code: 'model_unavailable' });
   }
 
@@ -1305,16 +2406,30 @@ VoiceChat.prototype.respond = function (transcript) {
 
   function fail(reason, err) {
     if (gen !== self.seq) return { ok: false, stale: true };
-    self.pending = null;
-    st.chatProgress = null;
+    if (!silent) {
+      self.pending = null;
+      st.chatProgress = null;
+    }
+    var errDetail = err ? String(err && err.message || err).slice(0, 220) : '';
     st.chatDiag = {
-      ts: Date.now(), kind: 'error', reason: reason, latencyMs: Date.now() - startedAt,
+      ts: Date.now(), kind: 'error', reason: reason, detail: errDetail || null, latencyMs: Date.now() - startedAt,
       provider: model.provider, model: model.model || null,
     };
-    self.logger.error('[dsh-voice-live:chat] ' + reason + (err ? ': ' + String(err && err.message || err) : ''));
-    st.captions.push('error', 'voice-chat: ' + reason);
-    var queued = st.queue.push('Извини, не получилось быстро ответить. Попробуй ещё раз.', 0);
-    if (!queued) releaseThinking(st, null, 'voice-chat-failed');
+    if (silent) {
+      self.logger.log('[dsh-voice-live:chat] silent probe failed (' + reason + (errDetail ? ': ' + errDetail : '') + ')');
+    } else {
+      self.logger.error('[dsh-voice-live:chat] ' + reason + (errDetail ? ': ' + errDetail : ''));
+      st.captions.push('error', 'voice-chat: ' + reason + (errDetail ? ' (' + errDetail + ')' : ''));
+    }
+    var pauseInfo = classifyModelPause(reason, err);
+    if (st.liveMode && st.pendingTurns && typeof st.pendingTurns.schedulePause === 'function') {
+      var savedPause = pauseInfo || { kind: 'model_error', retryAfterMs: null, detail: errDetail || reason };
+      st.pendingTurns.schedulePause(text, savedPause, { source: silent ? 'probe' : 'voice', silent: silent });
+      if (!silent) releaseThinking(st, null, 'voice-chat-paused-' + savedPause.kind);
+      return { ok: false, code: reason, paused: true, pauseKind: savedPause.kind };
+    }
+    var queued = st.queue.push('Текущая модель не смогла ответить. Повторите попытку или выберите другую модель в настройках.', 0, { source: 'chat' });
+    if (!queued && !silent) releaseThinking(st, null, 'voice-chat-failed');
     return { ok: false, code: reason };
   }
 
@@ -1343,14 +2458,64 @@ VoiceChat.prototype.respond = function (transcript) {
       if (gen !== self.seq) return { ok: false, stale: true };
       if (res.kind === 'timeout') return fail('timeout');
       if (res.kind !== 'ok') return fail('model_error', res.error);
-      self.pending = null;
-      st.chatProgress = null;
       var parsed = parseVoiceChatReply(res.raw);
       if (!parsed) return fail('invalid_reply');
       var latencyMs = Date.now() - startedAt;
       var speech = '';
+      if (parsed.action === 'goodbye') {
+        var gbLang = st.voice && typeof st.voice.language === 'string' ? st.voice.language : 'ru';
+        speech = sanitizeSpeech(parsed.text) || goodbyeReplyText(gbLang);
+        if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
+        self.pending = null;
+        st.chatProgress = null;
+        self.remember('user', text);
+        self.remember('assistant', speech);
+        st.chatDiag = {
+          ts: Date.now(), kind: 'goodbye', latencyMs: latencyMs,
+          provider: model.provider, model: model.model || null, chars: speech.length,
+        };
+        st.captions.push('status', 'voice-chat: goodbye in ' + latencyMs + 'ms');
+        if (typeof st.beginGoodbye === 'function') {
+          st.beginGoodbye(speech);
+        } else {
+          recordCallEntry(st, 'assistant', speech, 'voice');
+          var gbQueued = st.queue.push(speech, 0, { source: 'chat' });
+          if (!gbQueued) releaseThinking(st, null, 'voice-chat-goodbye-unspoken');
+        }
+        return { ok: true, action: 'goodbye', latencyMs: latencyMs };
+      }
+      if (parsed.action === 'interrupt') {
+        speech = sanitizeSpeech(parsed.ack) || 'Хорошо, останавливаю текущую задачу.';
+        if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
+        self.pending = null;
+        st.chatProgress = null;
+        self.remember('user', text);
+        self.remember('assistant', speech);
+        recordCallEntry(st, 'assistant', speech, 'ack');
+        st.chatDiag = {
+          ts: Date.now(), kind: 'interrupt', latencyMs: latencyMs,
+          provider: model.provider, model: model.model || null, chars: speech.length,
+        };
+        var intTarget = (st.agentProgress && st.agentProgress.sessionId) || st.boundSessionId || st.conversationId;
+        if (intTarget && st.threads && typeof st.threads.interrupt === 'function') {
+          Promise.resolve().then(function () {
+            return st.threads.interrupt(intTarget, { silent: true, keepInbox: false });
+          }).catch(function (err) {
+            self.logger.error('[dsh-voice-live:chat] interrupt failed: ' + String(err && err.message || err));
+          });
+        } else {
+          releaseThinking(st, null, 'voice-chat-interrupt');
+        }
+        st.captions.push('status', 'voice-chat: interrupt in ' + latencyMs + 'ms');
+        var intQueued = st.queue.push(speech, 0, { source: 'ack' });
+        if (!intQueued) releaseThinking(st, null, 'voice-chat-interrupt-unspoken');
+        return { ok: true, action: 'interrupt', latencyMs: latencyMs };
+      }
       if (parsed.action === 'delegate') {
         speech = sanitizeSpeech(parsed.ack);
+        if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
+        self.pending = null;
+        st.chatProgress = null;
         self.remember('user', text);
         self.remember('assistant', speech);
         recordCallEntry(st, 'assistant', speech, 'ack');
@@ -1360,7 +2525,7 @@ VoiceChat.prototype.respond = function (transcript) {
         };
         self.logger.log('[dsh-voice-live:chat] delegate in ' + latencyMs + 'ms');
         st.captions.push('status', 'voice-chat: delegate in ' + latencyMs + 'ms');
-        var ackQueued = st.queue.push(speech, 0);
+        var ackQueued = st.queue.push(speech, 0, { source: 'ack' });
         if (!ackQueued) releaseThinking(st, null, 'voice-chat-ack-unspoken');
         var task = parsed.task;
         Promise.resolve().then(function () {
@@ -1375,6 +2540,9 @@ VoiceChat.prototype.respond = function (transcript) {
       }
       speech = sanitizeSpeech(parsed.text);
       if (!speech) return fail('empty_reply');
+      if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
+      self.pending = null;
+      st.chatProgress = null;
       self.remember('user', text);
       self.remember('assistant', speech);
       recordCallEntry(st, 'assistant', speech, 'voice');
@@ -1384,7 +2552,7 @@ VoiceChat.prototype.respond = function (transcript) {
       };
       self.logger.log('[dsh-voice-live:chat] answer in ' + latencyMs + 'ms');
       st.captions.push('status', 'voice-chat: answer in ' + latencyMs + 'ms');
-      var queued = st.queue.push(speech, 0);
+      var queued = st.queue.push(speech, 0, { source: 'chat' });
       if (!queued) releaseThinking(st, null, 'voice-chat-unspoken');
       return { ok: true, action: 'answer', latencyMs: latencyMs };
     }).catch(function (err) {
@@ -1447,6 +2615,56 @@ VoiceChat.prototype.summarizeForSpeech = function (rawText) {
   });
 };
 
+VoiceChat.prototype.idleCheckIn = function (fallbackText) {
+  var st = this.state;
+  var fallback = isNonEmptyString(fallbackText)
+    ? String(fallbackText).trim()
+    : 'Вы ещё здесь? Если не будет новых команд, я отключусь через пару минут.';
+  var model = currentModel(st.svc);
+  var llm = st.svc.llm;
+  if (!llm || !model.provider || typeof llm.stream !== 'function') {
+    return Promise.resolve(fallback);
+  }
+  var lang = st && st.voice && typeof st.voice.language === 'string'
+    ? st.voice.language.trim().toLowerCase().split('-')[0]
+    : 'ru';
+  var persona = buildVoicePersonaInstruction(st);
+  var system = (lang === 'en'
+    ? 'You are a live voice assistant. The user has been silent for 5 minutes. Say ONE short, warm sentence asking if they are still there and noting that you will disconnect automatically in a couple of minutes if there are no new commands. Plain text only, no quotes, no markdown.'
+    : 'Ты голосовой ассистент в живом звонке. Пользователь молчит уже 5 минут. Скажи ОДНУ короткую, тёплую и естественную фразу: спроси, здесь ли он, и предупреди, что если не будет новых команд, ты отключишься через пару минут. Верни только текст для озвучивания, без JSON, без кавычек и без markdown.');
+  if (persona) system += ' ' + persona;
+  var options = {
+    provider: model.provider,
+    model: model.model,
+    purpose: 'voice-idle-checkin',
+    reasoningEffort: ROUTER_REASONING_EFFORT,
+    messages: [{ role: 'user', content: [{ type: 'text', text: lang === 'en' ? '5 minutes of silence. Give a brief disconnect warning.' : 'Прошло 5 минут тишины. Коротко предупреди об отключении.' }] }],
+    system: system,
+    temperature: 0.4,
+    maxTokens: 120,
+  };
+  var call = Promise.resolve().then(function () {
+    return collectStream(llm.stream(options));
+  }).then(function (raw) {
+    return { kind: 'ok', raw: raw };
+  }, function () {
+    return { kind: 'error' };
+  });
+  var deadline = this.ctx.timeout(5000).then(function () { return { kind: 'timeout' }; });
+  return Promise.race([call, deadline]).then(function (res) {
+    if (!res || res.kind !== 'ok' || !isNonEmptyString(res.raw)) return fallback;
+    var cleaned = String(res.raw)
+      .replace(/^```[\w]*\s*/, '')
+      .replace(/```$/, '')
+      .replace(/^["«„']+|["»“']+$/g, '')
+      .trim();
+    var spoken = sanitizeSpeech(cleaned, 240);
+    return spoken || fallback;
+  }).catch(function () {
+    return fallback;
+  });
+};
+
 module.exports = {
   VOICE_CHAT_SYSTEM: VOICE_CHAT_SYSTEM,
   VOICE_SUMMARY_SYSTEM: VOICE_SUMMARY_SYSTEM,
@@ -1455,13 +2673,14 @@ module.exports = {
     }
   },
   "packages/orchestrator/src/dsh/events.js": {
-    deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../utils.js":"packages/orchestrator/src/utils.js","../core/fsm.js":"packages/orchestrator/src/core/fsm.js","../calls/call-store.js":"packages/orchestrator/src/calls/call-store.js"},
+    deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../utils.js":"packages/orchestrator/src/utils.js","../core/fsm.js":"packages/orchestrator/src/core/fsm.js","../core/pending-turns.js":"packages/orchestrator/src/core/pending-turns.js","../calls/call-store.js":"packages/orchestrator/src/calls/call-store.js"},
     fn: function (module, exports, require, __dirname) {
 'use strict';
 
 var { TIMING } = require('../../../shared/defaults.js');
 var { extractTypedUserMessage, threadName } = require('../utils.js');
 var { releaseThinking } = require('../core/fsm.js');
+var { classifyModelPause } = require('../core/pending-turns.js');
 var { recordCallEntry } = require('../calls/call-store.js');
 
 function registerEvents(state, ctx, logger) {
@@ -1482,6 +2701,9 @@ function registerEvents(state, ctx, logger) {
             releaseThinking(state, id, 'reply-expired');
           } else {
             var spoke = state.threads.speakReply(id);
+            if (spoke && state.pendingTurns && typeof state.pendingTurns.markDelivered === 'function') {
+              state.pendingTurns.markDelivered();
+            }
             if (!spoke && w.claimed) releaseThinking(state, id, 'empty-reply');
           }
         } else if (state.agentProgress && state.agentProgress.sessionId === id) {
@@ -1499,6 +2721,22 @@ function registerEvents(state, ctx, logger) {
       if (!id) return;
       state.threads.announce(id, 'error', 'Задача «' + threadName(state, id) + '» завершилась с ошибкой');
       state.captions.push('error', 'thread error: ' + threadName(state, id));
+      var errObj = payload && (payload.error || payload.reason || payload);
+      var pauseInfo = classifyModelPause('agent_error', errObj);
+      if (pauseInfo && state.liveMode && state.pendingTurns && typeof state.pendingTurns.schedulePause === 'function') {
+        var savedText = state.lastUserTurnText || '';
+        if (!savedText && state.callSession && Array.isArray(state.callSession.entries)) {
+          for (var ei = state.callSession.entries.length - 1; ei >= 0; ei--) {
+            if (state.callSession.entries[ei] && state.callSession.entries[ei].role === 'user') {
+              savedText = state.callSession.entries[ei].text || '';
+              break;
+            }
+          }
+        }
+        if (savedText) {
+          state.pendingTurns.schedulePause(savedText, pauseInfo, { source: 'agent' });
+        }
+      }
       state.replyWatch.delete(id);
       releaseThinking(state, id, 'agent-error');
     } catch (e) { log.error('[dsh-voice-live] agent/error listener: ' + String(e && e.message || e)); }
@@ -1545,19 +2783,55 @@ function registerEvents(state, ctx, logger) {
       if (!w) {
         var activeSid = state.boundSessionId || state.conversationId;
         if (state.liveMode && activeSid && sid === activeSid) {
+          if (event && (event.type === 'tool/call' || event.type === 'step/start' || event.type === 'assistant/message')) {
+            if (event.type === 'tool/call') {
+              var tdata = event.data || {};
+              var tname = typeof tdata.name === 'string' && tdata.name.length ? tdata.name : '';
+              var tstep = typeof tdata.step === 'number' ? tdata.step : (state.agentProgress && state.agentProgress.step || 0);
+              state.agentProgress = {
+                sessionId: sid,
+                step: tstep,
+                tool: tname,
+                text: tname ? ('Вызываю инструмент: ' + tname) : 'Выполняю инструмент…',
+                busy: true,
+                updatedAt: Date.now(),
+              };
+            } else if (event.type === 'step/start') {
+              var sdata = event.data || {};
+              var snum = typeof sdata.step === 'number' ? sdata.step : ((state.agentProgress && state.agentProgress.step || 0) + 1);
+              state.agentProgress = {
+                sessionId: sid,
+                step: snum,
+                tool: '',
+                text: 'Выполняю шаг ' + snum + '…',
+                busy: true,
+                updatedAt: Date.now(),
+              };
+            } else if (event.data && typeof event.data.step === 'number') {
+              state.agentProgress = {
+                sessionId: sid,
+                step: event.data.step,
+                tool: state.agentProgress && state.agentProgress.tool || '',
+                text: 'Размышляю (шаг ' + event.data.step + ')…',
+                busy: true,
+                updatedAt: Date.now(),
+              };
+            }
+          }
           var typed = extractTypedUserMessage(event);
           if (typed) {
             var newW = state.threads.armReply(sid, typed.id || ('typed-' + Date.now()));
             newW.claimed = true;
             newW.texts = [];
             state.conversationId = sid;
+            if (state.idleWatchdog) state.idleWatchdog.touchActivity();
             if (state.voiceChat) state.voiceChat.remember('user', typed.text);
             recordCallEntry(state, 'user', typed.text, 'typed');
             if (!state.queue.active) {
               var ackLang = state.voice && typeof state.voice.language === 'string'
                 ? state.voice.language.trim().toLowerCase().split('-')[0] : 'ru';
               var ack = ackLang === 'en' ? 'Got your message, checking now.' : 'Вижу сообщение, сейчас посмотрю.';
-              state.queue.push(ack, 1);
+              state.queue.push(ack, 1, { source: 'ack' });
             }
           }
         }
@@ -1720,7 +2994,7 @@ module.exports = {
     }
   },
   "packages/orchestrator/src/index.js": {
-    deps: {"./tunnel/framing.js":"packages/orchestrator/src/tunnel/framing.js","./core/fsm.js":"packages/orchestrator/src/core/fsm.js","./core/captions.js":"packages/orchestrator/src/core/captions.js","./core/speak-queue.js":"packages/orchestrator/src/core/speak-queue.js","./core/voice-chat.js":"packages/orchestrator/src/core/voice-chat.js","./core/intent-router.js":"packages/orchestrator/src/core/intent-router.js","./threads/thread-manager.js":"packages/orchestrator/src/threads/thread-manager.js","./config/settings.js":"packages/orchestrator/src/config/settings.js","./calls/call-store.js":"packages/orchestrator/src/calls/call-store.js","./transport/helper-process.js":"packages/orchestrator/src/transport/helper-process.js","./transport/ws-upgrade.js":"packages/orchestrator/src/transport/ws-upgrade.js","./transport/rpc-server.js":"packages/orchestrator/src/transport/rpc-server.js","./dsh/events.js":"packages/orchestrator/src/dsh/events.js","./dsh/tool-command.js":"packages/orchestrator/src/dsh/tool-command.js","./rpc/handlers.js":"packages/orchestrator/src/rpc/handlers.js"},
+    deps: {"./tunnel/framing.js":"packages/orchestrator/src/tunnel/framing.js","./core/fsm.js":"packages/orchestrator/src/core/fsm.js","./core/captions.js":"packages/orchestrator/src/core/captions.js","./core/speak-queue.js":"packages/orchestrator/src/core/speak-queue.js","./core/voice-chat.js":"packages/orchestrator/src/core/voice-chat.js","./core/pending-turns.js":"packages/orchestrator/src/core/pending-turns.js","./core/idle-watchdog.js":"packages/orchestrator/src/core/idle-watchdog.js","./core/intent-router.js":"packages/orchestrator/src/core/intent-router.js","./threads/thread-manager.js":"packages/orchestrator/src/threads/thread-manager.js","./config/settings.js":"packages/orchestrator/src/config/settings.js","./calls/call-store.js":"packages/orchestrator/src/calls/call-store.js","./transport/helper-process.js":"packages/orchestrator/src/transport/helper-process.js","./transport/ws-upgrade.js":"packages/orchestrator/src/transport/ws-upgrade.js","./transport/rpc-server.js":"packages/orchestrator/src/transport/rpc-server.js","./dsh/events.js":"packages/orchestrator/src/dsh/events.js","./dsh/tool-command.js":"packages/orchestrator/src/dsh/tool-command.js","./rpc/handlers.js":"packages/orchestrator/src/rpc/handlers.js"},
     fn: function (module, exports, require, __dirname) {
 'use strict';
 
@@ -1729,11 +3003,13 @@ var { Fsm } = require('./core/fsm.js');
 var { Captions } = require('./core/captions.js');
 var { SpeakQueue } = require('./core/speak-queue.js');
 var { VoiceChat } = require('./core/voice-chat.js');
+var { PendingTurns } = require('./core/pending-turns.js');
+var { IdleWatchdog } = require('./core/idle-watchdog.js');
 var { IntentRouter } = require('./core/intent-router.js');
 var { ThreadManager } = require('./threads/thread-manager.js');
 var { loadPersistedVoiceSettings, registerSettings, readVoice } = require('./config/settings.js');
 var { loadCallSummariesFromDisk } = require('./calls/call-store.js');
-var { startHelper, stopHelper } = require('./transport/helper-process.js');
+var { startHelper, stopHelper, beginPendingGoodbye } = require('./transport/helper-process.js');
 var { registerUpgrade } = require('./transport/ws-upgrade.js');
 var { mountRpcTransports } = require('./transport/rpc-server.js');
 var { registerEvents } = require('./dsh/events.js');
@@ -1771,6 +3047,9 @@ function createInitialState(ctx, logger) {
     liveMode: false,
     lastPartial: '',
     lastError: '',
+    lastIdleNotice: '',
+    idleWarning: null,
+    lastUserTurnText: '',
     boundSessionId: null,
     agentProgress: null,
     chatProgress: null,
@@ -1801,6 +3080,8 @@ function createInitialState(ctx, logger) {
     threads: null,
     router: null,
     voiceChat: null,
+    pendingTurns: null,
+    idleWatchdog: null,
     routeDiag: null,
     tunnel: null,
   };
@@ -1821,11 +3102,14 @@ module.exports = {
     state.voice = readVoice(state);
     state.muted = !state.voice.enabled;
 
-    state.queue = new SpeakQueue(state);
+    state.queue = new SpeakQueue(state, { taskGapMs: 900 });
     state.threads = new ThreadManager(state, ctx);
     state.threads.refresh().catch(function () {});
     state.router = new IntentRouter(state, ctx, logger);
     state.voiceChat = new VoiceChat(state, ctx, logger);
+    state.pendingTurns = new PendingTurns(state, ctx, logger);
+    state.idleWatchdog = new IdleWatchdog(state, ctx, logger);
+    state.beginGoodbye = function (text) { return beginPendingGoodbye(state, ctx, text, logger); };
     loadCallSummariesFromDisk(state);
 
     var handlers = createRpcHandlers(state, ctx, pkgDir, logger);
@@ -1837,7 +3121,10 @@ module.exports = {
 
     ctx.effect(function () {
       startHelper(state, ctx, pkgDir, logger);
-      return function () { stopHelper(state, logger); };
+      return function () {
+        if (state.idleWatchdog) state.idleWatchdog.stop();
+        stopHelper(state, logger);
+      };
     });
 
     logger.log('[dsh-voice-live] orchestrator activated');
@@ -1858,6 +3145,7 @@ var { releaseThinking } = require('../core/fsm.js');
 var {
   voiceCallsDir,
   ensureCallSession,
+  recordCallEntry,
   loadCallSummariesFromDisk,
   finalizeCallSession,
 } = require('../calls/call-store.js');
@@ -1868,6 +3156,9 @@ var { closeConn, stopHelper, applyPowerState } = require('../transport/helper-pr
 
 function snapshotState(state) {
   var v = state.voice || readVoice(state);
+  if (state.pendingTurns && typeof state.pendingTurns.checkModelSwitch === 'function') {
+    state.pendingTurns.checkModelSwitch();
+  }
   return {
     phase: state.fsm.phase,
     muted: state.muted,
@@ -1875,9 +3166,12 @@ function snapshotState(state) {
     liveMode: state.liveMode === true,
     partial: state.lastPartial || '',
     lastError: state.lastError || '',
+    lastIdleNotice: state.lastIdleNotice || '',
+    idleWarning: state.idleWarning || null,
     boundSessionId: state.boundSessionId || null,
     agentProgress: state.agentProgress || null,
     chatProgress: state.chatProgress || null,
+    pendingTurn: (state.pendingTurns && typeof state.pendingTurns.snapshot === 'function') ? state.pendingTurns.snapshot() : null,
     chat: state.chatDiag || null,
     captions: state.captions.recent(50),
     speaking: state.queue.active ? state.queue.active.text : '',
@@ -1889,17 +3183,20 @@ function snapshotState(state) {
       language: v.language || VOICE_DEFAULTS.language,
     },
     sttBackend: state.sttBackend || null,
+    ttsBackend: state.ttsBackend || null,
     filters: {
       gender: v.ttsGenderFilter || VOICE_DEFAULTS.ttsGenderFilter,
     },
     speakerMuted: v.speakerMuted === true,
     bargeInEnabled: v.bargeInEnabled !== false,
+    vadEngine: v.vadEngine === 'silero' ? 'silero' : (v.vadEngine === 'off' ? 'off' : 'energy'),
     lastCallSummary: state.lastCallSummary || null,
     speechRate: (typeof v.speechRate === 'number' && isFinite(v.speechRate)) ? Math.max(0.5, Math.min(2.5, v.speechRate)) : 1,
     providers: detectProviders(),
     threads: state.threads.rows().length,
     enabled: v.enabled,
     mode: v.mode,
+    hotkey: v.hotkey || '',
     router: state.routeDiag,
   };
 }
@@ -1917,16 +3214,30 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       var v = readVoice(state);
       if (!v.enabled) return { ok: false, error: { code: 'disabled', message: 'voice disabled' } };
       if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
+      if (state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+        return { ok: false, error: { code: 'model_paused', message: 'Рабочая модель недоступна — голосовой ввод приостановлен.' } };
+      }
       var msg = { type: 'listen.start', commit: 'vad' };
       if (args && (args.commit === 'manual' || args.commit === 'vad')) msg.commit = args.commit;
       if (args && args.ifNeeded) msg.ifNeeded = true;
       if (args && isNonEmptyString(args.language)) msg.language = args.language;
-      if (args && isNonEmptyString(args.sessionId)) {
-        state.boundSessionId = args.sessionId;
-        state.conversationId = args.sessionId;
+      if (args && typeof args.sessionId === 'string') {
+        var nextBoundSid = args.sessionId.trim();
+        state.boundSessionId = nextBoundSid || null;
+        state.conversationId = nextBoundSid || null;
       }
+      var wasLiveMode = state.liveMode === true;
+      var isResume = !!(args && (args.ifNeeded || args.resume));
       state.liveMode = !(args && args.mode === 'ptt');
-      if (state.liveMode) ensureCallSession(state);
+      if (state.liveMode) {
+        ensureCallSession(state);
+        if (state.idleWatchdog) {
+          if (!wasLiveMode || !state.idleWatchdog.active) state.idleWatchdog.start();
+          else if (!isResume) state.idleWatchdog.touchActivity();
+        }
+      } else if (state.idleWatchdog) {
+        state.idleWatchdog.stop();
+      }
       state.lastError = '';
       state.lastPartial = '';
       state.tunnel.sendJson(msg);
@@ -1938,6 +3249,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.liveMode = false;
       state.listening = false;
       state.lastPartial = '';
+      if (state.idleWatchdog) state.idleWatchdog.stop();
       if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
       state.tunnel.sendJson({ type: 'listen.stop' });
       state.fsm.transition('ready', 'rpc-listen-stop');
@@ -1951,14 +3263,21 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.fsm.transition('ready', 'rpc-listen-pause');
       return { ok: true };
     },
-    'voice.call.stop': function () {
+    'voice.activity.touch': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      return { ok: true };
+    },
+    'voice.call.stop': function (args) {
+      var reason = (args && args.reason === 'idle') ? 'idle' : 'stop';
+      if (state.idleWatchdog) state.idleWatchdog.stop();
       if (state.voiceChat) state.voiceChat.cancel('call-stop');
+      if (state.pendingTurns && typeof state.pendingTurns.clear === 'function') state.pendingTurns.clear('call-stop');
       state.pendingGoodbye = false;
       state.goodbyeGen = (state.goodbyeGen || 0) + 1;
       state.liveMode = false;
       state.listening = false;
       state.lastPartial = '';
-      finalizeCallSession(state, ctx, 'stop', log);
+      finalizeCallSession(state, ctx, reason, log);
       if (state.conn && !state.conn.closed) {
         state.tunnel.sendJson({ type: 'listen.stop' });
         state.queue.cancelAll();
@@ -2016,7 +3335,60 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.lastError = '';
       return { ok: true };
     },
+    'voice.chat.send': function (args) {
+      var raw = args && typeof args.text === 'string' ? args.text : '';
+      var text = raw.replace(/\s+/g, ' ').trim();
+      if (!text) return { ok: false, error: { code: 'bad_args', message: 'text expected' } };
+      if (!state.liveMode) return { ok: false, error: { code: 'no_call', message: 'no active voice call' } };
+      if (state.pendingGoodbye) return { ok: false, error: { code: 'call_ending', message: 'call is ending' } };
+      if (!state.router || typeof state.router.route !== 'function') {
+        return { ok: false, error: { code: 'no_router', message: 'voice router unavailable' } };
+      }
+      if (text.length > TIMING.VOICE_CHAT_MAX_INPUT_CHARS) text = text.slice(0, TIMING.VOICE_CHAT_MAX_INPUT_CHARS);
+      state.lastPartial = '';
+      state.lastError = '';
+      if (state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (state.fsm.phase === 'speaking' && state.conn && !state.conn.closed && state.queue) {
+        state.queue.cancelAll();
+      }
+      state.captions.push('transcript', text);
+      recordCallEntry(state, 'user', text, 'typed');
+      if (state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+        var queuedRes = state.pendingTurns.enqueue(text, { source: 'typed', silent: true });
+        return { ok: true, queued: true, count: queuedRes.count };
+      }
+      state.lastUserTurnText = text;
+      state.fsm.transition('thinking', 'typed-input');
+      Promise.resolve().then(function () {
+        return state.router.route(text);
+      }).catch(function (err) {
+        log.error('[dsh-voice-live] typed route failed: ' + String(err && err.message || err));
+      });
+      return { ok: true };
+    },
+    'voice.pending.retry': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (!state.pendingTurns || typeof state.pendingTurns.retryNow !== 'function') {
+        return { ok: false, error: { code: 'no_pending', message: 'nothing pending' } };
+      }
+      return state.pendingTurns.retryNow().then(function (r) {
+        return r && r.ok === false && r.code === 'no_pending'
+          ? { ok: false, error: { code: 'no_pending', message: 'nothing pending' } }
+          : { ok: true };
+      });
+    },
+    'voice.pending.dismiss': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (state.pendingTurns && typeof state.pendingTurns.dismiss === 'function') state.pendingTurns.dismiss();
+      return { ok: true };
+    },
+    'voice.pending.take': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      var saved = (state.pendingTurns && typeof state.pendingTurns.takeText === 'function') ? state.pendingTurns.takeText() : '';
+      return { ok: true, text: saved };
+    },
     'voice.tts.cancel': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
       if (state.conn && !state.conn.closed) {
         state.queue.cancelAll();
       } else {
@@ -2028,10 +3400,17 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       return { ok: true };
     },
     'voice.agent.cancel': function (args) {
-      if (state.voiceChat) state.voiceChat.cancel('agent-cancel');
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
       var targetId = (args && isNonEmptyString(args.id))
         ? args.id
         : (state.agentProgress && state.agentProgress.sessionId) || state.boundSessionId || state.conversationId;
+      if (state.voiceChat) state.voiceChat.cancel('agent-cancel');
+      if (state.pendingTurns && typeof state.pendingTurns.clear === 'function') state.pendingTurns.clear('agent-cancel');
+      state.chatProgress = null;
+      state.agentProgress = null;
+      if (state.conn && !state.conn.closed && state.queue && typeof state.queue.cancelAll === 'function') {
+        state.queue.cancelAll();
+      }
       if (!isNonEmptyString(targetId)) {
         releaseThinking(state, null, 'agent-cancel');
         return { ok: false, code: 'no_such_thread' };
@@ -2078,10 +3457,13 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       }
       state.lastError = '';
       var prevVoice = readVoice(state);
+      var nextSttModel = hasOwn(args.patch, 'sttModel') ? String(args.patch.sttModel || '') : String(prevVoice.sttModel || '');
+      var usesLocalVad = nextSttModel === 'auto' || nextSttModel.indexOf('faster-whisper:') === 0;
       var needsRestart = (
         (hasOwn(args.patch, 'voiceName') && args.patch.voiceName !== prevVoice.voiceName) ||
         (hasOwn(args.patch, 'ttsModel') && args.patch.ttsModel !== prevVoice.ttsModel) ||
         (hasOwn(args.patch, 'sttModel') && args.patch.sttModel !== prevVoice.sttModel) ||
+        (usesLocalVad && hasOwn(args.patch, 'vadEngine') && args.patch.vadEngine !== prevVoice.vadEngine) ||
         (hasOwn(args.patch, 'language') && args.patch.language !== prevVoice.language)
       );
       if (!state.settingsRegistered || !svc || typeof svc.update !== 'function') {
@@ -2090,9 +3472,12 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
           closeConn(state, 1000, log);
           stopHelper(state, log);
         }
+        if (hasOwn(args.patch, 'ttsModel') && args.patch.ttsModel !== prevVoice.ttsModel) {
+          state.ttsBackend = null;
+        }
         applyPowerState(state, ctx, pkgDir, log);
         savePersistedVoiceSettings(state, log);
-        return Promise.resolve({ ok: true, config: readVoice(state) });
+        return Promise.resolve({ ok: true, config: readVoice(state), restarted: needsRestart });
       }
       return svc.update('voice', args.patch).then(function () {
         state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, args.patch);
@@ -2100,9 +3485,12 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
           closeConn(state, 1000, log);
           stopHelper(state, log);
         }
+        if (hasOwn(args.patch, 'ttsModel') && args.patch.ttsModel !== prevVoice.ttsModel) {
+          state.ttsBackend = null;
+        }
         applyPowerState(state, ctx, pkgDir, log);
         savePersistedVoiceSettings(state, log);
-        return { ok: true, config: readVoice(state) };
+        return { ok: true, config: readVoice(state), restarted: needsRestart };
       }).catch(function (err) {
         return { ok: false, error: { code: 'update_failed', message: String(err && err.message || err) } };
       });
@@ -2197,6 +3585,18 @@ function findWhisperModelInCache(modelName) {
   return false;
 }
 
+function findSileroModelInCache(modelId) {
+  try {
+    var name = String(modelId || 'v4_ru').trim() || 'v4_ru';
+    var dir = (typeof process !== 'undefined' && process.env && process.env.DSH_SILERO_MODELS_DIR)
+      ? String(process.env.DSH_SILERO_MODELS_DIR)
+      : path.join(os.homedir(), '.dsh', 'silero-models');
+    return fs.existsSync(path.join(dir, name + '.pt'));
+  } catch (_) {
+    return false;
+  }
+}
+
 function candidatePythonExecutables() {
   var candidates = [];
   if (typeof process !== 'undefined' && process.env && process.env[ENV_KEYS.WHISPER_PYTHON]) {
@@ -2213,10 +3613,15 @@ function candidatePythonExecutables() {
 function probePythonAsync(execFileFn, py, probeCode) {
   return new Promise(function (resolve) {
     try {
+      var probeEnv = Object.assign({}, process.env, { KMP_DUPLICATE_LIB_OK: 'TRUE' });
+      delete probeEnv.GEMINI_API_KEY;
+      delete probeEnv.GOOGLE_API_KEY;
+      delete probeEnv.CARTESIA_API_KEY;
       execFileFn(py, ['-c', probeCode], {
         encoding: 'utf8',
-        timeout: 5000,
+        timeout: 8000,
         windowsHide: true,
+        env: probeEnv,
       }, function (err, stdout) {
         if (err || !stdout) { resolve(null); return; }
         resolve({ py: py, stdout: String(stdout) });
@@ -2246,18 +3651,34 @@ function detectLocalSttStatus(state, refresh, deps) {
     pythonFound: false,
     python: '',
     fasterWhisperInstalled: false,
+    edgeTtsInstalled: false,
+    sileroInstalled: false,
+    sileroModelInstalled: findSileroModelInCache('v4_ru'),
+    sileroVadInstalled: false,
     cudaAvailable: false,
     models: models,
     installCommand: 'pip install faster-whisper',
+    edgeInstallCommand: 'pip install "edge-tts>=7.3.0"',
+    sileroInstallCommand: 'pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf',
+    sileroVadInstallCommand: 'pip install silero-vad onnxruntime',
   };
   var candidates = (deps && deps.candidates) || candidatePythonExecutables();
   var execFileFn = (deps && deps.execFile) || cp.execFile;
-  var probeCode =
-    'import importlib.util, json; ' +
-    'fw = importlib.util.find_spec("faster_whisper") is not None; ' +
-    'cuda = False; ' +
-    'exec("try:\\n import ctranslate2\\n cuda = bool(ctranslate2.get_supported_compute_types(\'cuda\'))\\nexcept Exception:\\n pass") if fw else None; ' +
-    'print(json.dumps({"fw": fw, "cuda": cuda}))';
+  var probeCode = [
+    'import importlib.util, json',
+    'fw = importlib.util.find_spec("faster_whisper") is not None',
+    'et = importlib.util.find_spec("edge_tts") is not None',
+    'sl = importlib.util.find_spec("torch") is not None',
+    'sv = importlib.util.find_spec("silero_vad") is not None and importlib.util.find_spec("onnxruntime") is not None',
+    'cuda = False',
+    'if fw:',
+    '    try:',
+    '        import ctranslate2',
+    '        cuda = bool(ctranslate2.get_supported_compute_types("cuda"))',
+    '    except Exception:',
+    '        pass',
+    'print(json.dumps({"fw": fw, "et": et, "sl": sl, "sv": sv, "cuda": cuda}))',
+  ].join('\n');
 
   var idx = 0;
   function tryNext() {
@@ -2274,9 +3695,12 @@ function detectLocalSttStatus(state, refresh, deps) {
         try {
           var parsed = JSON.parse(probe.stdout.trim().split('\n').pop());
           result.fasterWhisperInstalled = !!parsed.fw;
+          result.edgeTtsInstalled = !!parsed.et;
+          result.sileroInstalled = !!parsed.sl;
+          result.sileroVadInstalled = !!parsed.sv;
           result.cudaAvailable = !!parsed.cuda;
         } catch (_) { /* ignore */ }
-        if (result.fasterWhisperInstalled) {
+        if (result.fasterWhisperInstalled && result.edgeTtsInstalled && result.sileroInstalled && result.sileroVadInstalled) {
           state.sttStatusCache = { ts: Date.now(), value: result };
           return result;
         }
@@ -2290,6 +3714,7 @@ function detectLocalSttStatus(state, refresh, deps) {
 
 module.exports = {
   findWhisperModelInCache: findWhisperModelInCache,
+  findSileroModelInCache: findSileroModelInCache,
   candidatePythonExecutables: candidatePythonExecutables,
   detectLocalSttStatus: detectLocalSttStatus,
 };
@@ -2505,7 +3930,7 @@ ThreadManager.prototype.speakReply = function (id) {
   if (!text) return false;
   var pending = st.queue.pending;
   for (var j = pending.length - 1; j >= 0; j--) {
-    if (pending[j].priority >= 1 && pending[j].ts >= w.armedAt) pending.splice(j, 1);
+    if (pending[j].source === 'system' && pending[j].priority >= 2 && pending[j].ts >= w.armedAt) pending.splice(j, 1);
   }
   this.lastSpoke.set(id, { status: Date.now(), end: Date.now(), error: Date.now(), goal: Date.now() });
   var prefix = (st.conversationId === id) ? '' : ('По задаче «' + threadName(st, id) + '»: ');
@@ -2515,7 +3940,7 @@ ThreadManager.prototype.speakReply = function (id) {
       st.chatProgress = null;
       var spokenSummary = sanitizeSpeech(summary) || compactSpeechFallback(rawText);
       if (!spokenSummary) { releaseThinking(st, id, 'summary-empty'); return; }
-      var ok = st.queue.push(prefix + spokenSummary, 0);
+      var ok = st.queue.push(prefix + spokenSummary, 1, { source: 'task', taskId: id });
       if (ok) {
         st.voiceChat.remember('assistant', spokenSummary);
         recordCallEntry(st, 'assistant', spokenSummary, 'voice');
@@ -2525,14 +3950,14 @@ ThreadManager.prototype.speakReply = function (id) {
     }, function () {
       st.chatProgress = null;
       var fallback = compactSpeechFallback(rawText);
-      if (!fallback || !st.queue.push(prefix + fallback, 0)) {
+      if (!fallback || !st.queue.push(prefix + fallback, 1, { source: 'task', taskId: id })) {
         releaseThinking(st, id, 'summary-failed');
       }
     });
     return true;
   }
   var spoken = prefix + text;
-  var queued = st.queue.push(spoken, 0);
+  var queued = st.queue.push(spoken, 1, { source: 'task', taskId: id });
   if (queued && st.liveMode && st.voiceChat) st.voiceChat.remember('assistant', text);
   if (queued && st.liveMode) recordCallEntry(st, 'assistant', text, 'voice');
   return queued;
@@ -2620,21 +4045,30 @@ ThreadManager.prototype.message = function (id, text) {
   }
 };
 
-ThreadManager.prototype.interrupt = function (id) {
+ThreadManager.prototype.interrupt = function (id, opts) {
   var st = this.state;
+  var silent = !!(opts && opts.silent === true);
+  var keepInbox = !!(opts && opts.keepInbox === true);
+  var lang = st.voice && typeof st.voice.language === 'string'
+    ? st.voice.language.trim().toLowerCase().split('-')[0]
+    : 'ru';
+  var ack = lang === 'en' ? 'Stopping the current task.' : 'Останавливаю текущую задачу.';
   var agent = liveAgent(st, id);
   if (agent) {
-    try { agent.cancel({ kind: 'user' }, { keepInbox: true }); }
+    try { agent.cancel({ kind: 'user' }, { keepInbox: keepInbox }); }
     catch (err) { return Promise.resolve({ ok: false, code: 'interrupt_failed', message: String(err && err.message || err) }); }
-    this.touch(id, { watching: true });
+    this.touch(id, { status: 'idle', watching: true });
     this.clearReply(id);
-    st.queue.push('Stopping that thread.', 1);
+    releaseThinking(st, id, 'thread-interrupt');
+    if (!silent) st.queue.push(ack, 1, { source: 'ack' });
     return Promise.resolve({ ok: true, id: id });
   }
   var subagents = st.svc.subagents;
   if (subagents) {
     try {
       subagents.interrupt(id, { kind: 'user', parentSessionId: id });
+      releaseThinking(st, id, 'subagent-interrupt');
+      if (!silent) st.queue.push(ack, 1, { source: 'ack' });
       return Promise.resolve({ ok: true, id: id });
     } catch (err) {
       return Promise.resolve({ ok: false, code: 'interrupt_failed', message: String(err && err.message || err) });
@@ -2765,7 +4199,7 @@ ThreadManager.prototype.announce = function (id, kind, text) {
   if (typeof last[kind] === 'number' && now - last[kind] < TIMING.THROTTLE_MS) return false;
   last[kind] = now;
   this.lastSpoke.set(id, last);
-  st.queue.push(text, 2);
+  st.queue.push(text, 2, { source: 'system', taskId: id });
   return true;
 };
 
@@ -2786,6 +4220,11 @@ ThreadManager.prototype.statusSummary = function () {
   if (running) parts.push('выполняется ' + running);
   if (idle) parts.push('в ожидании ' + idle);
   var summary = 'Всего чатов: ' + rows.length + (parts.length ? ' (' + parts.join(', ') + ')' : '') + '.';
+  if (this.state && this.state.agentProgress && this.state.agentProgress.busy) {
+    var ap = this.state.agentProgress;
+    summary = 'Сейчас в работе: ' + (ap.text || (ap.tool ? ('инструмент ' + ap.tool) : 'выполняю задачу')) +
+      (ap.step ? (' (шаг ' + ap.step + ')') : '') + '. ' + summary;
+  }
   if (titled.length) summary += ' Последние: ' + titled.join(', ') + '.';
   return summary.slice(0, 400);
 };
@@ -2807,6 +4246,7 @@ var {
   isGoodbyePhrase,
   goodbyeReplyText,
   classifyNonSpeech,
+  isNonSpeechText,
   blessYouText,
 } = require('../../../shared/text-utils.js');
 var { readVoice } = require('../config/settings.js');
@@ -2852,6 +4292,7 @@ function finishPendingGoodbye(state, ctx, delayMs, logger) {
     state.pendingGoodbye = false;
     state.liveMode = false;
     state.listening = false;
+    if (state.idleWatchdog) state.idleWatchdog.stop();
     state.captions.push('status', 'call ended by voice');
     sendBrowserEvent(state, { type: 'call.ended', reason: 'goodbye' });
     finalizeCallSession(state, ctx, 'goodbye', logger);
@@ -2859,6 +4300,34 @@ function finishPendingGoodbye(state, ctx, delayMs, logger) {
   }
   if (delayMs > 0) ctx.timeout(delayMs).then(finalize, finalize);
   else finalize();
+}
+
+function beginPendingGoodbye(state, ctx, replyText, logger) {
+  if (!state || state.pendingGoodbye) return false;
+  var log = logger || console;
+  var lang = state.voice && state.voice.language;
+  state.listening = false;
+  state.pendingGoodbye = true;
+  state.goodbyeGen = (state.goodbyeGen || 0) + 1;
+  var gbGen = state.goodbyeGen;
+  if (state.idleWatchdog) state.idleWatchdog.stop();
+  if (state.conn && !state.conn.closed) state.tunnel.sendJson({ type: 'listen.stop' });
+  if (state.queue && typeof state.queue.cancelAll === 'function') state.queue.cancelAll();
+  var gbText = isNonEmptyString(replyText) ? replyText.trim() : goodbyeReplyText(lang);
+  recordCallEntry(state, 'assistant', gbText, 'voice');
+  var gbQueued = state.queue && typeof state.queue.push === 'function'
+    ? state.queue.push(gbText, 0, { source: 'chat' })
+    : false;
+  if (!gbQueued) {
+    finishPendingGoodbye(state, ctx, 0, log);
+  } else {
+    ctx.timeout(7000).then(function () {
+      if (state.pendingGoodbye && (state.goodbyeGen || 0) === gbGen) {
+        finishPendingGoodbye(state, ctx, 0, log);
+      }
+    }, function () {});
+  }
+  return true;
 }
 
 function handleControl(state, obj, logger) {
@@ -2902,34 +4371,22 @@ function peekWsFrame(state, ctx, payload, logger) {
     }
     if (nonSpeech === 'sneeze') {
       state.captions.push('status', 'sneeze detected: ' + obj.text);
-      state.queue.push(blessYouText(lang), 1);
+      state.queue.push(blessYouText(lang), 1, { source: 'system' });
       return;
     }
     state.captions.push('transcript', obj.text);
+    if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
     if (state.liveMode) recordCallEntry(state, 'user', obj.text, 'voice');
     if (state.liveMode && isGoodbyePhrase(obj.text)) {
-      if (state.pendingGoodbye) return;
-      state.listening = false;
-      state.pendingGoodbye = true;
-      state.goodbyeGen = (state.goodbyeGen || 0) + 1;
-      var gbGen = state.goodbyeGen;
-      if (state.conn && !state.conn.closed) state.tunnel.sendJson({ type: 'listen.stop' });
-      state.queue.cancelAll();
-      var gbText = goodbyeReplyText(lang);
-      recordCallEntry(state, 'assistant', gbText, 'voice');
-      var gbQueued = state.queue.push(gbText, 0);
-      if (!gbQueued) {
-        finishPendingGoodbye(state, ctx, 0, log);
-      } else {
-        ctx.timeout(7000).then(function () {
-          if (state.pendingGoodbye && (state.goodbyeGen || 0) === gbGen) {
-            finishPendingGoodbye(state, ctx, 0, log);
-          }
-        }, function () {});
-      }
+      beginPendingGoodbye(state, ctx, goodbyeReplyText(lang), log);
       return;
     }
     if (!state.liveMode) state.listening = false;
+    if (state.liveMode && state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+      state.captions.push('status', 'voice input ignored while working model is unavailable');
+      return;
+    }
+    state.lastUserTurnText = obj.text;
     state.fsm.transition('thinking', 'committed');
     state.router.route(obj.text).catch(function (err) {
       log.error('[dsh-voice-live] router chain failed: ' + String(err && err.message || err));
@@ -2937,8 +4394,16 @@ function peekWsFrame(state, ctx, payload, logger) {
     return;
   }
   if (type === 'stt.partial') {
+    if (state.liveMode && state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+      state.lastPartial = '';
+      return;
+    }
     state.lastPartial = typeof obj.text === 'string' ? obj.text : '';
+    if (state.liveMode && state.lastPartial.trim() && !isNonSpeechText(state.lastPartial) && state.idleWatchdog) {
+      state.idleWatchdog.touchActivity();
+    }
     if (isTransientSttReset(state.lastError)) state.lastError = '';
+    if (!state.lastPartial && state.queue && typeof state.queue.pump === 'function') state.queue.pump();
     return;
   }
   if (type === 'stt.backend') {
@@ -2960,7 +4425,11 @@ function peekWsFrame(state, ctx, payload, logger) {
     };
     state.lastError = '';
     state.captions.push('status', fbMsg);
-    if (state.liveMode) state.queue.push(fbMsg, 1);
+    var nowFb = Date.now();
+    if (state.liveMode && (!state.lastSttFallbackAnnouncedAt || (nowFb - state.lastSttFallbackAnnouncedAt) > 5 * 60 * 1000)) {
+      state.lastSttFallbackAnnouncedAt = nowFb;
+      state.queue.push(fbMsg, 1, { source: 'system' });
+    }
     return;
   }
   if (type === 'stt.error') {
@@ -2970,11 +4439,33 @@ function peekWsFrame(state, ctx, payload, logger) {
     if (obj.code !== 'stt_net') {
       state.listening = false;
       state.liveMode = false;
+      if (state.idleWatchdog) state.idleWatchdog.stop();
     }
     state.fsm.transition(state.conn ? 'ready' : 'disconnected', 'stt-error');
     return;
   }
   if (type === 'tts.start') { state.fsm.transition('speaking', 'tts-start'); return; }
+  if (type === 'tts.backend') {
+    state.ttsBackend = {
+      active: (obj.backend === 'cartesia' || obj.backend === 'edge' || obj.backend === 'silero') ? obj.backend : 'gemini',
+      model: typeof obj.model === 'string' ? obj.model : '',
+      fallback: obj.fallback === true,
+    };
+    return;
+  }
+  if (type === 'tts.fallback') {
+    var ttsFbMsg = isNonEmptyString(obj.message)
+      ? obj.message
+      : 'Переключаюсь на резервную озвучку…';
+    state.ttsBackend = {
+      active: (obj.to === 'cartesia' || obj.to === 'edge' || obj.to === 'silero') ? obj.to : 'gemini',
+      model: typeof obj.model === 'string' ? obj.model : '',
+      fallback: true,
+    };
+    state.lastError = '';
+    state.captions.push('status', ttsFbMsg);
+    return;
+  }
   if (type === 'tts.audio' && obj.done === true && typeof obj.id === 'string') {
     state.queue.finish(obj.id);
     if (state.pendingGoodbye && !state.queue.active) finishPendingGoodbye(state, ctx, 900, log);
@@ -3062,8 +4553,14 @@ function startHelper(state, ctx, pkgDir, logger) {
     if (isNonEmptyString(state.voice.sttModel) && state.voice.sttModel !== VOICE_DEFAULTS.sttModel) {
       helperEnv[ENV_KEYS.STT_MODEL] = state.voice.sttModel;
     }
+    if (isNonEmptyString(state.voice.vadEngine) && state.voice.vadEngine !== VOICE_DEFAULTS.vadEngine) {
+      helperEnv[ENV_KEYS.VAD_ENGINE] = state.voice.vadEngine;
+    }
     if (isNonEmptyString(state.voice.language)) {
       helperEnv[ENV_KEYS.TTS_LANGUAGE] = state.voice.language;
+    }
+    if (isNonEmptyString(state.voice.ttsGenderFilter) && state.voice.ttsGenderFilter !== VOICE_DEFAULTS.ttsGenderFilter) {
+      helperEnv[ENV_KEYS.TTS_GENDER_FILTER] = state.voice.ttsGenderFilter;
     }
     if (Object.keys(helperEnv).length > 0) spec.env = helperEnv;
 
@@ -3161,6 +4658,7 @@ module.exports = {
   installedHelperPath: installedHelperPath,
   writeCtrl: writeCtrl,
   closeConn: closeConn,
+  beginPendingGoodbye: beginPendingGoodbye,
   handleControl: handleControl,
   peekWsFrame: peekWsFrame,
   handleTunnelRecord: handleTunnelRecord,
@@ -3571,6 +5069,7 @@ module.exports = {
     fn: function (module, exports, require, __dirname) {
 'use strict';
 
+var crypto = require('node:crypto');
 var { isNonEmptyString } = require('../../shared/text-utils.js');
 
 function copyJson(value) {
@@ -3582,14 +5081,8 @@ function hexOf(n) {
 }
 
 function makeToken(state) {
-  var parts = hexOf(Date.now()) +
-    Math.random().toString(16).slice(2) +
-    hexOf(Date.now() % 7919) +
-    Math.random().toString(16).slice(2) +
-    hexOf(state.tokenSeq++);
-  var hex = parts.replace(/[^0-9a-f]/g, '0');
-  while (hex.length < 32) hex += '0';
-  return hex.slice(0, 32);
+  if (state && typeof state.tokenSeq === 'number') state.tokenSeq++;
+  return crypto.randomBytes(16).toString('hex');
 }
 
 function tokenFromUrl(url) {
@@ -3629,6 +5122,7 @@ function currentModel(svc) {
 
 function collectStream(stream) {
   var text = '';
+  var streamErr = null;
   return Promise.resolve().then(function () {
     var iter = stream[Symbol.asyncIterator] ? stream[Symbol.asyncIterator]() : stream;
     function step() {
@@ -3636,12 +5130,41 @@ function collectStream(stream) {
         if (r.done) return;
         var chunk = r.value;
         if (chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text;
-        if (chunk && chunk.type === 'finish') return;
+        if (chunk && chunk.type === 'error') {
+          streamErr = chunk.error || chunk.message || chunk;
+          return;
+        }
+        if (chunk && chunk.type === 'finish') {
+          var reason = chunk.reason;
+          if (reason && (reason.kind === 'error' || reason === 'error')) {
+            streamErr = reason.error || reason.message || reason;
+          } else if (chunk.error) {
+            streamErr = chunk.error;
+          }
+          return;
+        }
         return step();
       });
     }
     return step();
-  }).then(function () { return text; });
+  }).then(function () {
+    if (streamErr) {
+      var msg = typeof streamErr === 'string'
+        ? streamErr
+        : (streamErr && (streamErr.message || streamErr.code || (streamErr.error && streamErr.error.message)));
+      if (!msg) {
+        try { msg = JSON.stringify(streamErr); } catch (_) { msg = 'stream error'; }
+      }
+      var err = streamErr instanceof Error ? streamErr : new Error(String(msg || 'stream error'));
+      if (streamErr && typeof streamErr === 'object') {
+        ['status', 'statusCode', 'code', 'headers', 'retryAfter', 'retryAfterMs', 'cause', 'data'].forEach(function (k) {
+          if (streamErr[k] !== undefined && err[k] === undefined) err[k] = streamErr[k];
+        });
+      }
+      throw err;
+    }
+    return text;
+  });
 }
 
 function defaultTitle(text) {
@@ -3814,8 +5337,12 @@ module.exports = {
 
 var DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 var DEFAULT_GEMINI_STT_MODEL = 'gemini-transcribe-live-1';
-var DEFAULT_GEMINI_VOICE = 'Kore';
+var DEFAULT_GEMINI_VOICE = 'Aoede';
 var DEFAULT_CARTESIA_MODEL = 'sonic-3.6';
+var DEFAULT_EDGE_TTS_MODEL = 'edge:default';
+var DEFAULT_EDGE_VOICE = 'ru-RU-SvetlanaNeural';
+var DEFAULT_SILERO_TTS_MODEL = 'silero:v4_ru';
+var DEFAULT_SILERO_VOICE = 'xenia';
 var DEFAULT_WHISPER_MODEL = 'large-v3';
 var CARTESIA_VOICES_VERSION = '2026-08-14';
 var CARTESIA_TTS_VERSION = '2024-06-10';
@@ -3835,18 +5362,49 @@ var CARTESIA_TTS_MODELS = Object.freeze([
   Object.freeze({ id: 'cartesia:sonic-3', label: 'Cartesia Sonic 3 (стабильная)' }),
 ]);
 
+var EDGE_TTS_MODELS = Object.freeze([
+  Object.freeze({ id: 'edge:default', label: 'Edge TTS (бесплатный, быстрый)' }),
+]);
+
+var SILERO_TTS_MODELS = Object.freeze([
+  Object.freeze({ id: 'silero:v4_ru', label: 'Silero v4 RU (локально, офлайн)' }),
+]);
+
+var SILERO_VOICES = Object.freeze([
+  Object.freeze({ value: 'xenia', label: 'Xenia (RU, женский)', gender: 'female', language: 'ru' }),
+  Object.freeze({ value: 'baya', label: 'Baya (RU, женский, быстрая)', gender: 'female', language: 'ru' }),
+  Object.freeze({ value: 'kseniya', label: 'Kseniya (RU, женский)', gender: 'female', language: 'ru' }),
+  Object.freeze({ value: 'aidar', label: 'Aidar (RU, мужской)', gender: 'male', language: 'ru' }),
+  Object.freeze({ value: 'eugene', label: 'Eugene (RU, мужской)', gender: 'male', language: 'ru' }),
+]);
+
+var EDGE_VOICES = Object.freeze([
+  Object.freeze({ value: 'ru-RU-SvetlanaNeural', label: 'Svetlana (RU, женский)', gender: 'female', language: 'ru' }),
+  Object.freeze({ value: 'ru-RU-DmitryNeural', label: 'Dmitry (RU, мужской)', gender: 'male', language: 'ru' }),
+  Object.freeze({ value: 'en-US-AriaNeural', label: 'Aria (EN-US, женский)', gender: 'female', language: 'en' }),
+  Object.freeze({ value: 'en-US-GuyNeural', label: 'Guy (EN-US, мужской)', gender: 'male', language: 'en' }),
+  Object.freeze({ value: 'en-GB-SoniaNeural', label: 'Sonia (EN-GB, женский)', gender: 'female', language: 'en' }),
+  Object.freeze({ value: 'en-GB-RyanNeural', label: 'Ryan (EN-GB, мужской)', gender: 'male', language: 'en' }),
+  Object.freeze({ value: 'de-DE-KatjaNeural', label: 'Katja (DE, женский)', gender: 'female', language: 'de' }),
+  Object.freeze({ value: 'de-DE-ConradNeural', label: 'Conrad (DE, мужской)', gender: 'male', language: 'de' }),
+  Object.freeze({ value: 'fr-FR-DeniseNeural', label: 'Denise (FR, женский)', gender: 'female', language: 'fr' }),
+  Object.freeze({ value: 'fr-FR-HenriNeural', label: 'Henri (FR, мужской)', gender: 'male', language: 'fr' }),
+  Object.freeze({ value: 'es-ES-ElviraNeural', label: 'Elvira (ES, женский)', gender: 'female', language: 'es' }),
+  Object.freeze({ value: 'es-ES-AlvaroNeural', label: 'Alvaro (ES, мужской)', gender: 'male', language: 'es' }),
+]);
+
 var RETIRED_CARTESIA_MODELS = new Set(['sonic', 'sonic-2', 'sonic-turbo', 'sonic-latest']);
 
 var GEMINI_VOICES = Object.freeze([
-  Object.freeze({ value: 'Kore', label: 'Kore (женский)', gender: 'female' }),
   Object.freeze({ value: 'Aoede', label: 'Aoede (женский)', gender: 'female' }),
+  Object.freeze({ value: 'Kore', label: 'Kore (женский)', gender: 'female' }),
   Object.freeze({ value: 'Zephyr', label: 'Zephyr (женский)', gender: 'female' }),
   Object.freeze({ value: 'Puck', label: 'Puck (мужской)', gender: 'male' }),
   Object.freeze({ value: 'Charon', label: 'Charon (мужской)', gender: 'male' }),
   Object.freeze({ value: 'Fenrir', label: 'Fenrir (мужской)', gender: 'male' }),
 ]);
 
-var SUPPORTED_GEMINI_VOICE_NAMES = Object.freeze(['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Zephyr']);
+var SUPPORTED_GEMINI_VOICE_NAMES = Object.freeze(['Aoede', 'Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
 
 var GEMINI_VOICE_GENDERS = Object.freeze({
   Kore: 'female',
@@ -3877,6 +5435,47 @@ function isCartesiaModel(modelId) {
   return typeof modelId === 'string' && modelId.indexOf('cartesia:') === 0;
 }
 
+function isEdgeModel(modelId) {
+  return typeof modelId === 'string' && modelId.indexOf('edge:') === 0;
+}
+
+function isSileroModel(modelId) {
+  return typeof modelId === 'string' && modelId.indexOf('silero:') === 0;
+}
+
+function ttsProviderOf(modelId) {
+  if (isCartesiaModel(modelId)) return 'cartesia';
+  if (isSileroModel(modelId)) return 'silero';
+  if (isEdgeModel(modelId)) return 'edge';
+  return 'gemini';
+}
+
+function pickFallbackVoice(provider, language, genderFilter) {
+  var lang = String(language || 'ru').trim().toLowerCase();
+  if (lang.indexOf('-') > 0) lang = lang.split('-')[0];
+  var g = (genderFilter === 'female' || genderFilter === 'male') ? genderFilter : '';
+  if (provider === 'gemini') {
+    if (g === 'male') return 'Puck';
+    return DEFAULT_GEMINI_VOICE;
+  }
+  if (provider === 'silero') {
+    if (g === 'male') return 'aidar';
+    return DEFAULT_SILERO_VOICE;
+  }
+  if (provider === 'edge') {
+    var byLang = lang && lang !== 'auto'
+      ? EDGE_VOICES.filter(function (v) { return v.language === lang; })
+      : EDGE_VOICES;
+    var pool = byLang.length ? byLang : EDGE_VOICES;
+    if (g) {
+      var exact = pool.find(function (v) { return v.gender === g; });
+      if (exact) return exact.value;
+    }
+    return pool[0] ? pool[0].value : DEFAULT_EDGE_VOICE;
+  }
+  return DEFAULT_GEMINI_VOICE;
+}
+
 function normalizeCartesiaModelId(modelId) {
   var raw = typeof modelId === 'string' ? modelId.trim() : '';
   if (!raw || RETIRED_CARTESIA_MODELS.has(raw)) return DEFAULT_CARTESIA_MODEL;
@@ -3891,6 +5490,12 @@ function normalizeTtsModel(modelId) {
     var inner = trimmed.slice('cartesia:'.length);
     return 'cartesia:' + normalizeCartesiaModelId(inner);
   }
+  if (trimmed.indexOf('edge:') === 0) {
+    return trimmed || DEFAULT_EDGE_TTS_MODEL;
+  }
+  if (trimmed.indexOf('silero:') === 0) {
+    return trimmed || DEFAULT_SILERO_TTS_MODEL;
+  }
   return trimmed;
 }
 
@@ -3898,6 +5503,51 @@ function normalizeSpeechRate(raw) {
   var n = typeof raw === 'number' ? raw : parseFloat(raw);
   if (!isFinite(n)) return 1;
   return Math.max(0.5, Math.min(2.5, Math.round(n * 100) / 100));
+}
+
+var VOICE_PREVIEW_PHRASES_RU = Object.freeze([
+  'Привет! Вот так звучит этот голос в обычном спокойном разговоре.',
+  'Доброе утро! За окном прохладно, но день обещает быть солнечным и лёгким.',
+  'Знаешь, иногда самое лучшее решение приходит, когда просто сделаешь паузу и выдохнешь.',
+  'Проверка дикции и ударений: замки в старинном замке открываются ровно в полночь.',
+  'У меня всё готово! Можем прямо сейчас разобраться с задачей или просто поболтать.',
+  'Интересно, какую интонацию ты услышишь, когда я задам тебе короткий вопрос?',
+  'На улице шёл мягкий вечерний дождь, а в комнате тепло пахло свежим кофе и корицей.',
+  'Коротко по делу: три шага, пятнадцать минут, и результат будет аккуратно сохранён.',
+  'Ого, вот это неожиданный поворот! Расскажи, пожалуйста, подробнее, что случилось.',
+  'Не торопись, я внимательно тебя слушаю и запомню все важные детали.',
+  'Лёгкий ветерок шевелил зелёные листья берёзы, и над озером плыло тихое эхо.',
+  'Если понадобится помощь с кодом, заметками или планами на неделю — смело зови.',
+  'Считаю вместе с тобой: раз, два, три, четыре, пять — слышно ли меня чётко и ровно?',
+  'Хорошая новость: всё прошло без ошибок, и теперь можно спокойно двигаться дальше.',
+  'Иногда тишина в начале фразы помогает почувствовать тембр, глубину и теплоту голоса.',
+  'Надеюсь, тебе приятно меня слушать — давай вместе сделаем этот день продуктивным!',
+]);
+
+var VOICE_PREVIEW_PHRASES_EN = Object.freeze([
+  'Hello! This is how this voice sounds in a calm, natural conversation.',
+  'Good morning! It is cool outside, yet the day promises to be bright and clear.',
+  'Sometimes the best idea arrives right after you pause, breathe, and look closer.',
+  'Here is a quick question: does this tone feel warm, clear, and easy to follow?',
+  'Everything is ready on my end — we can tackle your task or just chat for a minute.',
+  'Rain tapped softly against the window while the room smelled faintly of fresh coffee.',
+  'Quick summary: three small steps, fifteen minutes, and your work is safely saved.',
+  'Oh, that is a surprising twist! Tell me a bit more about how it happened.',
+  'Take your time, I am listening closely and will remember the details that matter.',
+  'Counting clearly with you: one, two, three, four, five — how does the pacing feel?',
+]);
+
+function pickVoicePreviewPhrase(lastIndex, language, randomFn) {
+  var lang = String(language || 'ru').trim().toLowerCase();
+  var pool = lang.indexOf('en') === 0 ? VOICE_PREVIEW_PHRASES_EN : VOICE_PREVIEW_PHRASES_RU;
+  var rng = typeof randomFn === 'function' ? randomFn : Math.random;
+  if (!pool.length) return { index: 0, text: '' };
+  if (pool.length === 1) return { index: 0, text: pool[0] };
+  var idx = Math.floor(rng() * pool.length);
+  if (idx < 0) idx = 0;
+  if (idx >= pool.length) idx = pool.length - 1;
+  if (idx === lastIndex) idx = (idx + 1) % pool.length;
+  return { index: idx, text: pool[idx] };
 }
 
 function parseWhisperModel(modelId, fallback) {
@@ -3914,19 +5564,34 @@ module.exports = {
   DEFAULT_GEMINI_STT_MODEL: DEFAULT_GEMINI_STT_MODEL,
   DEFAULT_GEMINI_VOICE: DEFAULT_GEMINI_VOICE,
   DEFAULT_CARTESIA_MODEL: DEFAULT_CARTESIA_MODEL,
+  DEFAULT_EDGE_TTS_MODEL: DEFAULT_EDGE_TTS_MODEL,
+  DEFAULT_EDGE_VOICE: DEFAULT_EDGE_VOICE,
+  DEFAULT_SILERO_TTS_MODEL: DEFAULT_SILERO_TTS_MODEL,
+  DEFAULT_SILERO_VOICE: DEFAULT_SILERO_VOICE,
   DEFAULT_WHISPER_MODEL: DEFAULT_WHISPER_MODEL,
   CARTESIA_VOICES_VERSION: CARTESIA_VOICES_VERSION,
   CARTESIA_TTS_VERSION: CARTESIA_TTS_VERSION,
   DEFAULT_SAMPLE_RATE: DEFAULT_SAMPLE_RATE,
   GEMINI_TTS_MODELS: GEMINI_TTS_MODELS,
   CARTESIA_TTS_MODELS: CARTESIA_TTS_MODELS,
+  EDGE_TTS_MODELS: EDGE_TTS_MODELS,
+  EDGE_VOICES: EDGE_VOICES,
+  SILERO_TTS_MODELS: SILERO_TTS_MODELS,
+  SILERO_VOICES: SILERO_VOICES,
   RETIRED_CARTESIA_MODELS: RETIRED_CARTESIA_MODELS,
   GEMINI_VOICES: GEMINI_VOICES,
   SUPPORTED_GEMINI_VOICE_NAMES: SUPPORTED_GEMINI_VOICE_NAMES,
   GEMINI_VOICE_GENDERS: GEMINI_VOICE_GENDERS,
+  VOICE_PREVIEW_PHRASES_RU: VOICE_PREVIEW_PHRASES_RU,
+  VOICE_PREVIEW_PHRASES_EN: VOICE_PREVIEW_PHRASES_EN,
+  pickVoicePreviewPhrase: pickVoicePreviewPhrase,
   CARTESIA_FALLBACK_VOICES: CARTESIA_FALLBACK_VOICES,
   FALLBACK_LANGUAGES: FALLBACK_LANGUAGES,
   isCartesiaModel: isCartesiaModel,
+  isEdgeModel: isEdgeModel,
+  isSileroModel: isSileroModel,
+  ttsProviderOf: ttsProviderOf,
+  pickFallbackVoice: pickFallbackVoice,
   normalizeCartesiaModelId: normalizeCartesiaModelId,
   normalizeTtsModel: normalizeTtsModel,
   normalizeSpeechRate: normalizeSpeechRate,
@@ -3962,6 +5627,13 @@ var TIMING = Object.freeze({
   VOICE_CHAT_OUTPUT_TOKENS: 360,
   VOICE_CHAT_HISTORY_TURNS: 8,
   VOICE_CHAT_MAX_INPUT_CHARS: 4000,
+  MODEL_RECONNECT_GRACE_MS: 5000,
+  MODEL_RECONNECT_RETRY_MS: 2000,
+  MODEL_RETRY_BACKOFF_MS: Object.freeze([15000, 30000, 60000, 120000]),
+  MODEL_RETRY_MAX_ATTEMPTS: 3,
+  MODEL_RETRY_PASSIVE_INTERVAL_MS: 120000,
+  MODEL_RETRY_PASSIVE_MAX_MS: 30 * 60 * 1000,
+  MODEL_RETRY_MAX_DELAY_MS: 120000,
   CARTESIA_VOICES_TTL_MS: 5 * 60 * 1000,
   STT_STATUS_TTL_MS: 60 * 1000,
   HELPER_READY_TIMEOUT_MS: 5000,
@@ -3986,7 +5658,7 @@ var WHISPER_MODEL_SIZES = Object.freeze({
 var VOICE_DEFAULTS = Object.freeze({
   enabled: true,
   mode: 'ptt',
-  voiceName: 'Kore',
+  voiceName: 'Aoede',
   ttsModel: 'gemini-3.8-flash-lite-tts',
   language: 'ru',
   ttsGenderFilter: 'all',
@@ -3995,6 +5667,7 @@ var VOICE_DEFAULTS = Object.freeze({
   sttModel: 'gemini-transcribe-live-1',
   sttLanguage: undefined,
   vadSensitivity: 0.5,
+  vadEngine: 'energy',
   bargeInEnabled: true,
   dailyCreditCap: undefined,
   autoSpeakReports: false,
@@ -4014,6 +5687,7 @@ var VOICE_TYPES = Object.freeze({
   sttModel: { type: 'string', description: 'STT model: gemini-transcribe-live-1, auto, or faster-whisper:<size>' },
   sttLanguage: { type: 'string', description: 'Optional STT language hint' },
   vadSensitivity: { type: 'number', description: 'Voice activity detection sensitivity 0..1' },
+  vadEngine: { type: 'string', description: 'VAD engine for local STT and client barge-in: off, energy or silero' },
   bargeInEnabled: { type: 'boolean', description: 'Interrupt TTS playback automatically when the user starts speaking' },
   dailyCreditCap: { type: 'number', description: 'Optional daily credit cap in credits' },
   autoSpeakReports: { type: 'boolean', description: 'Speak thread/goal status announcements' },
@@ -4034,8 +5708,11 @@ var ENV_KEYS = Object.freeze({
   LEGACY_STT_MODEL: 'GEMINI_STT_MODEL',
   TTS_LANGUAGE: 'DSH_VOICE_LIVE_TTS_LANGUAGE',
   LEGACY_TTS_LANGUAGE: 'GEMINI_TTS_LANGUAGE',
+  TTS_GENDER_FILTER: 'DSH_VOICE_LIVE_TTS_GENDER_FILTER',
+  TTS_FALLBACK: 'DSH_VOICE_LIVE_TTS_FALLBACK',
   WHISPER_MODEL: 'DSH_WHISPER_MODEL',
   WHISPER_PYTHON: 'DSH_WHISPER_PYTHON',
+  VAD_ENGINE: 'DSH_VOICE_LIVE_VAD_ENGINE',
 });
 
 module.exports = {
@@ -4139,7 +5816,7 @@ function clampInt(v, lo, hi, fallback) {
 var COMMIT_HASH_RE = /\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*[0-9])[0-9a-f]+\b/i;
 var TECH_NOISE_RE = /(?:[A-Za-z]:\\|\/[\w.-]+\/|\b[\w-]+\.(?:js|cjs|mjs|ts|tsx|jsx|json|md|yml|yaml|ps1|py|css|html|log)\b|\b[A-Za-z_][A-Za-z0-9_]*\(\)|```|^\s*[-*+]\s+|^\s*\d+\.\s+)/m;
 var SESSION_CONTEXT_QUESTION_RE = /(?:на\s+ч[её]м\s+(?:мы\s+)?остановил|где\s+(?:мы\s+)?остановил|что\s+(?:мы\s+)?делал|какая\s+(?:была\s+)?(?:последн[а-яё]*\s+)?задач|продолжим|продолжить|напомни.*(?:задач|делал|говор|останов)|о\s+ч[её]м\s+(?:мы\s+)?говор|предыдущ[а-яё]*\s+(?:задач|переписк|разговор|сообщен)|истори[юяей]\s+(?:чата|разговора|переписки)|what\s+were\s+we\s+doing|where\s+did\s+we\s+leave\s+off|last\s+task|previous\s+(?:task|chat|conversation)|continue\s+where)/i;
-var STT_RESET_RE = /the operation was aborted|\b1008\b/i;
+var STT_RESET_RE = /the operation was aborted|\b1008\b|\b1011\b|high demand|overloaded|service unavailable|try again later/i;
 
 function isTransientSttReset(text) {
   return STT_RESET_RE.test(String(text || ''));
@@ -4210,9 +5887,10 @@ function compactSpeechFallback(rawText) {
 
 function isGoodbyePhrase(transcript) {
   if (!isNonEmptyString(transcript)) return false;
-  var t = transcript.trim().toLowerCase().replace(/[.!?,…]+$/g, '').trim();
-  t = t.replace(/^(?:ну|ладно|окей|ок|хорошо|всё|все|спасибо)\s+/i, '').trim();
-  return /^(?:пока|до\s+свидания|прощай|до\s+встречи|всего\s+доброго|увидимся|спокойной\s+ночи|отключайся|заверши(?:ть)?\s+(?:разговор|лайв(?:\s+чат)?|звонок)|выключи(?:ть)?\s+лайв(?:\s+чат)?|конец\s+связи|хватит\s+на\s+сегодня|bye|goodbye|see\s+you|end\s+(?:voice|call|live))$/.test(t);
+  var t = transcript.trim().toLowerCase().replace(/[.!?,…;:—–-]+$/g, '').trim();
+  t = t.replace(/^(?:(?:ну|ладно|окей|ок|хорошо|вс[её]|давай|так|понятно|ясно|отлично|супер|спасибо(?:\s+большое)?|большое\s+спасибо|благодарю|извини|прости|ok|okay|alright|well|thanks|thank\s+you)[,.\s]+)+/i, '').trim();
+  t = t.replace(/(?:[,.\s]+(?:спасибо(?:\s+большое)?|большое\s+спасибо|благодарю|пока[\s-]+пока|пока|хорошего\s+(?:дня|вечера)|удачи|всего\s+доброго|всего\s+хорошего|спокойной\s+ночи|доброй\s+ночи|до\s+связи|до\s+встречи|до\s+скорого|до\s+завтра|счастливо|давай|ага|угу|thanks|thank\s+you|bye[\s-]+bye|bye))+$/i, '').trim();
+  return /^(?:пока|пока[\s-]+пока|до\s+связи|до\s+свидания|до\s+завтра|до\s+встречи|до\s+скорого|прощай(?:те)?|всего\s+доброго|всего\s+хорошего|хорошего\s+(?:дня|вечера)|увидимся|услышимся|созвонимся|спишемся|счастливо|спокойной\s+ночи|доброй\s+ночи|бывай|отбой|конец\s+связи|закругляемся|хватит\s+на\s+сегодня|на\s+сегодня\s+вс[её]|отключайся|отключись|выключайся|выключись|можешь\s+отключаться|можешь\s+выключаться|ложись\s+спать|заверши(?:ть|м)?\s+(?:разговор|лайв(?:\s+чат)?|звонок|вызов|сессию|диалог)|выключи(?:ть|м)?\s+(?:лайв(?:\s+чат)?|звонок|вызов|голос)|положи(?:ть)?\s+трубку|сбрось\s+(?:звонок|вызов)|bye|bye[\s-]+bye|goodbye|good\s+bye|see\s+you(?:\s+(?:later|soon|tomorrow))?|talk\s+to\s+you\s+later|good\s+night|have\s+a\s+(?:good|nice)\s+(?:day|night|evening)|hang\s+up|end\s+(?:the\s+)?(?:voice|call|live|chat))$/.test(t);
 }
 
 function goodbyeReplyText(language) {
@@ -4321,6 +5999,18 @@ function parseVoiceChatReply(raw) {
           task: task,
         };
       }
+    } else if (action === 'interrupt') {
+      var intAck = typeof obj.ack === 'string' ? obj.ack.trim() : '';
+      return {
+        action: 'interrupt',
+        ack: intAck || 'Хорошо, останавливаю текущую задачу.',
+      };
+    } else if (action === 'goodbye') {
+      var gbText = typeof obj.text === 'string' ? obj.text.trim() : '';
+      return {
+        action: 'goodbye',
+        text: gbText,
+      };
     } else if (action === 'answer' && typeof obj.text === 'string' && obj.text.trim()) {
       return { action: 'answer', text: obj.text.trim() };
     }
@@ -4381,10 +6071,10 @@ function deterministicRoute(transcript) {
   if (/^(?:(?:please|can you|could you|would you)\s+)?(?:tell|notify|update)(?:\s+me)?(?:,\s*(?:um|uh),?)?\s+when\s+there(?:['’]s| is)\s+progress[.!?]*$/i.test(text)) {
     return { verb: 'status' };
   }
-  if (/^(?:пожалуйста\s+)?(?:стоп|хватит|прерви|останови(?:ть)?)(?:\s+(?:текущую|активную|эту))?(?:\s+(?:задачу|тред|агента|сессию|работу))?[.!?]*$/i.test(text)) {
+  if (/^(?:пожалуйста[,\s]+)?(?:стоп|хватит|прерви(?:те)?|останови(?:те|ть)?|отмени(?:те|ть)?|прекрати(?:те|ть)?|перестань(?:те)?|не\s+делай(?:те)?)(?:\s+(?:уже|всё|все|выполнять|работать))?(?:\s+(?:текущую|активную|эту|последнюю))?(?:\s+(?:задачу|тред|агента|сессию|работу|действие|выполнение))?(?:[,\s]+пожалуйста)?[.!?]*$/i.test(text)) {
     return { verb: 'interrupt' };
   }
-  if (/^(?:пожалуйста\s+)?(?:статус|какой\s+статус|что\s+(?:сейчас\s+)?(?:происходит|запущено|работает|идёт|идет)|есть\s+прогресс|как\s+дела\s+с\s+(?:задачей|тредом))[.!?]*$/i.test(text)) {
+  if (/^(?:пожалуйста[,\s]+)?(?:статус|какой\s+статус|что\s+(?:сейчас\s+)?(?:происходит|запущено|работает|идёт|идет)|есть\s+прогресс|как\s+дела\s+с\s+(?:задачей|тредом))(?:[,\s]+пожалуйста)?[.!?]*$/i.test(text)) {
     return { verb: 'status' };
   }
   return null;

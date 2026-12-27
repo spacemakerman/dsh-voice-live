@@ -69,13 +69,19 @@ async function synthesizeCartesia(ctx, modelId) {
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    const code = res.status === 401 || res.status === 403 ? 'tts_auth' : 'tts_proto';
+    const code = res.status === 401 || res.status === 403
+      ? 'tts_auth'
+      : (res.status === 408 || res.status >= 500 ? 'tts_net' : 'tts_proto');
     ctx.emitError(code, `Cartesia HTTP ${res.status}: ${errText.slice(0, 300)}`);
     return;
   }
 
   const ab = await res.arrayBuffer();
   if (ctx.isCanceled()) return;
+  if (!ab || ab.byteLength === 0) {
+    ctx.emitError('tts_net', 'Cartesia returned empty audio');
+    return;
+  }
   ctx.emitWavDone(Buffer.from(ab).toString('base64'), `Cartesia synthesised ${ab.byteLength} WAV bytes`);
 }
 

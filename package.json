@@ -2,8 +2,41 @@
   "name": "dsh-voice-live",
   "version": "1.0.0-alpha.1",
   "private": true,
-  "description": "Real-time live voice companion and orchestrator plugin for DeepSeek Harness (Gemini Live STT, Faster-Whisper failover, Gemini/Cartesia TTS)",
+  "description": "Real-time live voice companion and orchestrator plugin for DeepSeek Harness (Gemini Live / Faster-Whisper STT, Cartesia / Gemini / Edge / Silero TTS)",
   "license": "MIT",
+  "author": "spacemakerman",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/spacemakerman/dsh-voice-live.git"
+  },
+  "homepage": "https://github.com/spacemakerman/dsh-voice-live#readme",
+  "bugs": {
+    "url": "https://github.com/spacemakerman/dsh-voice-live/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "voice",
+    "stt",
+    "tts",
+    "gemini-live",
+    "cartesia",
+    "faster-whisper",
+    "silero",
+    "edge-tts"
+  ],
+  "files": [
+    "icon.svg",
+    "cordis.patch.yml",
+    "packages/",
+    "voice-link/",
+    "!voice-link/**/__pycache__/",
+    "!voice-link/**/*.pyc",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md"
+  ],
+  "icon": "./icon.svg",
   "main": "./packages/orchestrator/plugin.cjs",
   "exports": {
     ".": "./packages/orchestrator/plugin.cjs",

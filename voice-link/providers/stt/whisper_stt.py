@@ -21,6 +21,7 @@ import glob
 import json
 import math
 import os
+import re
 import site
 import sys
 import warnings
@@ -29,6 +30,7 @@ from collections import deque
 warnings.filterwarnings("ignore")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 _DLL_DIR_HANDLES = []
 
@@ -83,6 +85,10 @@ BYTES_PER_SECOND = SAMPLE_RATE * BYTES_PER_SAMPLE
 HALLUCINATION_PHRASES = {
     "субтитры добавил dimatorzok",
     "субтитры сделал dimatorzok",
+    "субтитры создавал dimatorzok",
+    "субтитры создал dimatorzok",
+    "субтитры делал dimatorzok",
+    "субтитры подготовил dimatorzok",
     "редактор субтитров",
     "продолжение следует",
     "спасибо за просмотр",
@@ -92,6 +98,26 @@ HALLUCINATION_PHRASES = {
     "you",
     "...",
 }
+
+HALLUCINATION_PATTERNS = (
+    re.compile(r"\bdimatorzok\b", re.IGNORECASE),
+    re.compile(r"^\s*субтитры\s+(?:добавил[аи]?|сделал[аи]?|создавал[аи]?|создал[аи]?|делал[аи]?|подготовил[аи]?|перев[её]л[аи]?)\b", re.IGNORECASE),
+    re.compile(r"^\s*редактор\s+субтитров\b", re.IGNORECASE),
+    re.compile(r"^\s*(?:подписывайтесь|подпишись)\s+на\s+(?:мой\s+)?канал\b", re.IGNORECASE),
+    re.compile(r"^\s*спасибо\s+за\s+(?:просмотр|субтитры)\b", re.IGNORECASE),
+    re.compile(r"^\s*продолжение\s+следует\s*$", re.IGNORECASE),
+    re.compile(r"^\s*thanks?\s+(?:you\s+)?for\s+watching\b", re.IGNORECASE),
+    re.compile(r"^\s*subtitles\s+by\b", re.IGNORECASE),
+)
+
+
+def is_hallucination(text):
+    if not text:
+        return True
+    norm = str(text).lower().strip(" .!?,;:-—…")
+    if not norm or norm in HALLUCINATION_PHRASES:
+        return True
+    return any(p.search(norm) for p in HALLUCINATION_PATTERNS)
 
 
 def emit(obj):
@@ -108,6 +134,56 @@ def normalize_lang(raw):
     if not s or s == "auto":
         return None
     return s.split("-")[0]
+
+
+class SileroVadDetector:
+    """Pure ONNX Runtime Silero VAD detector (16 kHz, 512-sample window + 64-sample context)."""
+
+    WINDOW = 512
+    CONTEXT = 64
+
+    def __init__(self, threshold=0.5):
+        import numpy as np
+        import onnxruntime as ort
+        import silero_vad
+
+        self._np = np
+        self.threshold = float(threshold)
+        model_path = os.path.join(os.path.dirname(silero_vad.__file__), "data", "silero_vad.onnx")
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        self._sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        self._sr = np.array(SAMPLE_RATE, dtype=np.int64)
+        self.reset()
+
+    def reset(self):
+        np = self._np
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, self.CONTEXT), dtype=np.float32)
+        self._pending = np.zeros(0, dtype=np.float32)
+
+    def is_speech(self, pcm_bytes):
+        np = self._np
+        usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        if usable < 2:
+            return False
+        samples = np.frombuffer(pcm_bytes[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+        if self._pending.size:
+            samples = np.concatenate([self._pending, samples])
+        max_prob = 0.0
+        idx = 0
+        while idx + self.WINDOW <= samples.size:
+            chunk = samples[idx:idx + self.WINDOW].reshape(1, self.WINDOW)
+            inp = np.concatenate([self._context, chunk], axis=1)
+            out, self._state = self._sess.run(None, {"input": inp, "state": self._state, "sr": self._sr})
+            self._context = inp[:, -self.CONTEXT:]
+            prob = float(out[0][0])
+            if prob > max_prob:
+                max_prob = prob
+            idx += self.WINDOW
+        self._pending = samples[idx:]
+        return max_prob >= self.threshold
 
 
 def chunk_rms(pcm_bytes):
@@ -189,8 +265,7 @@ def transcribe_pcm(model, pcm_bytes, language):
     text = " ".join((seg.text or "").strip() for seg in segments).strip()
     if not text:
         return ""
-    norm = text.lower().strip(" .!?,;:-—…")
-    if norm in HALLUCINATION_PHRASES:
+    if is_hallucination(text):
         return ""
     return text
 
@@ -209,6 +284,8 @@ def main():
     parser.add_argument("--compute-type", default="auto")
     parser.add_argument("--silence-ms", type=int, default=850)
     parser.add_argument("--max-utterance-ms", type=int, default=20000)
+    parser.add_argument("--vad-engine", choices=("off", "energy", "silero"), default="energy")
+    parser.add_argument("--vad-threshold", type=float, default=0.5)
     args = parser.parse_args()
 
     lang = normalize_lang(args.language)
@@ -219,12 +296,26 @@ def main():
         emit({"type": "error", "code": "stt_proto", "message": str(err)})
         return 1
 
+    active_vad = "energy"
+    silero_vad = None
+    if args.vad_engine == "off":
+        active_vad = "off"
+    elif args.vad_engine == "silero":
+        try:
+            silero_vad = SileroVadDetector(threshold=args.vad_threshold)
+            active_vad = "silero"
+        except Exception as vad_err:
+            emit({"type": "status", "state": "vad_fallback", "message": f"Silero VAD unavailable, using energy VAD: {vad_err}"})
+            silero_vad = None
+            active_vad = "energy"
+
     emit({
         "type": "ready",
         "model": args.model,
         "device": device,
         "compute_type": compute_type,
         "language": lang or "auto",
+        "vad_engine": active_vad,
     })
 
     # Pre-roll preserves the first syllables right before VAD triggers.
@@ -287,10 +378,23 @@ def main():
             continue
 
         chunk_ms = (len(pcm) / BYTES_PER_SECOND) * 1000.0
-        rms = chunk_rms(pcm)
-        threshold = max(0.012, min(0.06, noise_floor * 3.0))
+        if active_vad == "off":
+            in_speech = True
+            speech_buf.extend(pcm)
+            speech_ms += chunk_ms
+            silence_ms = 0.0
+            if speech_ms >= args.max_utterance_ms:
+                flush_utterance()
+            continue
+        if silero_vad is not None:
+            is_speech = silero_vad.is_speech(pcm)
+            rms = 0.0
+        else:
+            rms = chunk_rms(pcm)
+            threshold = max(0.012, min(0.06, noise_floor * 3.0))
+            is_speech = rms >= threshold
 
-        if rms >= threshold:
+        if is_speech:
             if not in_speech:
                 in_speech = True
                 for prev in pre_roll:
@@ -301,15 +405,20 @@ def main():
             silence_ms = 0.0
             if speech_ms >= args.max_utterance_ms:
                 flush_utterance()
+                if silero_vad is not None:
+                    silero_vad.reset()
         else:
             if in_speech:
                 speech_buf.extend(pcm)
                 silence_ms += chunk_ms
                 if silence_ms >= args.silence_ms:
                     flush_utterance()
+                    if silero_vad is not None:
+                        silero_vad.reset()
             else:
                 pre_roll.append(pcm)
-                noise_floor = noise_floor * 0.92 + rms * 0.08
+                if silero_vad is None:
+                    noise_floor = noise_floor * 0.92 + rms * 0.08
 
     return 0
 

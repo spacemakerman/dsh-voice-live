@@ -73,6 +73,7 @@ function detectProviders() {
   return {
     gemini: hasAny([REF_KEY_PRIMARY, REF_KEY_FALLBACK]),
     cartesia: hasAny([REF_KEY_CARTESIA]),
+    edge: true,
   };
 }
 

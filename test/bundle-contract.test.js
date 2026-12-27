@@ -10,6 +10,8 @@ const root = path.resolve(__dirname, '..');
 test('package manifests and cordis patch match dsh-voice-live identity', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'dsh-voice-live');
+  assert.equal(pkg.icon, './icon.svg');
+  assert.ok(fs.existsSync(path.join(root, 'icon.svg')), 'plugin icon.svg must exist');
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
   assert.equal(pkg.dsh.client.platform, 'web');
   assert.equal(pkg.exports['.'], './packages/orchestrator/plugin.cjs');

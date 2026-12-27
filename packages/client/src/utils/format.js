@@ -31,6 +31,7 @@ function formatCallDurationLabel(startedAt, endedAt) {
 
 function formatCallReasonLabel(reason) {
   if (reason === 'goodbye') return 'по прощанию';
+  if (reason === 'idle') return 'по неактивности';
   if (reason === 'stop') return 'вручную';
   return reason ? String(reason) : 'завершён';
 }
@@ -54,10 +55,47 @@ function isTransientSttResetMessage(code, rawMessage) {
   return isTransientSttReset(String(code || '') + ' ' + String(rawMessage || ''));
 }
 
-function formatVoiceError(code, rawMessage) {
+function inferVoiceErrorProvider(code, provider, lower) {
+  var p = String(provider || '').trim().toLowerCase();
+  if (p === 'edge' || p === 'silero' || p === 'cartesia' || p === 'gemini') return p;
+  if (String(code || '').toLowerCase().indexOf('stt') === 0) return 'stt';
+  if (/silero|missing_silero|silero_load_failed/.test(lower)) return 'silero';
+  if (/edge[-_ ]?tts|connectionclosedbeforeaudio|no audio chunks|wsserverhandshakeerror/.test(lower)) {
+    return 'edge';
+  }
+  if (/cartesia/.test(lower)) return 'cartesia';
+  return 'gemini';
+}
+
+function formatVoiceError(code, rawMessage, provider) {
   var msg = String(rawMessage || code || '').trim();
   var lower = (String(code || '') + ' ' + msg).toLowerCase();
+  var resolvedProvider = inferVoiceErrorProvider(code, provider, lower);
+
+  if (resolvedProvider === 'silero') {
+    if (/missing_silero|no module named ['"]?torch|dependencies missing/.test(lower)) {
+      return 'Для Silero TTS установите PyTorch CPU: pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf';
+    }
+    if (/silero_load_failed|download/.test(lower)) {
+      return 'Не удалось загрузить локальную модель Silero (v4_ru.pt). Проверьте интернет при первом запуске.';
+    }
+    return msg || 'Ошибка локального Silero TTS';
+  }
+
+  if (resolvedProvider === 'edge') {
+    if (/missing_edge_tts|edge-tts not installed|no module named ['"]?edge_tts/.test(lower)) {
+      return 'Пакет edge-tts не установлен (выполните: pip install "edge-tts>=7.3.0").';
+    }
+    if (/connectionclosedbeforeaudio|close code 1006|no audio chunks|wsserverhandshakeerror|429|rate.?limit|too many requests|timed out|stalled|econnreset|etimedout/.test(lower)) {
+      return 'Сервер Microsoft Edge TTS временно ограничил запросы или оборвал соединение. Повторите попытку или выберите другую TTS-модель в настройках.';
+    }
+    return msg || 'Ошибка Edge TTS';
+  }
+
   if (/429|resource_exhausted|quota|rate.?limit|too many requests|per.?day|per.?minute|exceeded.*limit/.test(lower)) {
+    if (resolvedProvider === 'cartesia') {
+      return 'Достигнут лимит запросов или квоты Cartesia. Подождите немного или смените TTS-модель в настройках.';
+    }
     return 'Достигнут лимит запросов или квоты модели Gemini. Подождите немного или смените TTS-модель в настройках.';
   }
   if (/token|credit|balance|billing|insufficient|payment|fund|depleted/.test(lower)) {
@@ -122,6 +160,33 @@ function collectAvailableLanguages(catalogVoices, currentLang) {
   return pinned.concat(rest);
 }
 
+function formatPendingStatus(pending, nowMs) {
+  if (!pending || typeof pending !== 'object') return '';
+  var count = typeof pending.count === 'number' && pending.count > 1 ? ' (' + pending.count + ')' : '';
+  if (pending.status === 'reconnecting') return 'Переподключаюсь к рабочей модели…';
+  if (pending.status === 'retrying') return 'Повторно отправляю сохранённое сообщение' + count + '…';
+  if (pending.status === 'exhausted') {
+    return pending.kind === 'model_unavailable'
+      ? 'Модель чата не выбрана · сообщение сохранено' + count
+      : 'Лимит модели исчерпан · сообщение сохранено' + count;
+  }
+  if (pending.status === 'waiting_passive') {
+    var passiveProbe = (typeof pending.failedProbes === 'number' && pending.failedProbes > 0)
+      ? ' · проверка #' + pending.failedProbes + ' не пройдена'
+      : '';
+    return 'Жду ответа модели в фоне' + passiveProbe + ' · сохранено' + count;
+  }
+  var probeText = (typeof pending.failedProbes === 'number' && pending.failedProbes > 0)
+    ? ' · проверка #' + pending.failedProbes + ' не пройдена'
+    : ' · жду в фоне';
+  var lead = pending.kind === 'timeout'
+    ? 'Модель долго отвечает · сохранено' + count
+    : (pending.kind === 'model_error'
+      ? 'Модель не ответила · сохранено' + count
+      : 'Модель на паузе (лимит) · сохранено' + count);
+  return lead + probeText;
+}
+
 module.exports = {
   STT_RECONNECT_NOTICE: STT_RECONNECT_NOTICE,
   formatDuration: formatDuration,
@@ -136,4 +201,5 @@ module.exports = {
   formatVoiceError: formatVoiceError,
   languageLabel: languageLabel,
   collectAvailableLanguages: collectAvailableLanguages,
+  formatPendingStatus: formatPendingStatus,
 };

@@ -3,7 +3,7 @@
 var React = require('react');
 var { CALL_COMMAND_NAME, SIDEBAR_TAB_ID, SIDEBAR_TAB_KIND } = require('../../shared/defaults.js');
 var stylesCss = require('./styles/bundle.js');
-var { createStore } = require('./store.js');
+var { createStore, saveSeenHints, ONBOARD_HINT_KEYS, areHintsActive } = require('./store.js');
 var { insertCss } = require('./transport/rpc.js');
 var { createCallsService } = require('./services/calls.js');
 var { createCatalogService } = require('./services/catalog.js');
@@ -56,11 +56,60 @@ function apply(ctx) {
     return store.get();
   }
 
+  function markHintSeen(key) {
+    if (!key) return;
+    var cur = store.get().seenHints || {};
+    if (cur[key]) return;
+    var next = Object.assign({}, cur);
+    next[key] = true;
+    saveSeenHints(next);
+    store.set({ seenHints: next });
+  }
+
+  function markHintsSeen(keys) {
+    if (!Array.isArray(keys) || !keys.length) return;
+    var cur = store.get().seenHints || {};
+    var next = Object.assign({}, cur);
+    var changed = false;
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k && !next[k]) {
+        next[k] = true;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    saveSeenHints(next);
+    store.set({ seenHints: next });
+  }
+
+  function resetHints() {
+    saveSeenHints({});
+    store.set({ seenHints: {} });
+  }
+
+  function toggleHints() {
+    if (areHintsActive(store.get())) {
+      markHintsSeen(ONBOARD_HINT_KEYS);
+      return false;
+    }
+    resetHints();
+    return true;
+  }
+
+  try {
+    globalThis.__dvlResetHints = resetHints;
+  } catch (_) {}
+
   var rt = {
     ctx: ctx,
     store: store,
     useStore: useStore,
     probe: probe,
+    markHintSeen: markHintSeen,
+    markHintsSeen: markHintsSeen,
+    resetHints: resetHints,
+    toggleHints: toggleHints,
     getLiveGen: function () { return liveGen; },
     bumpLiveGen: function () { return ++liveGen; },
   };
@@ -129,6 +178,14 @@ function apply(ctx) {
   });
 
   if (typeof ctx.inject === 'function') {
+    ctx.inject(['uiWorkspace'], function (scope) {
+      rt.session.setWorkspaceApi(scope.uiWorkspace);
+      scope.effect(function () {
+        return function () {
+          rt.session.setWorkspaceApi(null);
+        };
+      }, 'dvl: workspace navigation binding');
+    });
     ctx.inject(['sidebarRight', 'sidebarRightTabs'], function (scope) {
       rt.calls.setSidebarApi(scope.sidebarRight);
       store.set({ sidebarRightReady: true });
@@ -186,8 +243,11 @@ function apply(ctx) {
       rt.hotkey.install();
     }, 4000);
     var fastPoll = ctx.interval(function () {
-      if (store.get().phase === 'thinking') rt.session.refreshState();
-    }, 1200);
+      var st = store.get();
+      if (st.phase === 'thinking' || (st.pendingTurn && st.pendingTurn.status === 'reconnecting')) {
+        rt.session.refreshState();
+      }
+    }, 1000);
     var onGesture = function () { rt.playback.seedPlayCtx(); };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('pointerdown', onGesture, true);

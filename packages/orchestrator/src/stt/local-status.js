@@ -29,6 +29,18 @@ function findWhisperModelInCache(modelName) {
   return false;
 }
 
+function findSileroModelInCache(modelId) {
+  try {
+    var name = String(modelId || 'v4_ru').trim() || 'v4_ru';
+    var dir = (typeof process !== 'undefined' && process.env && process.env.DSH_SILERO_MODELS_DIR)
+      ? String(process.env.DSH_SILERO_MODELS_DIR)
+      : path.join(os.homedir(), '.dsh', 'silero-models');
+    return fs.existsSync(path.join(dir, name + '.pt'));
+  } catch (_) {
+    return false;
+  }
+}
+
 function candidatePythonExecutables() {
   var candidates = [];
   if (typeof process !== 'undefined' && process.env && process.env[ENV_KEYS.WHISPER_PYTHON]) {
@@ -45,10 +57,15 @@ function candidatePythonExecutables() {
 function probePythonAsync(execFileFn, py, probeCode) {
   return new Promise(function (resolve) {
     try {
+      var probeEnv = Object.assign({}, process.env, { KMP_DUPLICATE_LIB_OK: 'TRUE' });
+      delete probeEnv.GEMINI_API_KEY;
+      delete probeEnv.GOOGLE_API_KEY;
+      delete probeEnv.CARTESIA_API_KEY;
       execFileFn(py, ['-c', probeCode], {
         encoding: 'utf8',
-        timeout: 5000,
+        timeout: 8000,
         windowsHide: true,
+        env: probeEnv,
       }, function (err, stdout) {
         if (err || !stdout) { resolve(null); return; }
         resolve({ py: py, stdout: String(stdout) });
@@ -78,18 +95,34 @@ function detectLocalSttStatus(state, refresh, deps) {
     pythonFound: false,
     python: '',
     fasterWhisperInstalled: false,
+    edgeTtsInstalled: false,
+    sileroInstalled: false,
+    sileroModelInstalled: findSileroModelInCache('v4_ru'),
+    sileroVadInstalled: false,
     cudaAvailable: false,
     models: models,
     installCommand: 'pip install faster-whisper',
+    edgeInstallCommand: 'pip install "edge-tts>=7.3.0"',
+    sileroInstallCommand: 'pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf',
+    sileroVadInstallCommand: 'pip install silero-vad onnxruntime',
   };
   var candidates = (deps && deps.candidates) || candidatePythonExecutables();
   var execFileFn = (deps && deps.execFile) || cp.execFile;
-  var probeCode =
-    'import importlib.util, json; ' +
-    'fw = importlib.util.find_spec("faster_whisper") is not None; ' +
-    'cuda = False; ' +
-    'exec("try:\\n import ctranslate2\\n cuda = bool(ctranslate2.get_supported_compute_types(\'cuda\'))\\nexcept Exception:\\n pass") if fw else None; ' +
-    'print(json.dumps({"fw": fw, "cuda": cuda}))';
+  var probeCode = [
+    'import importlib.util, json',
+    'fw = importlib.util.find_spec("faster_whisper") is not None',
+    'et = importlib.util.find_spec("edge_tts") is not None',
+    'sl = importlib.util.find_spec("torch") is not None',
+    'sv = importlib.util.find_spec("silero_vad") is not None and importlib.util.find_spec("onnxruntime") is not None',
+    'cuda = False',
+    'if fw:',
+    '    try:',
+    '        import ctranslate2',
+    '        cuda = bool(ctranslate2.get_supported_compute_types("cuda"))',
+    '    except Exception:',
+    '        pass',
+    'print(json.dumps({"fw": fw, "et": et, "sl": sl, "sv": sv, "cuda": cuda}))',
+  ].join('\n');
 
   var idx = 0;
   function tryNext() {
@@ -106,9 +139,12 @@ function detectLocalSttStatus(state, refresh, deps) {
         try {
           var parsed = JSON.parse(probe.stdout.trim().split('\n').pop());
           result.fasterWhisperInstalled = !!parsed.fw;
+          result.edgeTtsInstalled = !!parsed.et;
+          result.sileroInstalled = !!parsed.sl;
+          result.sileroVadInstalled = !!parsed.sv;
           result.cudaAvailable = !!parsed.cuda;
         } catch (_) { /* ignore */ }
-        if (result.fasterWhisperInstalled) {
+        if (result.fasterWhisperInstalled && result.edgeTtsInstalled && result.sileroInstalled && result.sileroVadInstalled) {
           state.sttStatusCache = { ts: Date.now(), value: result };
           return result;
         }
@@ -122,6 +158,7 @@ function detectLocalSttStatus(state, refresh, deps) {
 
 module.exports = {
   findWhisperModelInCache: findWhisperModelInCache,
+  findSileroModelInCache: findSileroModelInCache,
   candidatePythonExecutables: candidatePythonExecutables,
   detectLocalSttStatus: detectLocalSttStatus,
 };

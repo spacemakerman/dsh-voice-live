@@ -73,9 +73,10 @@ function createLiveCallButton(React, el, icons, rt) {
         btn.style.setProperty('order', '99', 'important');
         btn.style.setProperty('margin-left', '0', 'important');
 
+        var isOriginCard = !st.callSessionId || !sessionId || sessionId === st.callSessionId;
         if (emptyDraft) {
           for (var hi = 0; hi < sendNodes.length; hi++) sendNodes[hi].style.setProperty('display', 'none', 'important');
-          if (st.liveActive) btn.style.setProperty('display', 'none', 'important');
+          if (st.liveActive && isOriginCard) btn.style.setProperty('display', 'none', 'important');
           else btn.style.removeProperty('display');
         } else {
           for (var ri = 0; ri < sendNodes.length; ri++) sendNodes[ri].style.removeProperty('display');
@@ -83,11 +84,14 @@ function createLiveCallButton(React, el, icons, rt) {
         }
 
         if (card) {
-          if (st.liveActive || st.phase === 'speaking' || st.phase === 'connecting') {
+          if (isOriginCard && (st.liveActive || st.phase === 'speaking' || st.phase === 'connecting')) {
             card.setAttribute('data-dvl-card-live', phaseKeyOf(st));
+            card.setAttribute('data-dvl-glow-mode', st.glowStyle || 'grid');
           } else {
             card.removeAttribute('data-dvl-card-live');
+            card.removeAttribute('data-dvl-glow-mode');
             card.style.removeProperty('--dvl-glow');
+            card.style.removeProperty('--dvl-glow-bright');
             card.style.removeProperty('--dvl-energy');
           }
         }
@@ -117,7 +121,9 @@ function createLiveCallButton(React, el, icons, rt) {
         }
         if (card) {
           card.removeAttribute('data-dvl-card-live');
+          card.removeAttribute('data-dvl-glow-mode');
           card.style.removeProperty('--dvl-glow');
+          card.style.removeProperty('--dvl-glow-bright');
           card.style.removeProperty('--dvl-energy');
           if (rt.glow.refs.card === card) rt.glow.refs.card = null;
         }
@@ -126,10 +132,13 @@ function createLiveCallButton(React, el, icons, rt) {
 
     var pk = phaseKeyOf(s);
     var active = s.liveActive;
+    var isOtherChat = active && !!s.callSessionId && !!sessionId && sessionId !== s.callSessionId;
     var connecting = s.phase === 'connecting';
-    var tip = active
-      ? ('Завершить лайв-чат' + (s.hotkey ? ' (' + s.hotkey + ')' : ''))
-      : ('Начать голосовой лайв-чат' + (s.hotkey ? ' (' + s.hotkey + ')' : ''));
+    var tip = isOtherChat
+      ? 'Идёт лайв-чат в другом чате — вернуться'
+      : (active
+        ? ('Завершить лайв-чат' + (s.hotkey ? ' (' + s.hotkey + ')' : ''))
+        : ('Начать голосовой лайв-чат' + (s.hotkey ? ' (' + s.hotkey + ')' : '')));
 
     var content = connecting
       ? icons.IconSpinner(16)
@@ -147,7 +156,10 @@ function createLiveCallButton(React, el, icons, rt) {
       'aria-label': tip,
       'aria-pressed': active ? 'true' : 'false',
       onMouseDown: function (e) { e.preventDefault(); },
-      onClick: function () { rt.session.toggleLive(sessionId); },
+      onClick: function () {
+        if (isOtherChat) rt.session.returnToCallSession();
+        else rt.session.toggleLive(sessionId);
+      },
     }, content);
   };
 }

@@ -2,8 +2,12 @@
 
 var DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 var DEFAULT_GEMINI_STT_MODEL = 'gemini-transcribe-live-1';
-var DEFAULT_GEMINI_VOICE = 'Kore';
+var DEFAULT_GEMINI_VOICE = 'Aoede';
 var DEFAULT_CARTESIA_MODEL = 'sonic-3.6';
+var DEFAULT_EDGE_TTS_MODEL = 'edge:default';
+var DEFAULT_EDGE_VOICE = 'ru-RU-SvetlanaNeural';
+var DEFAULT_SILERO_TTS_MODEL = 'silero:v4_ru';
+var DEFAULT_SILERO_VOICE = 'xenia';
 var DEFAULT_WHISPER_MODEL = 'large-v3';
 var CARTESIA_VOICES_VERSION = '2026-08-14';
 var CARTESIA_TTS_VERSION = '2024-06-10';
@@ -23,18 +27,49 @@ var CARTESIA_TTS_MODELS = Object.freeze([
   Object.freeze({ id: 'cartesia:sonic-3', label: 'Cartesia Sonic 3 (стабильная)' }),
 ]);
 
+var EDGE_TTS_MODELS = Object.freeze([
+  Object.freeze({ id: 'edge:default', label: 'Edge TTS (бесплатный, быстрый)' }),
+]);
+
+var SILERO_TTS_MODELS = Object.freeze([
+  Object.freeze({ id: 'silero:v4_ru', label: 'Silero v4 RU (локально, офлайн)' }),
+]);
+
+var SILERO_VOICES = Object.freeze([
+  Object.freeze({ value: 'xenia', label: 'Xenia (RU, женский)', gender: 'female', language: 'ru' }),
+  Object.freeze({ value: 'baya', label: 'Baya (RU, женский, быстрая)', gender: 'female', language: 'ru' }),
+  Object.freeze({ value: 'kseniya', label: 'Kseniya (RU, женский)', gender: 'female', language: 'ru' }),
+  Object.freeze({ value: 'aidar', label: 'Aidar (RU, мужской)', gender: 'male', language: 'ru' }),
+  Object.freeze({ value: 'eugene', label: 'Eugene (RU, мужской)', gender: 'male', language: 'ru' }),
+]);
+
+var EDGE_VOICES = Object.freeze([
+  Object.freeze({ value: 'ru-RU-SvetlanaNeural', label: 'Svetlana (RU, женский)', gender: 'female', language: 'ru' }),
+  Object.freeze({ value: 'ru-RU-DmitryNeural', label: 'Dmitry (RU, мужской)', gender: 'male', language: 'ru' }),
+  Object.freeze({ value: 'en-US-AriaNeural', label: 'Aria (EN-US, женский)', gender: 'female', language: 'en' }),
+  Object.freeze({ value: 'en-US-GuyNeural', label: 'Guy (EN-US, мужской)', gender: 'male', language: 'en' }),
+  Object.freeze({ value: 'en-GB-SoniaNeural', label: 'Sonia (EN-GB, женский)', gender: 'female', language: 'en' }),
+  Object.freeze({ value: 'en-GB-RyanNeural', label: 'Ryan (EN-GB, мужской)', gender: 'male', language: 'en' }),
+  Object.freeze({ value: 'de-DE-KatjaNeural', label: 'Katja (DE, женский)', gender: 'female', language: 'de' }),
+  Object.freeze({ value: 'de-DE-ConradNeural', label: 'Conrad (DE, мужской)', gender: 'male', language: 'de' }),
+  Object.freeze({ value: 'fr-FR-DeniseNeural', label: 'Denise (FR, женский)', gender: 'female', language: 'fr' }),
+  Object.freeze({ value: 'fr-FR-HenriNeural', label: 'Henri (FR, мужской)', gender: 'male', language: 'fr' }),
+  Object.freeze({ value: 'es-ES-ElviraNeural', label: 'Elvira (ES, женский)', gender: 'female', language: 'es' }),
+  Object.freeze({ value: 'es-ES-AlvaroNeural', label: 'Alvaro (ES, мужской)', gender: 'male', language: 'es' }),
+]);
+
 var RETIRED_CARTESIA_MODELS = new Set(['sonic', 'sonic-2', 'sonic-turbo', 'sonic-latest']);
 
 var GEMINI_VOICES = Object.freeze([
-  Object.freeze({ value: 'Kore', label: 'Kore (женский)', gender: 'female' }),
   Object.freeze({ value: 'Aoede', label: 'Aoede (женский)', gender: 'female' }),
+  Object.freeze({ value: 'Kore', label: 'Kore (женский)', gender: 'female' }),
   Object.freeze({ value: 'Zephyr', label: 'Zephyr (женский)', gender: 'female' }),
   Object.freeze({ value: 'Puck', label: 'Puck (мужской)', gender: 'male' }),
   Object.freeze({ value: 'Charon', label: 'Charon (мужской)', gender: 'male' }),
   Object.freeze({ value: 'Fenrir', label: 'Fenrir (мужской)', gender: 'male' }),
 ]);
 
-var SUPPORTED_GEMINI_VOICE_NAMES = Object.freeze(['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Zephyr']);
+var SUPPORTED_GEMINI_VOICE_NAMES = Object.freeze(['Aoede', 'Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
 
 var GEMINI_VOICE_GENDERS = Object.freeze({
   Kore: 'female',
@@ -65,6 +100,47 @@ function isCartesiaModel(modelId) {
   return typeof modelId === 'string' && modelId.indexOf('cartesia:') === 0;
 }
 
+function isEdgeModel(modelId) {
+  return typeof modelId === 'string' && modelId.indexOf('edge:') === 0;
+}
+
+function isSileroModel(modelId) {
+  return typeof modelId === 'string' && modelId.indexOf('silero:') === 0;
+}
+
+function ttsProviderOf(modelId) {
+  if (isCartesiaModel(modelId)) return 'cartesia';
+  if (isSileroModel(modelId)) return 'silero';
+  if (isEdgeModel(modelId)) return 'edge';
+  return 'gemini';
+}
+
+function pickFallbackVoice(provider, language, genderFilter) {
+  var lang = String(language || 'ru').trim().toLowerCase();
+  if (lang.indexOf('-') > 0) lang = lang.split('-')[0];
+  var g = (genderFilter === 'female' || genderFilter === 'male') ? genderFilter : '';
+  if (provider === 'gemini') {
+    if (g === 'male') return 'Puck';
+    return DEFAULT_GEMINI_VOICE;
+  }
+  if (provider === 'silero') {
+    if (g === 'male') return 'aidar';
+    return DEFAULT_SILERO_VOICE;
+  }
+  if (provider === 'edge') {
+    var byLang = lang && lang !== 'auto'
+      ? EDGE_VOICES.filter(function (v) { return v.language === lang; })
+      : EDGE_VOICES;
+    var pool = byLang.length ? byLang : EDGE_VOICES;
+    if (g) {
+      var exact = pool.find(function (v) { return v.gender === g; });
+      if (exact) return exact.value;
+    }
+    return pool[0] ? pool[0].value : DEFAULT_EDGE_VOICE;
+  }
+  return DEFAULT_GEMINI_VOICE;
+}
+
 function normalizeCartesiaModelId(modelId) {
   var raw = typeof modelId === 'string' ? modelId.trim() : '';
   if (!raw || RETIRED_CARTESIA_MODELS.has(raw)) return DEFAULT_CARTESIA_MODEL;
@@ -79,6 +155,12 @@ function normalizeTtsModel(modelId) {
     var inner = trimmed.slice('cartesia:'.length);
     return 'cartesia:' + normalizeCartesiaModelId(inner);
   }
+  if (trimmed.indexOf('edge:') === 0) {
+    return trimmed || DEFAULT_EDGE_TTS_MODEL;
+  }
+  if (trimmed.indexOf('silero:') === 0) {
+    return trimmed || DEFAULT_SILERO_TTS_MODEL;
+  }
   return trimmed;
 }
 
@@ -86,6 +168,51 @@ function normalizeSpeechRate(raw) {
   var n = typeof raw === 'number' ? raw : parseFloat(raw);
   if (!isFinite(n)) return 1;
   return Math.max(0.5, Math.min(2.5, Math.round(n * 100) / 100));
+}
+
+var VOICE_PREVIEW_PHRASES_RU = Object.freeze([
+  'Привет! Вот так звучит этот голос в обычном спокойном разговоре.',
+  'Доброе утро! За окном прохладно, но день обещает быть солнечным и лёгким.',
+  'Знаешь, иногда самое лучшее решение приходит, когда просто сделаешь паузу и выдохнешь.',
+  'Проверка дикции и ударений: замки в старинном замке открываются ровно в полночь.',
+  'У меня всё готово! Можем прямо сейчас разобраться с задачей или просто поболтать.',
+  'Интересно, какую интонацию ты услышишь, когда я задам тебе короткий вопрос?',
+  'На улице шёл мягкий вечерний дождь, а в комнате тепло пахло свежим кофе и корицей.',
+  'Коротко по делу: три шага, пятнадцать минут, и результат будет аккуратно сохранён.',
+  'Ого, вот это неожиданный поворот! Расскажи, пожалуйста, подробнее, что случилось.',
+  'Не торопись, я внимательно тебя слушаю и запомню все важные детали.',
+  'Лёгкий ветерок шевелил зелёные листья берёзы, и над озером плыло тихое эхо.',
+  'Если понадобится помощь с кодом, заметками или планами на неделю — смело зови.',
+  'Считаю вместе с тобой: раз, два, три, четыре, пять — слышно ли меня чётко и ровно?',
+  'Хорошая новость: всё прошло без ошибок, и теперь можно спокойно двигаться дальше.',
+  'Иногда тишина в начале фразы помогает почувствовать тембр, глубину и теплоту голоса.',
+  'Надеюсь, тебе приятно меня слушать — давай вместе сделаем этот день продуктивным!',
+]);
+
+var VOICE_PREVIEW_PHRASES_EN = Object.freeze([
+  'Hello! This is how this voice sounds in a calm, natural conversation.',
+  'Good morning! It is cool outside, yet the day promises to be bright and clear.',
+  'Sometimes the best idea arrives right after you pause, breathe, and look closer.',
+  'Here is a quick question: does this tone feel warm, clear, and easy to follow?',
+  'Everything is ready on my end — we can tackle your task or just chat for a minute.',
+  'Rain tapped softly against the window while the room smelled faintly of fresh coffee.',
+  'Quick summary: three small steps, fifteen minutes, and your work is safely saved.',
+  'Oh, that is a surprising twist! Tell me a bit more about how it happened.',
+  'Take your time, I am listening closely and will remember the details that matter.',
+  'Counting clearly with you: one, two, three, four, five — how does the pacing feel?',
+]);
+
+function pickVoicePreviewPhrase(lastIndex, language, randomFn) {
+  var lang = String(language || 'ru').trim().toLowerCase();
+  var pool = lang.indexOf('en') === 0 ? VOICE_PREVIEW_PHRASES_EN : VOICE_PREVIEW_PHRASES_RU;
+  var rng = typeof randomFn === 'function' ? randomFn : Math.random;
+  if (!pool.length) return { index: 0, text: '' };
+  if (pool.length === 1) return { index: 0, text: pool[0] };
+  var idx = Math.floor(rng() * pool.length);
+  if (idx < 0) idx = 0;
+  if (idx >= pool.length) idx = pool.length - 1;
+  if (idx === lastIndex) idx = (idx + 1) % pool.length;
+  return { index: idx, text: pool[idx] };
 }
 
 function parseWhisperModel(modelId, fallback) {
@@ -102,19 +229,34 @@ module.exports = {
   DEFAULT_GEMINI_STT_MODEL: DEFAULT_GEMINI_STT_MODEL,
   DEFAULT_GEMINI_VOICE: DEFAULT_GEMINI_VOICE,
   DEFAULT_CARTESIA_MODEL: DEFAULT_CARTESIA_MODEL,
+  DEFAULT_EDGE_TTS_MODEL: DEFAULT_EDGE_TTS_MODEL,
+  DEFAULT_EDGE_VOICE: DEFAULT_EDGE_VOICE,
+  DEFAULT_SILERO_TTS_MODEL: DEFAULT_SILERO_TTS_MODEL,
+  DEFAULT_SILERO_VOICE: DEFAULT_SILERO_VOICE,
   DEFAULT_WHISPER_MODEL: DEFAULT_WHISPER_MODEL,
   CARTESIA_VOICES_VERSION: CARTESIA_VOICES_VERSION,
   CARTESIA_TTS_VERSION: CARTESIA_TTS_VERSION,
   DEFAULT_SAMPLE_RATE: DEFAULT_SAMPLE_RATE,
   GEMINI_TTS_MODELS: GEMINI_TTS_MODELS,
   CARTESIA_TTS_MODELS: CARTESIA_TTS_MODELS,
+  EDGE_TTS_MODELS: EDGE_TTS_MODELS,
+  EDGE_VOICES: EDGE_VOICES,
+  SILERO_TTS_MODELS: SILERO_TTS_MODELS,
+  SILERO_VOICES: SILERO_VOICES,
   RETIRED_CARTESIA_MODELS: RETIRED_CARTESIA_MODELS,
   GEMINI_VOICES: GEMINI_VOICES,
   SUPPORTED_GEMINI_VOICE_NAMES: SUPPORTED_GEMINI_VOICE_NAMES,
   GEMINI_VOICE_GENDERS: GEMINI_VOICE_GENDERS,
+  VOICE_PREVIEW_PHRASES_RU: VOICE_PREVIEW_PHRASES_RU,
+  VOICE_PREVIEW_PHRASES_EN: VOICE_PREVIEW_PHRASES_EN,
+  pickVoicePreviewPhrase: pickVoicePreviewPhrase,
   CARTESIA_FALLBACK_VOICES: CARTESIA_FALLBACK_VOICES,
   FALLBACK_LANGUAGES: FALLBACK_LANGUAGES,
   isCartesiaModel: isCartesiaModel,
+  isEdgeModel: isEdgeModel,
+  isSileroModel: isSileroModel,
+  ttsProviderOf: ttsProviderOf,
+  pickFallbackVoice: pickFallbackVoice,
   normalizeCartesiaModelId: normalizeCartesiaModelId,
   normalizeTtsModel: normalizeTtsModel,
   normalizeSpeechRate: normalizeSpeechRate,

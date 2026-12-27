@@ -156,7 +156,7 @@ test('speak(): POSTs the exact Gemini request with x-goog-api-key and emits a WA
   const body = JSON.parse(init.body);
   assert.equal(body.contents[0].parts[0].text.includes('Привет, это тест.'), true);
   assert.deepEqual(body.generationConfig.responseModalities, ['AUDIO']);
-  assert.equal(body.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Kore');
+  assert.equal(body.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Aoede');
 
   assert.equal(calls.starts, 1);
   assert.equal(calls.audio.length, 2);

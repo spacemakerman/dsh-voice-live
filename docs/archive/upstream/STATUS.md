@@ -7,7 +7,7 @@ Goal: goal-de0954ea-4860-4e99-b775-0686637f9acf (armed, max 12 rounds).
 
 ## Current architecture (changed this round)
 The orchestrator now ships as a STATIC host-composition plugin loaded from disk:
-- Row added to /Users/yanki/.dsh/profiles/web/cordis.patch.yml (user patch layer):
+- Row added to ~/.dsh/profiles/web/cordis.patch.yml (user patch layer):
   insert id 'deepseek-voice-mode' → name = ABSOLUTE path to
   packages/orchestrator/plugin.cjs (mechanically generated wrapper around host.js;
   regenerate via the python snippet in this file's history or rewrite by hand).

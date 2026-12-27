@@ -5,11 +5,13 @@ var { Fsm } = require('./core/fsm.js');
 var { Captions } = require('./core/captions.js');
 var { SpeakQueue } = require('./core/speak-queue.js');
 var { VoiceChat } = require('./core/voice-chat.js');
+var { PendingTurns } = require('./core/pending-turns.js');
+var { IdleWatchdog } = require('./core/idle-watchdog.js');
 var { IntentRouter } = require('./core/intent-router.js');
 var { ThreadManager } = require('./threads/thread-manager.js');
 var { loadPersistedVoiceSettings, registerSettings, readVoice } = require('./config/settings.js');
 var { loadCallSummariesFromDisk } = require('./calls/call-store.js');
-var { startHelper, stopHelper } = require('./transport/helper-process.js');
+var { startHelper, stopHelper, beginPendingGoodbye } = require('./transport/helper-process.js');
 var { registerUpgrade } = require('./transport/ws-upgrade.js');
 var { mountRpcTransports } = require('./transport/rpc-server.js');
 var { registerEvents } = require('./dsh/events.js');
@@ -47,6 +49,9 @@ function createInitialState(ctx, logger) {
     liveMode: false,
     lastPartial: '',
     lastError: '',
+    lastIdleNotice: '',
+    idleWarning: null,
+    lastUserTurnText: '',
     boundSessionId: null,
     agentProgress: null,
     chatProgress: null,
@@ -77,6 +82,8 @@ function createInitialState(ctx, logger) {
     threads: null,
     router: null,
     voiceChat: null,
+    pendingTurns: null,
+    idleWatchdog: null,
     routeDiag: null,
     tunnel: null,
   };
@@ -97,11 +104,14 @@ module.exports = {
     state.voice = readVoice(state);
     state.muted = !state.voice.enabled;
 
-    state.queue = new SpeakQueue(state);
+    state.queue = new SpeakQueue(state, { taskGapMs: 900 });
     state.threads = new ThreadManager(state, ctx);
     state.threads.refresh().catch(function () {});
     state.router = new IntentRouter(state, ctx, logger);
     state.voiceChat = new VoiceChat(state, ctx, logger);
+    state.pendingTurns = new PendingTurns(state, ctx, logger);
+    state.idleWatchdog = new IdleWatchdog(state, ctx, logger);
+    state.beginGoodbye = function (text) { return beginPendingGoodbye(state, ctx, text, logger); };
     loadCallSummariesFromDisk(state);
 
     var handlers = createRpcHandlers(state, ctx, pkgDir, logger);
@@ -113,7 +123,10 @@ module.exports = {
 
     ctx.effect(function () {
       startHelper(state, ctx, pkgDir, logger);
-      return function () { stopHelper(state, logger); };
+      return function () {
+        if (state.idleWatchdog) state.idleWatchdog.stop();
+        stopHelper(state, logger);
+      };
     });
 
     logger.log('[dsh-voice-live] orchestrator activated');

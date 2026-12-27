@@ -8,6 +8,7 @@ var { releaseThinking } = require('../core/fsm.js');
 var {
   voiceCallsDir,
   ensureCallSession,
+  recordCallEntry,
   loadCallSummariesFromDisk,
   finalizeCallSession,
 } = require('../calls/call-store.js');
@@ -18,6 +19,9 @@ var { closeConn, stopHelper, applyPowerState } = require('../transport/helper-pr
 
 function snapshotState(state) {
   var v = state.voice || readVoice(state);
+  if (state.pendingTurns && typeof state.pendingTurns.checkModelSwitch === 'function') {
+    state.pendingTurns.checkModelSwitch();
+  }
   return {
     phase: state.fsm.phase,
     muted: state.muted,
@@ -25,9 +29,12 @@ function snapshotState(state) {
     liveMode: state.liveMode === true,
     partial: state.lastPartial || '',
     lastError: state.lastError || '',
+    lastIdleNotice: state.lastIdleNotice || '',
+    idleWarning: state.idleWarning || null,
     boundSessionId: state.boundSessionId || null,
     agentProgress: state.agentProgress || null,
     chatProgress: state.chatProgress || null,
+    pendingTurn: (state.pendingTurns && typeof state.pendingTurns.snapshot === 'function') ? state.pendingTurns.snapshot() : null,
     chat: state.chatDiag || null,
     captions: state.captions.recent(50),
     speaking: state.queue.active ? state.queue.active.text : '',
@@ -39,17 +46,20 @@ function snapshotState(state) {
       language: v.language || VOICE_DEFAULTS.language,
     },
     sttBackend: state.sttBackend || null,
+    ttsBackend: state.ttsBackend || null,
     filters: {
       gender: v.ttsGenderFilter || VOICE_DEFAULTS.ttsGenderFilter,
     },
     speakerMuted: v.speakerMuted === true,
     bargeInEnabled: v.bargeInEnabled !== false,
+    vadEngine: v.vadEngine === 'silero' ? 'silero' : (v.vadEngine === 'off' ? 'off' : 'energy'),
     lastCallSummary: state.lastCallSummary || null,
     speechRate: (typeof v.speechRate === 'number' && isFinite(v.speechRate)) ? Math.max(0.5, Math.min(2.5, v.speechRate)) : 1,
     providers: detectProviders(),
     threads: state.threads.rows().length,
     enabled: v.enabled,
     mode: v.mode,
+    hotkey: v.hotkey || '',
     router: state.routeDiag,
   };
 }
@@ -67,16 +77,30 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       var v = readVoice(state);
       if (!v.enabled) return { ok: false, error: { code: 'disabled', message: 'voice disabled' } };
       if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
+      if (state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+        return { ok: false, error: { code: 'model_paused', message: 'Рабочая модель недоступна — голосовой ввод приостановлен.' } };
+      }
       var msg = { type: 'listen.start', commit: 'vad' };
       if (args && (args.commit === 'manual' || args.commit === 'vad')) msg.commit = args.commit;
       if (args && args.ifNeeded) msg.ifNeeded = true;
       if (args && isNonEmptyString(args.language)) msg.language = args.language;
-      if (args && isNonEmptyString(args.sessionId)) {
-        state.boundSessionId = args.sessionId;
-        state.conversationId = args.sessionId;
+      if (args && typeof args.sessionId === 'string') {
+        var nextBoundSid = args.sessionId.trim();
+        state.boundSessionId = nextBoundSid || null;
+        state.conversationId = nextBoundSid || null;
       }
+      var wasLiveMode = state.liveMode === true;
+      var isResume = !!(args && (args.ifNeeded || args.resume));
       state.liveMode = !(args && args.mode === 'ptt');
-      if (state.liveMode) ensureCallSession(state);
+      if (state.liveMode) {
+        ensureCallSession(state);
+        if (state.idleWatchdog) {
+          if (!wasLiveMode || !state.idleWatchdog.active) state.idleWatchdog.start();
+          else if (!isResume) state.idleWatchdog.touchActivity();
+        }
+      } else if (state.idleWatchdog) {
+        state.idleWatchdog.stop();
+      }
       state.lastError = '';
       state.lastPartial = '';
       state.tunnel.sendJson(msg);
@@ -88,6 +112,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.liveMode = false;
       state.listening = false;
       state.lastPartial = '';
+      if (state.idleWatchdog) state.idleWatchdog.stop();
       if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
       state.tunnel.sendJson({ type: 'listen.stop' });
       state.fsm.transition('ready', 'rpc-listen-stop');
@@ -101,14 +126,21 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.fsm.transition('ready', 'rpc-listen-pause');
       return { ok: true };
     },
-    'voice.call.stop': function () {
+    'voice.activity.touch': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      return { ok: true };
+    },
+    'voice.call.stop': function (args) {
+      var reason = (args && args.reason === 'idle') ? 'idle' : 'stop';
+      if (state.idleWatchdog) state.idleWatchdog.stop();
       if (state.voiceChat) state.voiceChat.cancel('call-stop');
+      if (state.pendingTurns && typeof state.pendingTurns.clear === 'function') state.pendingTurns.clear('call-stop');
       state.pendingGoodbye = false;
       state.goodbyeGen = (state.goodbyeGen || 0) + 1;
       state.liveMode = false;
       state.listening = false;
       state.lastPartial = '';
-      finalizeCallSession(state, ctx, 'stop', log);
+      finalizeCallSession(state, ctx, reason, log);
       if (state.conn && !state.conn.closed) {
         state.tunnel.sendJson({ type: 'listen.stop' });
         state.queue.cancelAll();
@@ -166,7 +198,60 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.lastError = '';
       return { ok: true };
     },
+    'voice.chat.send': function (args) {
+      var raw = args && typeof args.text === 'string' ? args.text : '';
+      var text = raw.replace(/\s+/g, ' ').trim();
+      if (!text) return { ok: false, error: { code: 'bad_args', message: 'text expected' } };
+      if (!state.liveMode) return { ok: false, error: { code: 'no_call', message: 'no active voice call' } };
+      if (state.pendingGoodbye) return { ok: false, error: { code: 'call_ending', message: 'call is ending' } };
+      if (!state.router || typeof state.router.route !== 'function') {
+        return { ok: false, error: { code: 'no_router', message: 'voice router unavailable' } };
+      }
+      if (text.length > TIMING.VOICE_CHAT_MAX_INPUT_CHARS) text = text.slice(0, TIMING.VOICE_CHAT_MAX_INPUT_CHARS);
+      state.lastPartial = '';
+      state.lastError = '';
+      if (state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (state.fsm.phase === 'speaking' && state.conn && !state.conn.closed && state.queue) {
+        state.queue.cancelAll();
+      }
+      state.captions.push('transcript', text);
+      recordCallEntry(state, 'user', text, 'typed');
+      if (state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+        var queuedRes = state.pendingTurns.enqueue(text, { source: 'typed', silent: true });
+        return { ok: true, queued: true, count: queuedRes.count };
+      }
+      state.lastUserTurnText = text;
+      state.fsm.transition('thinking', 'typed-input');
+      Promise.resolve().then(function () {
+        return state.router.route(text);
+      }).catch(function (err) {
+        log.error('[dsh-voice-live] typed route failed: ' + String(err && err.message || err));
+      });
+      return { ok: true };
+    },
+    'voice.pending.retry': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (!state.pendingTurns || typeof state.pendingTurns.retryNow !== 'function') {
+        return { ok: false, error: { code: 'no_pending', message: 'nothing pending' } };
+      }
+      return state.pendingTurns.retryNow().then(function (r) {
+        return r && r.ok === false && r.code === 'no_pending'
+          ? { ok: false, error: { code: 'no_pending', message: 'nothing pending' } }
+          : { ok: true };
+      });
+    },
+    'voice.pending.dismiss': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (state.pendingTurns && typeof state.pendingTurns.dismiss === 'function') state.pendingTurns.dismiss();
+      return { ok: true };
+    },
+    'voice.pending.take': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      var saved = (state.pendingTurns && typeof state.pendingTurns.takeText === 'function') ? state.pendingTurns.takeText() : '';
+      return { ok: true, text: saved };
+    },
     'voice.tts.cancel': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
       if (state.conn && !state.conn.closed) {
         state.queue.cancelAll();
       } else {
@@ -178,10 +263,17 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       return { ok: true };
     },
     'voice.agent.cancel': function (args) {
-      if (state.voiceChat) state.voiceChat.cancel('agent-cancel');
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
       var targetId = (args && isNonEmptyString(args.id))
         ? args.id
         : (state.agentProgress && state.agentProgress.sessionId) || state.boundSessionId || state.conversationId;
+      if (state.voiceChat) state.voiceChat.cancel('agent-cancel');
+      if (state.pendingTurns && typeof state.pendingTurns.clear === 'function') state.pendingTurns.clear('agent-cancel');
+      state.chatProgress = null;
+      state.agentProgress = null;
+      if (state.conn && !state.conn.closed && state.queue && typeof state.queue.cancelAll === 'function') {
+        state.queue.cancelAll();
+      }
       if (!isNonEmptyString(targetId)) {
         releaseThinking(state, null, 'agent-cancel');
         return { ok: false, code: 'no_such_thread' };
@@ -228,10 +320,13 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       }
       state.lastError = '';
       var prevVoice = readVoice(state);
+      var nextSttModel = hasOwn(args.patch, 'sttModel') ? String(args.patch.sttModel || '') : String(prevVoice.sttModel || '');
+      var usesLocalVad = nextSttModel === 'auto' || nextSttModel.indexOf('faster-whisper:') === 0;
       var needsRestart = (
         (hasOwn(args.patch, 'voiceName') && args.patch.voiceName !== prevVoice.voiceName) ||
         (hasOwn(args.patch, 'ttsModel') && args.patch.ttsModel !== prevVoice.ttsModel) ||
         (hasOwn(args.patch, 'sttModel') && args.patch.sttModel !== prevVoice.sttModel) ||
+        (usesLocalVad && hasOwn(args.patch, 'vadEngine') && args.patch.vadEngine !== prevVoice.vadEngine) ||
         (hasOwn(args.patch, 'language') && args.patch.language !== prevVoice.language)
       );
       if (!state.settingsRegistered || !svc || typeof svc.update !== 'function') {
@@ -240,9 +335,12 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
           closeConn(state, 1000, log);
           stopHelper(state, log);
         }
+        if (hasOwn(args.patch, 'ttsModel') && args.patch.ttsModel !== prevVoice.ttsModel) {
+          state.ttsBackend = null;
+        }
         applyPowerState(state, ctx, pkgDir, log);
         savePersistedVoiceSettings(state, log);
-        return Promise.resolve({ ok: true, config: readVoice(state) });
+        return Promise.resolve({ ok: true, config: readVoice(state), restarted: needsRestart });
       }
       return svc.update('voice', args.patch).then(function () {
         state.voiceOverrides = Object.assign({}, state.voiceOverrides || {}, args.patch);
@@ -250,9 +348,12 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
           closeConn(state, 1000, log);
           stopHelper(state, log);
         }
+        if (hasOwn(args.patch, 'ttsModel') && args.patch.ttsModel !== prevVoice.ttsModel) {
+          state.ttsBackend = null;
+        }
         applyPowerState(state, ctx, pkgDir, log);
         savePersistedVoiceSettings(state, log);
-        return { ok: true, config: readVoice(state) };
+        return { ok: true, config: readVoice(state), restarted: needsRestart };
       }).catch(function (err) {
         return { ok: false, error: { code: 'update_failed', message: String(err && err.message || err) } };
       });

@@ -65,16 +65,19 @@ function ttsFetch(requests) {
   };
 }
 
-test('defaultEnv reads GEMINI_* variables and defaults the voice to Kore', () => {
+test('defaultEnv reads GEMINI_* variables and defaults the voice to Aoede', () => {
   assert.deepEqual(defaultEnv({}), {
     apiKey: '',
     cartesiaApiKey: '',
-    voiceName: 'Kore',
+    voiceName: 'Aoede',
     ttsModel: undefined,
     sttModel: undefined,
     language: 'ru',
+    genderFilter: 'all',
+    ttsFallback: true,
     whisperModel: undefined,
     whisperPython: undefined,
+    vadEngine: 'energy',
   });
   assert.deepEqual(defaultEnv({
     GEMINI_API_KEY: 'k',
@@ -85,6 +88,7 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Kore', () =>
     GEMINI_TTS_LANGUAGE: 'en',
     DSH_WHISPER_MODEL: 'small',
     DSH_WHISPER_PYTHON: 'python',
+    DSH_VOICE_LIVE_VAD_ENGINE: 'silero',
   }), {
     apiKey: 'k',
     cartesiaApiKey: 'cartesia-k',
@@ -92,9 +96,13 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Kore', () =>
     ttsModel: 'tts-x',
     sttModel: 'stt-x',
     language: 'en',
+    genderFilter: 'all',
+    ttsFallback: true,
     whisperModel: 'small',
     whisperPython: 'python',
+    vadEngine: 'silero',
   });
+  assert.equal(defaultEnv({ DSH_VOICE_LIVE_VAD_ENGINE: 'off' }).vadEngine, 'off');
   assert.equal(defaultEnv({ GOOGLE_API_KEY: 'existing-google-key' }).apiKey, 'existing-google-key');
   assert.equal(
     defaultEnv({ GEMINI_API_KEY: 'preferred', GOOGLE_API_KEY: 'existing-google-key' }).apiKey,
@@ -117,7 +125,7 @@ test('boot: no API key still reaches ready, then stops cleanly', async () => {
     fetchTts: async () => {
       throw new Error('must not fetch without a key');
     },
-    env: {},
+    env: { DSH_VOICE_LIVE_TTS_FALLBACK: '0' },
     exit: () => {},
   });
 
@@ -278,7 +286,7 @@ test('missing API key classifies listen.start as stt_auth and tts.speak as tts_a
       fetched = true;
       throw new Error('must not fetch');
     },
-    env: {},
+    env: { DSH_VOICE_LIVE_TTS_FALLBACK: '0' },
     exit: () => {},
   });
 

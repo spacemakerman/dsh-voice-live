@@ -119,10 +119,23 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
     });
   }
   if (verb === 'interrupt') {
+    var preferredInterruptId = (st.agentProgress && st.agentProgress.sessionId) || st.boundSessionId || st.conversationId;
     if (st.voiceChat) st.voiceChat.cancel('user-interrupt');
-    var t2 = resolveTarget(tm, parsed.threadTitle);
+    if (st.pendingTurns && typeof st.pendingTurns.clear === 'function') st.pendingTurns.clear('user-interrupt');
+    st.chatProgress = null;
+    st.agentProgress = null;
+    if (st.conn && !st.conn.closed && st.queue && typeof st.queue.cancelAll === 'function') {
+      st.queue.cancelAll();
+    }
+    var t2 = null;
+    if (!isNonEmptyString(parsed.threadTitle)) {
+      if (isNonEmptyString(preferredInterruptId) && tm.isLive(preferredInterruptId)) {
+        t2 = { id: preferredInterruptId };
+      }
+    }
+    if (!t2) t2 = resolveTarget(tm, parsed.threadTitle);
     if (!t2) return Promise.resolve({ verb: verb, ok: false, code: 'no_such_thread' });
-    return tm.interrupt(t2.id).then(function (r) { return { verb: verb, ok: r.ok, id: t2.id }; });
+    return tm.interrupt(t2.id, { keepInbox: false }).then(function (r) { return { verb: verb, ok: r.ok, id: t2.id }; });
   }
   if (verb === 'summarize') {
     var t3 = resolveTarget(tm, parsed.threadTitle);

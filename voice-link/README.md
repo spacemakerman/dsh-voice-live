@@ -14,9 +14,11 @@ Dependency-free Node.js >= 22 subprocess that owns outbound WebSocket/REST and l
 | `providers/stt/gemini-live.js` | Gemini Live WebSocket transcription (`gemini-transcribe-live-1`) |
 | `providers/stt/faster-whisper.js` | Local Faster-Whisper session wrapper + `whisper_stt.py` worker |
 | `providers/stt/auto-failover.js` | Gemini Live → Faster-Whisper automatic failover wrapper |
-| `providers/tts/registry.js` | TTS provider dispatcher (`TtsUtterance`) |
+| `providers/tts/registry.js` | TTS provider dispatcher & fallback chain (`Cartesia → Gemini → Edge TTS → Silero`) |
 | `providers/tts/gemini-rest.js` | Gemini REST TTS (`gemini-3.8-flash-lite-tts` default) |
 | `providers/tts/cartesia-rest.js` | Cartesia Sonic REST TTS (`sonic-3.6` default, retired ID migration) |
+| `providers/tts/edge-tts.js` | Optional free Edge TTS warm daemon adapter (`edge_tts_bridge.py`, unofficial endpoint) |
+| `providers/tts/silero-tts.js` | Optional local offline Russian Silero TTS warm daemon (`silero_tts_bridge.py`, official `models.silero.ai` only, CC BY-NC 4.0) |
 | `test/` | Offline tests (`node --test`, fake WS/fetch/spawn) |
 
 Shared defaults, model IDs, and retired-model migrations come from `../packages/shared/`.

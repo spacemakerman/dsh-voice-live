@@ -403,7 +403,7 @@ test('host-injected tts.speak: bare JSON record works with no browser handshake/
 
 test('TTS failure emits tts.error{id} — the host queue terminal (INTEGRATION §4.6)', async () => {
   const fetchTts = async () => jsonResponse({ error: { status: 'PERMISSION_DENIED', message: 'unauthorized' } }, 403);
-  const { sess, bytesOut } = makeSession({ fetchTts });
+  const { sess, bytesOut } = makeSession({ fetchTts, voiceConfig: { ttsFallback: false } });
   sess.injectJson(JSON.stringify({ type: 'tts.speak', id: 'q7', text: 'boom' }));
   await flush();
   const errs = outboundFrames(bytesOut).filter((m) => m && m.type === 'tts.error');

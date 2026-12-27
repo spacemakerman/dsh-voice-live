@@ -216,8 +216,8 @@ async function createHarness(replies) {
   function latest() { return helpers[helpers.length - 1]; }
   function say(text) { latest().stdout.emit('data', makeTunnelRecord({ type: 'stt.committed', text })); }
   function ready(helper) { helper.stdout.emit('data', textRecord({ type: 'ready', proto: 1 })); }
-  async function waitForJson(predicate, label) {
-    return waitFor(() => latest().stdin.jsonMessages.find(predicate), label);
+  async function waitForJson(predicate, label, timeoutMs) {
+    return waitFor(() => latest().stdin.jsonMessages.find(predicate), label, timeoutMs);
   }
 
   return {
@@ -282,12 +282,24 @@ test('explicit work request is acknowledged immediately and delegated to the age
   } finally { await h.close(); }
 });
 
-test('fast-lane model error still produces a tts.speak fallback and never strands thinking', async () => {
+test('fast-lane model error shows silent reconnecting first and produces tts.speak fallback after 5s grace', async () => {
   const h = await createHarness([() => { throw new Error('model broke'); }]);
   try {
     h.say('Ты на связи?');
-    const ttsSpeak = await h.waitForJson((m) => m.type === 'tts.speak', 'fallback tts.speak');
-    assert.match(ttsSpeak.text, /не получилось быстро ответить/i);
+    const earlyState = await waitFor(async () => {
+      const s = await h.rpc('voice.state.get');
+      return s && s.state && s.state.pendingTurn ? s.state : null;
+    }, 'pendingTurn reconnecting');
+    assert.equal(earlyState.chat.kind, 'error');
+    assert.equal(earlyState.chatProgress, null);
+    assert.equal(earlyState.pendingTurn.status, 'reconnecting');
+    assert.equal(h.helpers[h.helpers.length - 1].stdin.jsonMessages.some((m) => m.type === 'tts.speak'), false, 'no loud alert before 5s grace');
+
+    const ttsSpeak = await h.waitForJson((m) => m.type === 'tts.speak', 'fallback tts.speak', 7000);
+    assert.match(ttsSpeak.text, /недоступн/i);
+    assert.match(ttsSpeak.text, /не принимаю голосовые команды/i);
+    assert.match(ttsSpeak.text, /сохранено/i);
+    assert.match(ttsSpeak.text, /в фоне/i);
     const state = await h.rpc('voice.state.get');
     assert.equal(state.state.chat.kind, 'error');
     assert.equal(state.state.chatProgress, null);

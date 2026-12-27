@@ -26,6 +26,19 @@ test('catalog normalizes speech rate and Whisper model ids', () => {
   assert.equal(catalog.parseWhisperModel('auto'), 'large-v3');
 });
 
+test('catalog sets Aoede as default Gemini voice and provides diverse non-repeating preview phrases', () => {
+  assert.equal(catalog.DEFAULT_GEMINI_VOICE, 'Aoede');
+  assert.equal(defaults.VOICE_DEFAULTS.voiceName, 'Aoede');
+  assert.equal(catalog.GEMINI_VOICES[0].value, 'Aoede');
+  assert.ok(catalog.VOICE_PREVIEW_PHRASES_RU.length >= 15);
+  assert.ok(catalog.VOICE_PREVIEW_PHRASES_EN.length >= 10);
+  assert.equal(new Set(catalog.VOICE_PREVIEW_PHRASES_RU).size, catalog.VOICE_PREVIEW_PHRASES_RU.length);
+  const first = catalog.pickVoicePreviewPhrase(-1, 'ru', () => 0);
+  const second = catalog.pickVoicePreviewPhrase(first.index, 'ru', () => 0);
+  assert.notEqual(second.index, first.index);
+  assert.equal(catalog.pickVoicePreviewPhrase(-1, 'en', () => 0).text, catalog.VOICE_PREVIEW_PHRASES_EN[0]);
+});
+
 test('defaults and protocol expose single-source plugin constants', () => {
   assert.equal(defaults.PLUGIN_ID, 'dsh-voice-live');
   assert.equal(defaults.CALL_COMMAND_NAME, 'voice-call');
@@ -55,6 +68,13 @@ test('VoiceChat and router JSON parsers handle fences, plain-text fallback, and 
     textUtils.parseVoiceChatReply('{"action":"delegate","ack":"Сейчас проверю.","task":"Проверь сборку"}'),
     { action: 'delegate', ack: 'Сейчас проверю.', task: 'Проверь сборку' }
   );
+  assert.deepEqual(
+    textUtils.parseVoiceChatReply('{"action":"interrupt","ack":"Останавливаю."}'),
+    { action: 'interrupt', ack: 'Останавливаю.' }
+  );
+  assert.deepEqual(textUtils.deterministicRoute('отмени задачу'), { verb: 'interrupt' });
+  assert.deepEqual(textUtils.deterministicRoute('останови, пожалуйста'), { verb: 'interrupt' });
+  assert.deepEqual(textUtils.deterministicRoute('перестань выполнять работу'), { verb: 'interrupt' });
   assert.deepEqual(
     textUtils.parseVoiceChatReply('Просто текстовый ответ'),
     { action: 'answer', text: 'Просто текстовый ответ' }
@@ -104,7 +124,24 @@ test('speech summarization helpers strip hashes, paths, and function signatures'
 test('goodbye and non-speech classifiers distinguish farewell, sneeze, noise, and speech', () => {
   assert.equal(textUtils.isGoodbyePhrase('пока'), true);
   assert.equal(textUtils.isGoodbyePhrase('ладно до свидания!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Ладно, пока.'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Ну ладно, пока!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Ок, спасибо, до встречи.'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Пока, спасибо!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Всё, отбой.'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Хорошо, закругляемся'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Спасибо, до завтра!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Можешь отключаться'), true);
+  assert.equal(textUtils.isGoodbyePhrase('На сегодня всё, пока-пока'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Alright, goodbye!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Thanks, see you later'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Ладно, пока не делай этого'), false);
+  assert.equal(textUtils.isGoodbyePhrase('Хорошо, пока подождём'), false);
   assert.equal(textUtils.isGoodbyePhrase('Расскажи про погоду'), false);
+  assert.deepEqual(
+    textUtils.parseVoiceChatReply('{"action":"goodbye","text":"До связи!"}'),
+    { action: 'goodbye', text: 'До связи!' }
+  );
   assert.equal(textUtils.classifyNonSpeech('апчхи!'), 'sneeze');
   assert.equal(textUtils.classifyNonSpeech('[кашель]'), 'noise');
   assert.equal(textUtils.classifyNonSpeech('...'), 'noise');

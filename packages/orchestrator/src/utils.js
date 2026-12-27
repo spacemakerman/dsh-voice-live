@@ -1,5 +1,6 @@
 'use strict';
 
+var crypto = require('node:crypto');
 var { isNonEmptyString } = require('../../shared/text-utils.js');
 
 function copyJson(value) {
@@ -11,14 +12,8 @@ function hexOf(n) {
 }
 
 function makeToken(state) {
-  var parts = hexOf(Date.now()) +
-    Math.random().toString(16).slice(2) +
-    hexOf(Date.now() % 7919) +
-    Math.random().toString(16).slice(2) +
-    hexOf(state.tokenSeq++);
-  var hex = parts.replace(/[^0-9a-f]/g, '0');
-  while (hex.length < 32) hex += '0';
-  return hex.slice(0, 32);
+  if (state && typeof state.tokenSeq === 'number') state.tokenSeq++;
+  return crypto.randomBytes(16).toString('hex');
 }
 
 function tokenFromUrl(url) {
@@ -58,6 +53,7 @@ function currentModel(svc) {
 
 function collectStream(stream) {
   var text = '';
+  var streamErr = null;
   return Promise.resolve().then(function () {
     var iter = stream[Symbol.asyncIterator] ? stream[Symbol.asyncIterator]() : stream;
     function step() {
@@ -65,12 +61,41 @@ function collectStream(stream) {
         if (r.done) return;
         var chunk = r.value;
         if (chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text;
-        if (chunk && chunk.type === 'finish') return;
+        if (chunk && chunk.type === 'error') {
+          streamErr = chunk.error || chunk.message || chunk;
+          return;
+        }
+        if (chunk && chunk.type === 'finish') {
+          var reason = chunk.reason;
+          if (reason && (reason.kind === 'error' || reason === 'error')) {
+            streamErr = reason.error || reason.message || reason;
+          } else if (chunk.error) {
+            streamErr = chunk.error;
+          }
+          return;
+        }
         return step();
       });
     }
     return step();
-  }).then(function () { return text; });
+  }).then(function () {
+    if (streamErr) {
+      var msg = typeof streamErr === 'string'
+        ? streamErr
+        : (streamErr && (streamErr.message || streamErr.code || (streamErr.error && streamErr.error.message)));
+      if (!msg) {
+        try { msg = JSON.stringify(streamErr); } catch (_) { msg = 'stream error'; }
+      }
+      var err = streamErr instanceof Error ? streamErr : new Error(String(msg || 'stream error'));
+      if (streamErr && typeof streamErr === 'object') {
+        ['status', 'statusCode', 'code', 'headers', 'retryAfter', 'retryAfterMs', 'cause', 'data'].forEach(function (k) {
+          if (streamErr[k] !== undefined && err[k] === undefined) err[k] = streamErr[k];
+        });
+      }
+      throw err;
+    }
+    return text;
+  });
 }
 
 function defaultTitle(text) {

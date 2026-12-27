@@ -1,64 +1,69 @@
 'use strict';
 
-var { TIMING } = require('../../../shared/defaults.js');
-var { normalizeSpeechRate } = require('../../../shared/catalog.js');
-var { isNonSpeechText } = require('../../../shared/text-utils.js');
+var { normalizeSpeechRate, pickVoicePreviewPhrase } = require('../../../shared/catalog.js');
+var { isNonSpeechText, classifyNonSpeech } = require('../../../shared/text-utils.js');
 var { rpc } = require('../transport/rpc.js');
 var { STT_RECONNECT_NOTICE, isTransientSttResetMessage, formatVoiceError } = require('../utils/format.js');
 
+var IDLE_DROP_FALLBACK = 'Связь автоматически завершена из-за отсутствия активности.';
+
 function createCallSession(rt) {
   var callTimerDisposer = null;
-  var idleLastActivityAt = 0;
-  var idleWarnedAt = 0;
+  var idleWarnNotice = '';
   var idleNotice = '';
+  var pendingGoodbyeEnd = false;
+  var pendingGoodbyeTimer = null;
+  var lastPreviewIdx = -1;
+  var uiWorkspaceApi = null;
+
+  function clearPendingGoodbyeEnd() {
+    pendingGoodbyeEnd = false;
+    if (pendingGoodbyeTimer) {
+      try { pendingGoodbyeTimer(); } catch (_) { /* ignore */ }
+      pendingGoodbyeTimer = null;
+    }
+  }
+
+  function touchHostActivity() {
+    if (rt.store.get().liveActive) rpc('voice.activity.touch');
+  }
 
   function markActivity() {
-    idleLastActivityAt = Date.now();
-    idleWarnedAt = 0;
-    if (idleNotice) {
-      idleNotice = '';
-      if (rt.store.get().errorText === 'Лайв-чат отключён из-за неактивности.') {
-        rt.store.set({ errorText: '' });
-      }
+    var patch = {};
+    if (idleWarnNotice) {
+      if (rt.store.get().switchStatus === idleWarnNotice) patch.switchStatus = '';
+      idleWarnNotice = '';
     }
+    if (idleNotice) {
+      var curErr = rt.store.get().errorText;
+      if (curErr === idleNotice || curErr === IDLE_DROP_FALLBACK || curErr === 'Лайв-чат отключён из-за неактивности.') {
+        patch.errorText = '';
+      }
+      idleNotice = '';
+    }
+    if (Object.keys(patch).length) rt.store.set(patch);
   }
 
   function stopCallTimer() {
     if (callTimerDisposer) { try { callTimerDisposer(); } catch (e) {} callTimerDisposer = null; }
-    idleLastActivityAt = 0;
-    idleWarnedAt = 0;
     rt.store.set({ callStartedAt: 0, callElapsedSec: 0 });
   }
 
   function startCallTimer() {
     stopCallTimer();
     var started = Date.now();
-    idleLastActivityAt = started;
-    idleWarnedAt = 0;
     rt.store.set({ callStartedAt: started, callElapsedSec: 0 });
     callTimerDisposer = rt.ctx.interval(function () {
       var st = rt.store.get();
       if (!st.liveActive) { stopCallTimer(); return; }
       var now = Date.now();
       rt.store.set({ callElapsedSec: Math.max(0, Math.floor((now - started) / 1000)) });
-      if (st.userMuted || st.phase !== 'listening') return;
-      if (!idleWarnedAt && now - idleLastActivityAt >= TIMING.IDLE_WARN_MS) {
-        idleWarnedAt = now;
-        var checkInText = 'Вы ещё здесь? Если нет, я отключусь через пару минут.';
-        rt.store.set({ lastCommitted: '', partial: '', speakingText: checkInText, speakProgress: 0 });
-        rpc('voice.tts.say', { text: checkInText, priority: 1 });
-      } else if (idleWarnedAt && now - idleWarnedAt >= TIMING.IDLE_DROP_MS) {
-        idleNotice = 'Лайв-чат отключён из-за неактивности.';
-        endLiveLocal();
-        rt.store.set({ errorText: idleNotice });
-        rpc('voice.call.stop');
-      }
     }, 1000);
   }
 
   function ensureSttListening() {
     var st = rt.store.get();
-    if (!st.liveActive || st.userMuted) return;
+    if (!st.liveActive || st.userMuted || st.pendingTurn) return;
     if (!rt.mic.state.stream) {
       rt.mic.startMic().then(function (ok) {
         if (ok && rt.store.get().liveActive && !rt.store.get().userMuted) {
@@ -81,6 +86,10 @@ function createCallSession(rt) {
   }
 
   function resumeListeningAfterSpeech(ensureStt) {
+    if (pendingGoodbyeEnd) {
+      endLiveLocal();
+      return;
+    }
     var st = rt.store.get();
     var restoreAfterPreview = rt.mic.state.previewMute === true;
     rt.playback.speakSync.active = false;
@@ -90,8 +99,10 @@ function createCallSession(rt) {
     rt.mic.state.ttsStartedAt = 0;
     rt.mic.state.vadVoiceMs = 0;
     rt.mic.state.vadPreRoll.length = 0;
-    if (st.liveActive && (!st.userMuted || restoreAfterPreview)) {
-      if (!idleWarnedAt) markActivity();
+    if (st.liveActive && st.pendingTurn) {
+      rt.mic.stopMic();
+      rt.store.markLocal({ phase: 'ready', speakingText: '', speakProgress: 0, partial: '' });
+    } else if (st.liveActive && (!st.userMuted || restoreAfterPreview)) {
       var patch = { phase: 'listening', speakingText: '', speakProgress: 0 };
       if (restoreAfterPreview) patch.userMuted = false;
       rt.store.markLocal(patch);
@@ -131,28 +142,47 @@ function createCallSession(rt) {
     });
   }
 
+  function sameJson(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    try { return JSON.stringify(a) === JSON.stringify(b); } catch (_) { return false; }
+  }
+
   function refreshState() {
     if (typeof fetch !== 'function') return Promise.resolve(null);
     return rpc('voice.state.get').then(function (res) {
       var st = res && res.ok ? res.state : null;
       if (!st) return null;
       var cur = rt.store.get();
+      var nextCaptions = Array.isArray(st.captions) ? st.captions : cur.captions;
+      var nextModels = (st.models && typeof st.models === 'object') ? st.models : cur.models;
+      var nextSttBackend = (st.sttBackend && typeof st.sttBackend === 'object') ? st.sttBackend : cur.sttBackend;
+      var nextTtsBackend = (st.ttsBackend && typeof st.ttsBackend === 'object') ? st.ttsBackend : cur.ttsBackend;
+      var nextProviders = (st.providers && typeof st.providers === 'object') ? st.providers : cur.providers;
+      var nextAgentProgress = (st.agentProgress && typeof st.agentProgress === 'object') ? st.agentProgress : null;
+      var nextChatProgress = (st.chatProgress && typeof st.chatProgress === 'object') ? st.chatProgress : null;
+      var nextPendingTurn = (st.pendingTurn && typeof st.pendingTurn === 'object') ? st.pendingTurn : null;
       var patch = {
         powered: st.enabled === true,
         helperReady: !!(st.helper && st.helper.running && st.helper.ready),
         muted: st.muted === true,
-        captions: Array.isArray(st.captions) ? st.captions : cur.captions,
-        models: (st.models && typeof st.models === 'object') ? st.models : cur.models,
-        sttBackend: (st.sttBackend && typeof st.sttBackend === 'object') ? st.sttBackend : cur.sttBackend,
-        providers: (st.providers && typeof st.providers === 'object') ? st.providers : cur.providers,
-        agentProgress: (st.agentProgress && typeof st.agentProgress === 'object') ? st.agentProgress : null,
-        chatProgress: (st.chatProgress && typeof st.chatProgress === 'object') ? st.chatProgress : null,
+        captions: sameJson(cur.captions, nextCaptions) ? cur.captions : nextCaptions,
+        models: sameJson(cur.models, nextModels) ? cur.models : nextModels,
+        sttBackend: sameJson(cur.sttBackend, nextSttBackend) ? cur.sttBackend : nextSttBackend,
+        ttsBackend: sameJson(cur.ttsBackend, nextTtsBackend) ? cur.ttsBackend : nextTtsBackend,
+        providers: sameJson(cur.providers, nextProviders) ? cur.providers : nextProviders,
+        agentProgress: sameJson(cur.agentProgress, nextAgentProgress) ? cur.agentProgress : nextAgentProgress,
+        chatProgress: sameJson(cur.chatProgress, nextChatProgress) ? cur.chatProgress : nextChatProgress,
+        pendingTurn: sameJson(cur.pendingTurn, nextPendingTurn) ? cur.pendingTurn : nextPendingTurn,
       };
+      if (typeof st.hotkey === 'string') patch.hotkey = st.hotkey;
       if (st.lastCallSummary && typeof st.lastCallSummary === 'object' && st.lastCallSummary.id) {
-        var nextCache = Object.assign({}, cur.callSummariesById || {});
-        nextCache[st.lastCallSummary.id] = st.lastCallSummary;
-        patch.callSummariesById = nextCache;
-        patch.lastCallSummary = st.lastCallSummary;
+        if (!cur.lastCallSummary || cur.lastCallSummary.id !== st.lastCallSummary.id || cur.lastCallSummary.status !== st.lastCallSummary.status || cur.lastCallSummary.summary !== st.lastCallSummary.summary) {
+          var nextCache = Object.assign({}, cur.callSummariesById || {});
+          nextCache[st.lastCallSummary.id] = st.lastCallSummary;
+          patch.callSummariesById = nextCache;
+          patch.lastCallSummary = st.lastCallSummary;
+        }
       } else if (st.lastCallSummary === null && !cur.liveActive && cur.lastCallSummary) {
         patch.lastCallSummary = null;
       }
@@ -165,10 +195,23 @@ function createCallSession(rt) {
       if (!withinLocalGuard && typeof st.bargeInEnabled === 'boolean') {
         patch.bargeInEnabled = st.bargeInEnabled;
       }
+      if (!withinLocalGuard && (st.vadEngine === 'silero' || st.vadEngine === 'energy' || st.vadEngine === 'off')) {
+        patch.vadEngine = st.vadEngine;
+      }
       if (!withinLocalGuard && typeof st.speechRate === 'number' && isFinite(st.speechRate)) {
         var clampedRate = normalizeSpeechRate(st.speechRate);
         patch.speechRate = clampedRate;
         rt.playback.applyPlaybackRate(clampedRate);
+      }
+      var hostIdleNotice = (typeof st.lastIdleNotice === 'string' && st.lastIdleNotice) ? st.lastIdleNotice : '';
+      var hostEndedCall = cur.phase !== 'connecting' && cur.liveActive && !pendingGoodbyeEnd && st.liveMode === false && (!withinLocalGuard || !!hostIdleNotice);
+      if (hostEndedCall) {
+        endLiveLocal();
+        if (hostIdleNotice) {
+          idleNotice = hostIdleNotice;
+          rt.store.set({ errorText: hostIdleNotice });
+        }
+        return rt.store.get();
       }
       if (!withinLocalGuard && cur.phase !== 'connecting') {
         if (rt.playback.state.activeCount > 0) {
@@ -180,7 +223,14 @@ function createCallSession(rt) {
             patch.phase = cur.userMuted ? 'ready' : 'listening';
           } else if (st.phase === 'disconnected' && !st.enabled) {
             patch.liveActive = false;
+            patch.callSessionId = '';
             patch.phase = 'disconnected';
+          }
+          if (!cur.callSessionId && st.boundSessionId) patch.callSessionId = String(st.boundSessionId);
+          if (st.idleWarning && typeof st.idleWarning.text === 'string' && st.idleWarning.text && !cur.errorText && !cur.switchStatus) {
+            idleWarnNotice = st.idleWarning.text;
+            patch.switchStatus = st.idleWarning.text;
+            if (!cur.speakingText) patch.speakingText = st.idleWarning.text;
           }
         } else {
           patch.phase = st.phase || 'disconnected';
@@ -195,7 +245,20 @@ function createCallSession(rt) {
           }
         }
       }
+      var prevPending = cur.pendingTurn;
+      var nextPending = patch.pendingTurn;
+      if (nextPending && cur.liveActive) {
+        rt.mic.stopMic();
+        patch.partial = '';
+        if (patch.phase === 'listening' || (!patch.phase && cur.phase === 'listening')) {
+          patch.phase = 'ready';
+        }
+      }
       rt.store.set(patch);
+      if (prevPending && !nextPending && cur.liveActive && !cur.userMuted && rt.playback.state.activeCount <= 0) {
+        ensureSttListening();
+      }
+      if (typeof st.hotkey === 'string') return rt.store.get();
       return rpc('voice.config.get').then(function (cres) {
         if (cres && cres.ok && cres.config) rt.store.set({ hotkey: cres.config.hotkey || '' });
         return rt.store.get();
@@ -213,6 +276,7 @@ function createCallSession(rt) {
   }
 
   function endLiveLocal() {
+    clearPendingGoodbyeEnd();
     rt.bumpLiveGen();
     rt.ws.resetReconnectFlags();
     stopCallTimer();
@@ -222,8 +286,14 @@ function createCallSession(rt) {
     rt.playback.speakSync.duration = 0;
     rt.store.markLocal({
       liveActive: false,
+      callSessionId: '',
       userMuted: false,
       speedOpen: false,
+      quickComposeOpen: false,
+      quickComposeText: '',
+      quickComposeSending: false,
+      quickComposeError: '',
+      pendingTurn: null,
       partial: '',
       speakingText: '',
       speakProgress: 0,
@@ -234,12 +304,18 @@ function createCallSession(rt) {
 
   function startLive(sessionId) {
     rt.playback.seedPlayCtx();
-    if (sessionId) rt.store.set({ activeSessionId: sessionId });
+    var hasExplicitSid = typeof sessionId === 'string';
+    var targetCallSid = hasExplicitSid ? sessionId : (rt.store.get().activeSessionId || '');
+    if (hasExplicitSid) rt.store.set({ activeSessionId: targetCallSid });
     if (rt.probe().length) return;
     var myGen = rt.bumpLiveGen();
+    clearPendingGoodbyeEnd();
+    idleWarnNotice = '';
+    idleNotice = '';
     rt.ws.resetReconnectFlags();
     rt.store.markLocal({
       liveActive: true,
+      callSessionId: targetCallSid,
       userMuted: false,
       lastCallSummary: null,
       phase: 'connecting',
@@ -306,7 +382,13 @@ function createCallSession(rt) {
       rpc('voice.listen.pause');
       if (st.phase === 'listening') rt.store.markLocal({ phase: 'ready' });
     } else {
+      if (st.pendingTurn) {
+        rt.mic.stopMic();
+        rt.store.set({ errorText: '' });
+        return;
+      }
       markActivity();
+      touchHostActivity();
       rt.store.set({ userMuted: false, errorText: '' });
       if (rt.playback.state.activeCount <= 0) {
         rt.store.markLocal({ phase: 'listening' });
@@ -339,10 +421,14 @@ function createCallSession(rt) {
   }
 
   function playVoicePreview() {
-    var text = 'Привет! Вот так звучит этот голос.';
+    var st = rt.store.get();
+    var lang = (st.models && st.models.language) || 'ru';
+    var picked = pickVoicePreviewPhrase(lastPreviewIdx, lang);
+    lastPreviewIdx = picked.index;
+    var text = picked.text || 'Привет! Вот так звучит этот голос.';
     rt.playback.seedPlayCtx();
     markActivity();
-    var st = rt.store.get();
+    touchHostActivity();
     if (st.liveActive && !st.userMuted) {
       rt.mic.state.suppress = true;
       rt.mic.state.previewMute = true;
@@ -365,9 +451,72 @@ function createCallSession(rt) {
   function interruptSpeech() {
     rt.playback.seedPlayCtx();
     markActivity();
+    touchHostActivity();
     rt.playback.bargeIn();
     rpc('voice.error.clear');
     resumeListeningAfterSpeech(true);
+  }
+
+  function retryPendingTurn() {
+    var st = rt.store.get();
+    if (!st.liveActive || !st.pendingTurn) return Promise.resolve({ ok: false });
+    markActivity();
+    rt.store.markLocal({
+      pendingTurn: Object.assign({}, st.pendingTurn, { status: 'retrying', retryAt: 0 }),
+      phase: 'thinking',
+      errorText: '',
+    });
+    return rpc('voice.pending.retry').then(function (res) {
+      refreshState();
+      return res;
+    });
+  }
+
+  function resumeAfterPendingCleared() {
+    var st = rt.store.get();
+    if (!st.liveActive || st.userMuted || st.pendingTurn) return;
+    if (rt.playback.state.activeCount > 0) return;
+    markActivity();
+    rt.store.markLocal({ phase: 'listening', partial: '' });
+    ensureSttListening();
+  }
+
+  function dismissPendingTurn() {
+    return rpc('voice.pending.dismiss').then(function (res) {
+      if (!res || !res.ok) return res;
+      rt.store.set({ pendingTurn: null });
+      resumeAfterPendingCleared();
+      return res;
+    });
+  }
+
+  function takePendingToCompose() {
+    var st = rt.store.get();
+    var fallback = (st.pendingTurn && typeof st.pendingTurn.text === 'string') ? st.pendingTurn.text : '';
+    var inOriginDock = st.dockCount > 0;
+    return rpc('voice.pending.take').then(function (res) {
+      if (!res || !res.ok) return '';
+      rt.store.set({ pendingTurn: null });
+      resumeAfterPendingCleared();
+      var text = (typeof res.text === 'string' && res.text) ? res.text : fallback;
+      if (!text) return '';
+      if (!inOriginDock) {
+        rt.store.set({ quickComposeOpen: true, quickComposeText: text, quickComposeError: '' });
+      } else {
+        rt.store.set({ quickComposeText: text });
+        if (globalThis.navigator && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(text).then(function () {
+            rt.store.set({ switchStatus: 'Текст сохранённого сообщения скопирован в буфер.' });
+            rt.ctx.timeout(function () {
+              if (rt.store.get().switchStatus === 'Текст сохранённого сообщения скопирован в буфер.') {
+                rt.store.set({ switchStatus: '' });
+              }
+            }, 2200);
+          }, function () {});
+        }
+      }
+      return text;
+    });
   }
 
   function dismissError() {
@@ -375,10 +524,86 @@ function createCallSession(rt) {
     rpc('voice.error.clear');
   }
 
+  function toggleQuickCompose() {
+    var st = rt.store.get();
+    if (!st.liveActive) return;
+    rt.store.set({ quickComposeOpen: !st.quickComposeOpen, quickComposeError: '' });
+  }
+
+  function closeQuickCompose() {
+    rt.store.set({ quickComposeOpen: false, quickComposeError: '' });
+  }
+
+  function setQuickComposeText(text) {
+    rt.store.set({ quickComposeText: typeof text === 'string' ? text : '', quickComposeError: '' });
+  }
+
+  function sendQuickCompose() {
+    var st = rt.store.get();
+    if (!st.liveActive || st.quickComposeSending) return Promise.resolve({ ok: false });
+    var text = String(st.quickComposeText || '').replace(/\s+/g, ' ').trim();
+    if (!text) return Promise.resolve({ ok: false });
+    rt.playback.seedPlayCtx();
+    markActivity();
+    if (st.phase === 'speaking') rt.playback.bargeIn();
+    rt.store.markLocal({ quickComposeSending: true, quickComposeError: '' });
+    return rpc('voice.chat.send', { text: text }).then(function (res) {
+      if (!res || !res.ok) {
+        var msg = (res && res.error && res.error.message) || 'Не удалось отправить сообщение.';
+        rt.store.set({ quickComposeSending: false, quickComposeError: msg });
+        return res || { ok: false, error: { message: msg } };
+      }
+      if (res.queued === true) {
+        rt.store.markLocal({
+          quickComposeText: '',
+          quickComposeSending: false,
+          quickComposeError: '',
+          lastCommitted: text,
+          partial: '',
+          errorText: '',
+        });
+        refreshState();
+        return res;
+      }
+      rt.store.markLocal({
+        quickComposeText: '',
+        quickComposeSending: false,
+        quickComposeError: '',
+        lastCommitted: text,
+        partial: '',
+        errorText: '',
+        chatProgress: null,
+        phase: rt.store.get().liveActive ? 'thinking' : 'ready',
+      });
+      return res;
+    }, function (err) {
+      var msg = 'Не удалось отправить сообщение: ' + String(err && err.message || err);
+      rt.store.set({ quickComposeSending: false, quickComposeError: msg });
+      return { ok: false, error: { message: msg } };
+    });
+  }
+
   function bindActiveSession(sessionId) {
     if (!sessionId || rt.store.get().activeSessionId === sessionId) return;
     rt.store.set({ activeSessionId: sessionId });
-    if (rt.store.get().liveActive) rpc('voice.session.bind', { sessionId: sessionId });
+    var st = rt.store.get();
+    if (st.liveActive && (!st.callSessionId || st.callSessionId === sessionId)) {
+      rpc('voice.session.bind', { sessionId: sessionId });
+    }
+  }
+
+  function returnToCallSession() {
+    var target = rt.store.get().callSessionId || rt.store.get().activeSessionId || '';
+    if (!target) return false;
+    if (uiWorkspaceApi && typeof uiWorkspaceApi.openSession === 'function') {
+      try {
+        uiWorkspaceApi.openSession(target);
+        return true;
+      } catch (err) {
+        console.warn('[dvl] failed to return to call session:', err && err.message || err);
+      }
+    }
+    return false;
   }
 
   function handleServer(msg) {
@@ -403,14 +628,15 @@ function createCallSession(rt) {
         }
         break;
       case 'stt.partial': {
-        markActivity();
         var partialStr = typeof msg.text === 'string' ? msg.text : '';
+        var hasRealPartial = !!(partialStr.trim() && !isNonSpeechText(partialStr));
+        if (hasRealPartial) markActivity();
         if (rt.mic.state.bargePaused) {
-          if (partialStr.trim() && !isNonSpeechText(partialStr)) {
+          if (hasRealPartial) {
             rt.mic.clearBargePauseTimer();
             interruptSpeech();
           }
-        } else if (rt.store.get().phase === 'speaking' && partialStr.trim() && !isNonSpeechText(partialStr)) {
+        } else if (rt.store.get().phase === 'speaking' && hasRealPartial) {
           rt.playback.bargeIn();
         }
         rt.store.set({
@@ -421,8 +647,8 @@ function createCallSession(rt) {
         break;
       }
       case 'stt.committed': {
-        markActivity();
         var commitStr = typeof msg.text === 'string' ? msg.text : '';
+        if (commitStr.trim() && classifyNonSpeech(commitStr) === null) markActivity();
         if (rt.mic.state.bargePaused && isNonSpeechText(commitStr)) {
           rt.mic.resumePlaybackAfterBargeNoise();
           rt.store.set({ partial: '' });
@@ -482,18 +708,42 @@ function createCallSession(rt) {
         }
         break;
       }
+      case 'call.idle.warning': {
+        var warnText = (typeof msg.text === 'string' && msg.text.trim())
+          ? msg.text.trim()
+          : 'Вы ещё здесь? Если не будет новых команд, я отключусь через пару минут.';
+        idleWarnNotice = warnText;
+        rt.store.set({
+          lastCommitted: '',
+          partial: '',
+          speakingText: warnText,
+          speakProgress: 0,
+          switchStatus: warnText,
+        });
+        break;
+      }
       case 'call.ended':
+        if (msg.reason === 'goodbye' && rt.playback.state.activeCount > 0) {
+          if (!pendingGoodbyeEnd) {
+            pendingGoodbyeEnd = true;
+            rt.mic.stopMic();
+            stopCallTimer();
+            rt.store.markLocal({ userMuted: false, partial: '', switchStatus: '' });
+            pendingGoodbyeTimer = rt.ctx.timeout(function () {
+              if (pendingGoodbyeEnd) endLiveLocal();
+            }, 15000);
+          }
+          break;
+        }
         endLiveLocal();
+        if (msg.reason === 'idle') {
+          idleNotice = (typeof msg.message === 'string' && msg.message.trim()) ? msg.message.trim() : IDLE_DROP_FALLBACK;
+          rt.store.set({ errorText: idleNotice });
+        }
         break;
       case 'call.summary':
         if (msg.summary && typeof msg.summary === 'object' && msg.summary.id) {
           rt.calls.cacheCallSummary(msg.summary);
-          var sumSid = msg.summary.sessionId ? String(msg.summary.sessionId) : '';
-          var curActiveSid = rt.store.get().activeSessionId || '';
-          if (sumSid && curActiveSid && sumSid === curActiveSid && !rt.calls.hasAutoOpened(msg.summary.id)) {
-            rt.calls.markAutoOpened(msg.summary.id);
-            rt.calls.openVoiceSummaryInSidebar(sumSid, msg.summary.id);
-          }
         }
         break;
       case 'tts.start':
@@ -512,8 +762,30 @@ function createCallSession(rt) {
           errorText: '',
         });
         break;
+      case 'tts.backend':
+        rt.store.set({
+          ttsBackend: {
+            active: (msg.backend === 'cartesia' || msg.backend === 'edge' || msg.backend === 'silero') ? msg.backend : 'gemini',
+            model: typeof msg.model === 'string' ? msg.model : '',
+            fallback: msg.fallback === true,
+          },
+        });
+        break;
+      case 'tts.fallback':
+        rt.store.set({
+          ttsBackend: {
+            active: (msg.to === 'cartesia' || msg.to === 'edge' || msg.to === 'silero') ? msg.to : 'gemini',
+            model: typeof msg.model === 'string' ? msg.model : '',
+            fallback: true,
+          },
+          switchStatus: (typeof msg.message === 'string' && msg.message)
+            ? msg.message
+            : 'Переключаюсь на резервную озвучку…',
+          errorText: '',
+        });
+        break;
       case 'tts.audio':
-        rt.playback.playChunk(msg.id, msg.b64, msg.done === true);
+        rt.playback.playChunk(msg.id, msg.b64, msg.done === true, msg.mime, msg.stream === true);
         break;
       case 'tts.canceled':
         rt.playback.cancelPlayback(msg.id);
@@ -525,7 +797,7 @@ function createCallSession(rt) {
       case 'tts.error': {
         rt.mic.state.suppress = false;
         rt.playback.resetPlayback();
-        rt.store.set({ errorText: 'Озвучка недоступна: ' + formatVoiceError(msg.code, msg.message) });
+        rt.store.set({ errorText: 'Озвучка недоступна: ' + formatVoiceError(msg.code, msg.message, msg.provider) });
         resumeListeningAfterSpeech();
         break;
       }
@@ -556,7 +828,16 @@ function createCallSession(rt) {
     playVoicePreview: playVoicePreview,
     interruptSpeech: interruptSpeech,
     dismissError: dismissError,
+    retryPendingTurn: retryPendingTurn,
+    dismissPendingTurn: dismissPendingTurn,
+    takePendingToCompose: takePendingToCompose,
+    toggleQuickCompose: toggleQuickCompose,
+    closeQuickCompose: closeQuickCompose,
+    setQuickComposeText: setQuickComposeText,
+    sendQuickCompose: sendQuickCompose,
     bindActiveSession: bindActiveSession,
+    setWorkspaceApi: function (api) { uiWorkspaceApi = api; },
+    returnToCallSession: returnToCallSession,
     handleServer: handleServer,
   };
 }

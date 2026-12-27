@@ -80,14 +80,22 @@ function buildCallTranscriptText(entries) {
   return lines.join('\n');
 }
 
-function buildCallSummaryFallback(entries) {
+function buildCallSummaryFallback(entries, reason) {
+  var isIdle = reason === 'idle';
   var userLines = [];
   var assistantCount = 0;
   for (var i = 0; i < entries.length; i++) {
     if (entries[i].role === 'user') userLines.push(entries[i].text);
     else assistantCount += 1;
   }
-  var parts = ['Сообщений: ' + entries.length + ' (пользователь: ' + userLines.length + ', ассистент: ' + assistantCount + ').'];
+  var parts = [];
+  if (isIdle) {
+    parts.push('Связь автоматически завершена из-за отсутствия активности.');
+  }
+  if (!userLines.length && isIdle) {
+    return parts[0];
+  }
+  parts.push('Сообщений: ' + entries.length + ' (пользователь: ' + userLines.length + ', ассистент: ' + assistantCount + ').');
   if (userLines.length) {
     var first = userLines[0];
     if (first.length > 120) first = first.slice(0, 120).trim() + '…';
@@ -292,6 +300,71 @@ function encodeCallMarkerArgs(record) {
   });
 }
 
+function isSessionBlank(state, ctx, sess) {
+  if (!sess) return false;
+  var sq = (state && state.svc && state.svc.sessionQuery) || null;
+  if (!sq && ctx && typeof ctx.get === 'function') {
+    try {
+      sq = ctx.get('sessionQuery');
+      if (sq && state && state.svc) state.svc.sessionQuery = sq;
+    } catch (e) { /* ignore */ }
+  }
+  if (sq && typeof sq.getListMetadata === 'function') {
+    try {
+      var meta = sq.getListMetadata(sess);
+      if (meta && typeof meta.blank === 'boolean') return meta.blank === true;
+    } catch (e) { /* fall through */ }
+  }
+  if (Array.isArray(sess.events)) {
+    for (var i = 0; i < sess.events.length; i++) {
+      if (sess.events[i] && sess.events[i].type === 'turn/start') return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function buildVoiceSessionTitle(record) {
+  var prefix = 'Голосовой звонок';
+  var entries = (record && Array.isArray(record.entries)) ? record.entries : [];
+  var firstUser = '';
+  for (var i = 0; i < entries.length; i++) {
+    var e = entries[i];
+    if (e && e.role === 'user' && isNonEmptyString(e.text)) {
+      firstUser = String(e.text).replace(/\s+/g, ' ').trim();
+      break;
+    }
+  }
+  if (!firstUser) return prefix;
+  if (firstUser.length > 38) {
+    var cut = firstUser.slice(0, 38);
+    var sp = cut.lastIndexOf(' ');
+    firstUser = (sp > 16 ? cut.slice(0, sp) : cut).trim() + '…';
+  }
+  return prefix + ' · ' + firstUser;
+}
+
+function ensureVoiceSessionTitle(state, ctx, sess, record, logger) {
+  if (!sess) return false;
+  var titles = (state && state.svc && state.svc.sessionTitle) || null;
+  if (!titles && ctx && typeof ctx.get === 'function') {
+    try {
+      titles = ctx.get('sessionTitle');
+      if (titles && state && state.svc) state.svc.sessionTitle = titles;
+    } catch (e) { /* ignore */ }
+  }
+  if (!titles || typeof titles.rename !== 'function') return false;
+  try {
+    var existing = typeof titles.get === 'function' ? titles.get(sess) : null;
+    if (existing && isNonEmptyString(existing.title)) return false;
+    titles.rename(sess, buildVoiceSessionTitle(record));
+    return true;
+  } catch (err) {
+    (logger || console).log('[dsh-voice-live:call] session title skipped: ' + String(err && err.message || err));
+    return false;
+  }
+}
+
 function appendCallHistoryStart(state, ctx, record, logger) {
   var log = logger || console;
   if (!state || !record || !isNonEmptyString(record.sessionId)) return '';
@@ -301,16 +374,32 @@ function appendCallHistoryStart(state, ctx, record, logger) {
     return '';
   }
   var commandId = 'vcall-' + record.id;
+  var blankSession = isSessionBlank(state, ctx, sess);
+  var openedTurn = false;
   try {
+    // DSH keeps a session blank (hiding command cards and reusing the chat on "New chat")
+    // until a turn/start event exists. DSH v4 requires turn numbers to start at 1 (strictly
+    // lastTurn + 1); agent-loop will continue from turn 2 on the first real user turn.
+    if (blankSession) {
+      sess.append('turn/start', { turn: 1 });
+      openedTurn = true;
+    }
     sess.append('command/run', {
       commandId: commandId,
       name: CALL_COMMAND_NAME,
       args: encodeCallMarkerArgs(record),
       source: { kind: 'user' },
     });
-    log.log('[dsh-voice-live:call] pinned in chat history: ' + record.sessionId + ' (' + commandId + ')');
+    if (openedTurn) {
+      sess.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      ensureVoiceSessionTitle(state, ctx, sess, record, log);
+    }
+    log.log('[dsh-voice-live:call] pinned in chat history: ' + record.sessionId + ' (' + commandId + (openedTurn ? ', materialized blank chat' : '') + ')');
     return commandId;
   } catch (err) {
+    if (openedTurn) {
+      try { sess.append('turn/end', { turn: 0, reason: { kind: 'completed' } }); } catch (_) {}
+    }
     log.error('[dsh-voice-live:call] history command/run failed: ' + String(err && err.message || err));
     return '';
   }
@@ -333,13 +422,14 @@ function appendCallHistoryDone(state, ctx, sessionId, commandId, summaryText, lo
   }
 }
 
-function summarizeCallWithLlm(state, ctx, entries) {
+function summarizeCallWithLlm(state, ctx, entries, reason) {
   var llm = state && state.svc && state.svc.llm;
   var model = currentModel(state && state.svc);
   var transcript = buildCallTranscriptText(entries);
+  var paused = !!(state && state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause());
   if (transcript.length > 10000) transcript = transcript.slice(-10000);
-  if (!llm || !model.provider || typeof llm.stream !== 'function' || !transcript) {
-    return Promise.resolve(buildCallSummaryFallback(entries));
+  if (paused || !llm || !model.provider || typeof llm.stream !== 'function' || !transcript) {
+    return Promise.resolve(buildCallSummaryFallback(entries, reason));
   }
   var persona = buildVoicePersonaInstruction(state);
   var system = persona ? (VOICE_CALL_SUMMARY_SYSTEM + '\n\n' + persona) : VOICE_CALL_SUMMARY_SYSTEM;
@@ -357,15 +447,19 @@ function summarizeCallWithLlm(state, ctx, entries) {
     return collectStream(llm.stream(options));
   }).then(function (raw) {
     var cleaned = isNonEmptyString(raw) ? String(raw).trim() : '';
-    return cleaned || buildCallSummaryFallback(entries);
+    if (!cleaned) return buildCallSummaryFallback(entries, reason);
+    if (reason === 'idle' && !/неактив|отсутств/i.test(cleaned)) {
+      return 'Связь автоматически завершена из-за отсутствия активности. ' + cleaned;
+    }
+    return cleaned;
   }, function () {
-    return buildCallSummaryFallback(entries);
+    return buildCallSummaryFallback(entries, reason);
   });
   var timerP = ctx.timeout(TIMING.CALL_SUMMARY_TIMEOUT_MS).then(function () {
-    return buildCallSummaryFallback(entries);
+    return buildCallSummaryFallback(entries, reason);
   });
   return Promise.race([callP, timerP]).catch(function () {
-    return buildCallSummaryFallback(entries);
+    return buildCallSummaryFallback(entries, reason);
   });
 }
 
@@ -388,16 +482,28 @@ function finalizeCallSession(state, ctx, reason, logger) {
     filePath: '',
     entries: cs.entries.slice(),
   };
+  var hasUserTurn = record.entries.some(function (e) { return e && e.role === 'user'; });
+  var idleOnly = record.reason === 'idle' && !hasUserTurn;
+  if (idleOnly) {
+    record.status = 'ready';
+    record.summary = 'Связь автоматически завершена из-за отсутствия активности.';
+  }
   writeCallMarkdown(record, log);
   state.lastCallSummary = record;
   upsertCallSummary(state, record);
   var markerCmdId = appendCallHistoryStart(state, ctx, record, log);
   state.captions.push('status', 'call transcript saved (' + record.count + ' msgs): ' + (record.fileName || record.id));
   sendBrowserEvent(state, { type: 'call.summary', summary: record });
-  summarizeCallWithLlm(state, ctx, record.entries).then(function (summaryText) {
+  if (idleOnly) {
+    if (markerCmdId) {
+      appendCallHistoryDone(state, ctx, record.sessionId, markerCmdId, record.summary, log);
+    }
+    return record;
+  }
+  summarizeCallWithLlm(state, ctx, record.entries, record.reason).then(function (summaryText) {
     var updated = Object.assign({}, record, {
       status: 'ready',
-      summary: summaryText || buildCallSummaryFallback(record.entries),
+      summary: summaryText || buildCallSummaryFallback(record.entries, record.reason),
     });
     writeCallMarkdown(updated, log);
     if (state.lastCallSummary && state.lastCallSummary.id === updated.id) {
@@ -424,5 +530,7 @@ module.exports = {
   upsertCallSummary: upsertCallSummary,
   loadCallSummariesFromDisk: loadCallSummariesFromDisk,
   buildCallSummaryFallback: buildCallSummaryFallback,
+  buildVoiceSessionTitle: buildVoiceSessionTitle,
+  isSessionBlank: isSessionBlank,
   finalizeCallSession: finalizeCallSession,
 };

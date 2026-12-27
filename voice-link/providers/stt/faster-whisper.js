@@ -13,6 +13,14 @@ const { spawn } = require('node:child_process');
 const { DEFAULT_WHISPER_MODEL, parseWhisperModel } = require('../../../packages/shared/catalog.js');
 const { ENV_KEYS } = require('../../../packages/shared/defaults.js');
 
+function cleanPythonEnv(extra) {
+  const env = Object.assign({}, process.env, extra);
+  delete env.GEMINI_API_KEY;
+  delete env.GOOGLE_API_KEY;
+  delete env.CARTESIA_API_KEY;
+  return env;
+}
+
 function defaultPythonPath(override) {
   if (override && String(override).trim()) return String(override).trim();
   if (process.env[ENV_KEYS.WHISPER_PYTHON] && process.env[ENV_KEYS.WHISPER_PYTHON].trim()) {
@@ -34,6 +42,7 @@ class WhisperSttSession {
     this.pythonPath = defaultPythonPath(opts.pythonPath);
     this.workerPath = opts.workerPath || path.join(__dirname, 'whisper_stt.py');
     this.language = opts.languageCode || opts.language || 'ru';
+    this.vadEngine = opts.vadEngine === 'silero' ? 'silero' : (opts.vadEngine === 'off' ? 'off' : 'energy');
     this.proc = null;
     this.state = 'idle'; // idle|loading|ready|stopped
     this.stopped = false;
@@ -84,17 +93,18 @@ class WhisperSttSession {
     ];
     if (this.o.device) args.push('--device', String(this.o.device));
     if (this.o.computeType) args.push('--compute-type', String(this.o.computeType));
+    args.push('--vad-engine', this.vadEngine);
 
     let proc;
     try {
       proc = this.spawnFn(this.pythonPath, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
-        env: {
-          ...process.env,
+        env: cleanPythonEnv({
           PYTHONUTF8: '1',
           PYTHONIOENCODING: 'utf-8',
-        },
+          KMP_DUPLICATE_LIB_OK: 'TRUE',
+        }),
       });
     } catch (err) {
       this.stopped = true;

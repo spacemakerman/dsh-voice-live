@@ -54,8 +54,11 @@ function defaultEnv(env) {
     ttsModel: env[ENV_KEYS.TTS_MODEL] || env[ENV_KEYS.LEGACY_TTS_MODEL] || undefined,
     sttModel: env[ENV_KEYS.STT_MODEL] || env[ENV_KEYS.LEGACY_STT_MODEL] || undefined,
     language: env[ENV_KEYS.TTS_LANGUAGE] || env[ENV_KEYS.LEGACY_TTS_LANGUAGE] || 'ru',
+    genderFilter: env[ENV_KEYS.TTS_GENDER_FILTER] || 'all',
+    ttsFallback: env[ENV_KEYS.TTS_FALLBACK] !== '0' && env[ENV_KEYS.TTS_FALLBACK] !== 'false',
     whisperModel: env[ENV_KEYS.WHISPER_MODEL] || undefined,
     whisperPython: env[ENV_KEYS.WHISPER_PYTHON] || undefined,
+    vadEngine: env[ENV_KEYS.VAD_ENGINE] === 'silero' ? 'silero' : (env[ENV_KEYS.VAD_ENGINE] === 'off' ? 'off' : 'energy'),
   };
 }
 
@@ -125,8 +128,11 @@ async function run({
       sttModel: cfg.sttModel,
       cartesiaApiKey: cfg.cartesiaApiKey,
       language: cfg.language,
+      genderFilter: cfg.genderFilter,
+      ttsFallback: cfg.ttsFallback,
       whisperModel: cfg.whisperModel,
       whisperPython: cfg.whisperPython,
+      vadEngine: cfg.vadEngine,
     },
     connectStt,
     fetchTts,

@@ -138,7 +138,7 @@ function createMicController(rt) {
             var stNow = rt.store.get();
             if (stNow.userMuted) return;
             if (mic.suppress) {
-              if (!mic.previewMute && stNow.liveActive && stNow.phase === 'speaking') {
+              if (!mic.previewMute && stNow.liveActive && stNow.phase === 'speaking' && stNow.vadEngine !== 'off' && stNow.bargeInEnabled !== false) {
                 var pcmBuf = encodePcm16(f32, ctxA.sampleRate);
                 mic.vadPreRoll.push(pcmBuf);
                 if (mic.vadPreRoll.length > TIMING.BARGE_IN_PREROLL_MAX) mic.vadPreRoll.shift();

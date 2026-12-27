@@ -3,6 +3,7 @@
 var { TIMING } = require('../../../shared/defaults.js');
 var { extractTypedUserMessage, threadName } = require('../utils.js');
 var { releaseThinking } = require('../core/fsm.js');
+var { classifyModelPause } = require('../core/pending-turns.js');
 var { recordCallEntry } = require('../calls/call-store.js');
 
 function registerEvents(state, ctx, logger) {
@@ -23,6 +24,9 @@ function registerEvents(state, ctx, logger) {
             releaseThinking(state, id, 'reply-expired');
           } else {
             var spoke = state.threads.speakReply(id);
+            if (spoke && state.pendingTurns && typeof state.pendingTurns.markDelivered === 'function') {
+              state.pendingTurns.markDelivered();
+            }
             if (!spoke && w.claimed) releaseThinking(state, id, 'empty-reply');
           }
         } else if (state.agentProgress && state.agentProgress.sessionId === id) {
@@ -40,6 +44,22 @@ function registerEvents(state, ctx, logger) {
       if (!id) return;
       state.threads.announce(id, 'error', 'Задача «' + threadName(state, id) + '» завершилась с ошибкой');
       state.captions.push('error', 'thread error: ' + threadName(state, id));
+      var errObj = payload && (payload.error || payload.reason || payload);
+      var pauseInfo = classifyModelPause('agent_error', errObj);
+      if (pauseInfo && state.liveMode && state.pendingTurns && typeof state.pendingTurns.schedulePause === 'function') {
+        var savedText = state.lastUserTurnText || '';
+        if (!savedText && state.callSession && Array.isArray(state.callSession.entries)) {
+          for (var ei = state.callSession.entries.length - 1; ei >= 0; ei--) {
+            if (state.callSession.entries[ei] && state.callSession.entries[ei].role === 'user') {
+              savedText = state.callSession.entries[ei].text || '';
+              break;
+            }
+          }
+        }
+        if (savedText) {
+          state.pendingTurns.schedulePause(savedText, pauseInfo, { source: 'agent' });
+        }
+      }
       state.replyWatch.delete(id);
       releaseThinking(state, id, 'agent-error');
     } catch (e) { log.error('[dsh-voice-live] agent/error listener: ' + String(e && e.message || e)); }
@@ -86,19 +106,55 @@ function registerEvents(state, ctx, logger) {
       if (!w) {
         var activeSid = state.boundSessionId || state.conversationId;
         if (state.liveMode && activeSid && sid === activeSid) {
+          if (event && (event.type === 'tool/call' || event.type === 'step/start' || event.type === 'assistant/message')) {
+            if (event.type === 'tool/call') {
+              var tdata = event.data || {};
+              var tname = typeof tdata.name === 'string' && tdata.name.length ? tdata.name : '';
+              var tstep = typeof tdata.step === 'number' ? tdata.step : (state.agentProgress && state.agentProgress.step || 0);
+              state.agentProgress = {
+                sessionId: sid,
+                step: tstep,
+                tool: tname,
+                text: tname ? ('Вызываю инструмент: ' + tname) : 'Выполняю инструмент…',
+                busy: true,
+                updatedAt: Date.now(),
+              };
+            } else if (event.type === 'step/start') {
+              var sdata = event.data || {};
+              var snum = typeof sdata.step === 'number' ? sdata.step : ((state.agentProgress && state.agentProgress.step || 0) + 1);
+              state.agentProgress = {
+                sessionId: sid,
+                step: snum,
+                tool: '',
+                text: 'Выполняю шаг ' + snum + '…',
+                busy: true,
+                updatedAt: Date.now(),
+              };
+            } else if (event.data && typeof event.data.step === 'number') {
+              state.agentProgress = {
+                sessionId: sid,
+                step: event.data.step,
+                tool: state.agentProgress && state.agentProgress.tool || '',
+                text: 'Размышляю (шаг ' + event.data.step + ')…',
+                busy: true,
+                updatedAt: Date.now(),
+              };
+            }
+          }
           var typed = extractTypedUserMessage(event);
           if (typed) {
             var newW = state.threads.armReply(sid, typed.id || ('typed-' + Date.now()));
             newW.claimed = true;
             newW.texts = [];
             state.conversationId = sid;
+            if (state.idleWatchdog) state.idleWatchdog.touchActivity();
             if (state.voiceChat) state.voiceChat.remember('user', typed.text);
             recordCallEntry(state, 'user', typed.text, 'typed');
             if (!state.queue.active) {
               var ackLang = state.voice && typeof state.voice.language === 'string'
                 ? state.voice.language.trim().toLowerCase().split('-')[0] : 'ru';
               var ack = ackLang === 'en' ? 'Got your message, checking now.' : 'Вижу сообщение, сейчас посмотрю.';
-              state.queue.push(ack, 1);
+              state.queue.push(ack, 1, { source: 'ack' });
             }
           }
         }

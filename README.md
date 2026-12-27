@@ -1,51 +1,76 @@
-# dsh-voice-live
+# <img src="./icon.svg" alt="dsh-voice-live logo" width="32" height="32" valign="middle" /> dsh-voice-live
 
 Real-time live voice companion and orchestrator plugin for **DeepSeek Harness (DSH)**.
 
 Talk naturally in a continuous live call while staying synced with your working DSH chat: quick conversational turns answer immediately through a fast tool-free lane (`VoiceChat`), real project tasks are acknowledged right away and delegated to the bound agent thread, and completed calls are pinned chronologically in the chat and readable in the Right Sidebar.
 
-> Documentation map for AI agents and contributors: see **[AGENTS.md](./AGENTS.md)**.
+- **Node.js >= 22** · **Zero npm runtime dependencies** · **MIT License**
+- Documentation map for AI agents and contributors: **[AGENTS.md](./AGENTS.md)**
+
+---
 
 ## Features
 
-- **Fast conversational live lane (`VoiceChat`):** low-latency direct LLM replies (no tools, bounded in-memory call history) with unified first-person persona and seamless handoff to the working DSH agent for real work.
-- **Multi-provider TTS:**
+- **Fast conversational live lane (`VoiceChat`):** low-latency direct LLM replies (no tools, bounded in-memory call history) with unified first-person persona and seamless handoff to the working DSH agent.
+- **Multi-provider TTS with automatic fallback (`Cartesia → Gemini → Edge TTS → Silero`):**
   - **Google Gemini REST TTS** (`gemini-3.8-flash-lite-tts` default, plus `gemini-3.8-flash-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts`).
-  - **Cartesia Sonic** (`sonic-3.6` default, `sonic-3.5`, `sonic-3`) with live paginated `/voices` catalog (all languages, cached 5 min) and local language/gender filtering. Retired aliases (`sonic`, `sonic-2`, `sonic-turbo`, `sonic-latest`) automatically migrate to `sonic-3.6`.
+  - **Cartesia Sonic** (`sonic-3.6` default, `sonic-3.5`, `sonic-3`) with live paginated `/voices` catalog (cached 5 min) and local language/gender filtering. Retired IDs auto-migrate to `sonic-3.6`.
+  - **Edge TTS (optional free fallback):** cross-platform Python bridge (`edge-tts>=7.3.0`, MP3, no API key). *See unofficial API disclaimer below.*
+  - **Silero TTS (optional local offline Russian fallback):** `silero:v4_ru` via warm Python daemon (`torch`, `omegaconf`, official `models.silero.ai` only). *See non-commercial license & pickle notice below.*
 - **Multi-backend STT with automatic failover:**
   - **Gemini Live API** (`gemini-transcribe-live-1`, streaming WebSocket transcription).
   - **Local Faster-Whisper** (`large-v3`, `small`, `base`, `tiny`) via Python worker (CUDA or CPU).
-  - **Auto mode:** starts on Gemini Live and seamlessly fails over to Faster-Whisper on auth/protocol/startup timeout or repeated network failures.
-- **Responsive live UX:** native composer dock (`conversation.input.dock`), trailing call button (`conversation.input.right`), directional ambient glow + halftone dot-matrix overlay, word-by-word synced caption, soft pause-and-verify barge-in, non-speech filtering, speech rate (0.5x–2.5x, pitch-preserving), speaker mute, neutral model-switch status bar, and automatic reconnect.
-- **Persistent call summaries:** saved as Markdown in `~/.dsh/voice-calls/call-*.md`, pinned chronologically in the exact chat via `command/run` + `command/done` (`name: 'voice-call'`), and opened in the DSH Right Sidebar tab.
-- **Zero runtime dependencies:** runs directly on Node.js >= 22 with committed deterministic bundles (`plugin.cjs` and `lib/client.js`).
+  - **Auto mode:** starts on Gemini Live and fails over to Faster-Whisper on auth/protocol/startup timeout, overload (`1011`), or repeated network errors.
+  - **Optional Silero VAD** (`silero-vad` + `onnxruntime`) for local speech detection alongside energy VAD / off.
+- **Responsive live UX:** composer dock, trailing call button, directional ambient glow + halftone overlay (4 modes + brightness slider), synced word-by-word caption, soft pause-and-verify barge-in, non-speech filtering, speech rate (`0.5x–2.5x`, pitch-preserving), speaker mute, neutral model-switch bar, and auto-reconnect.
+- **Persistent call summaries:** Markdown transcripts in `~/.dsh/voice-calls/call-*.md`, pinned chronologically in chat via `command/run` + `command/done` (`name: 'voice-call'`), viewable in the Right Sidebar.
 
-## Requirements
+---
 
-- **Node.js >= 22**
-- **DeepSeek Harness** (Desktop or Web profile, DSH 0.3.x verified)
-- At least one API key (kept host-side only, never exposed to the browser):
-  - `GEMINI_API_KEY` (or reuse `GOOGLE_API_KEY` from DSH Google provider settings) for Gemini Live STT and Gemini TTS
-  - `CARTESIA_API_KEY` (optional) for Cartesia Sonic TTS and live voice catalog
-- Optional for local STT failover: Python with `faster-whisper` installed (auto-detected via `DSH_WHISPER_PYTHON`, `~/.dsh/whisper-venv`, or `python` / `python3` on `PATH`).
+## Install with an AI Agent
 
-## Installation
+Give your coding agent this repository URL and the prompt below:
 
-### Through the DSH Desktop app
+> Install the `dsh-voice-live` plugin from `https://github.com/spacemakerman/dsh-voice-live` into my DeepSeek Harness profile. Read `README.md` first, check prerequisites, and **ask my confirmation before** editing `~/.dsh/.credentials.yaml`, installing optional Python packages/models, or choosing cloud vs local providers.
 
-1. Open **Plugins** in the left sidebar.
-2. Click **Add plugin → Install third-party plugin**.
-3. Enter the absolute path to your clone of `dsh-voice-live` and click **Install**.
-4. Restart DSH.
+### Agent installation protocol (checklist)
 
-### Through the DSH CLI
+1. **Pre-check environment:** verify `node -v` is `>= 22`, locate the target DSH profile (`desktop` or `web`), and check whether `python`/`python3` or `~/.dsh/whisper-venv` exists.
+2. **Confirm with the user BEFORE making optional/sensitive changes:**
+   - **Privacy & providers:** explain that Gemini STT/TTS, Cartesia TTS, and Edge TTS send audio/text to cloud servers; only Faster-Whisper and Silero TTS stay local after model download.
+   - **API keys:** ask which key(s) the user wants to configure (`GEMINI_API_KEY` or existing `GOOGLE_API_KEY`, optional `CARTESIA_API_KEY`) — **never print or log key values**.
+   - **Optional local STT:** ask before running `pip install faster-whisper` (and warn that `large-v3` downloads **~3 GB**, `small` ~460 MB, `base` ~145 MB, `tiny` ~75 MB).
+   - **Optional Silero VAD:** ask before running `pip install silero-vad onnxruntime`.
+   - **Optional Edge TTS:** warn that `edge-tts` uses an **unofficial** Microsoft Edge endpoint (risk of blocking/ToS) before installing `pip install "edge-tts>=7.3.0"`.
+   - **Optional Silero TTS:** warn that standard `v4_ru`/`v5_ru` models are **CC BY-NC 4.0 (non-commercial)**, require PyTorch, and load via `torch.package` (`load_pickle`) before installing `pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf`.
+3. **Install plugin:**
+   - Clone to a permanent directory (DSH links the folder without running `npm install`).
+   - Run `dsh plugin --profile <web|desktop> add <ABS_PATH_TO_REPO>` (or guide the user through DSH Desktop: **Plugins → Add plugin → Install third-party plugin**).
+4. **Verify:**
+   - Run `npm run verify` inside the cloned repository (must pass `build:check`, tests, and `check:hygiene`).
+   - Ask the user to **restart DSH Desktop manually** (never kill/restart DSH via Windows Task Scheduler with a console action).
+   - Confirm `[dsh-voice-live]` appears in host logs with no errors.
+5. **Rollback:** `dsh plugin --profile <web|desktop> remove dsh-voice-live`.
+
+---
+
+## Manual Installation
+
+### DSH Desktop
+
+1. Clone this repository to a permanent folder.
+2. Open **Plugins → Add plugin → Install third-party plugin** in DSH Desktop.
+3. Select the absolute path to the cloned `dsh-voice-live` folder and click **Install**.
+4. Restart DSH Desktop manually.
+
+### DSH CLI
 
 ```sh
-git clone <repo-url> dsh-voice-live
+git clone https://github.com/spacemakerman/dsh-voice-live.git
 dsh plugin --profile web add <ABS_PATH_TO_REPO>
 ```
 
-Configure keys in `~/.dsh/.credentials.yaml` (or launch environment):
+Configure API keys in `~/.dsh/.credentials.yaml` (or launch environment):
 
 ```yaml
 version: 1
@@ -54,36 +79,53 @@ refs:
   CARTESIA_API_KEY: <your-cartesia-key> # optional
 ```
 
-Restart the profile and look for `[dsh-voice-live]` in the host logs.
+*(If you already have `GOOGLE_API_KEY` configured for DSH, it is reused automatically for Gemini.)*
 
-**Rollback:**
+### Optional Python Backends
+
+Install only what you need (recommended in `~/.dsh/whisper-venv`, which is auto-detected on Windows, macOS, and Linux):
 
 ```sh
-dsh plugin --profile web remove dsh-voice-live
+pip install faster-whisper                                                  # local STT failover
+pip install silero-vad onnxruntime                                          # local ONNX VAD
+pip install "edge-tts>=7.3.0"                                               # free cloud TTS fallback (unofficial API)
+pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf # local Russian Silero TTS (CC BY-NC 4.0)
 ```
+
+---
+
+## Privacy, Legal & Safety Warnings
+
+- **Cloud data flow:** microphone audio is sent to **Google** when using Gemini Live STT; assistant reply text is sent to **Google** (Gemini TTS), **Cartesia** (Cartesia TTS), or **Microsoft** (Edge TTS). Only Faster-Whisper and Silero TTS process audio/text locally after model download.
+- **Plaintext call logs:** transcripts and summaries are saved unencrypted as Markdown in `~/.dsh/voice-calls/`. Avoid speaking secrets or credentials if your disk is unencrypted.
+- **Unofficial `edge-tts` endpoint:** `edge-tts` accesses Microsoft Edge's undocumented online Read Aloud service, not the official licensed Azure Speech API. Microsoft may rate-limit, change, or block it at any time; verify compliance before commercial use.
+- **Silero model license & pickle loading:** standard `v4_ru` / `v5_ru` models are **CC BY-NC 4.0** (non-commercial use only unless otherwise licensed). Models are fetched **only** from official `https://models.silero.ai/` URLs (optional SHA-256 check via `DSH_SILERO_SHA256_V4_RU` / `DSH_SILERO_SHA256_V5_RU`). If `models.silero.ai` is unreachable on your network, place the verified `.pt` file manually in `~/.dsh/silero-models/`. Note that `torch.package` executes pickle code, so never load untrusted `.pt` files.
+- **Local RPC caveat:** DSH Desktop forwards requests without `Origin`/`Sec-Fetch-Site` headers, so headerless loopback requests from other local processes on the same machine are accepted (see [SECURITY.md](./SECURITY.md)).
+- **Non-affiliation:** independent community plugin, not affiliated with DeepSeek, Google, Cartesia, Microsoft, OpenAI, or Silero Team. You are responsible for API billing, quotas, and third-party Terms of Service.
+
+---
 
 ## Configuration & Persistence
 
-Selected TTS model, voice, language, gender filter, STT model, speech rate, speaker mute, barge-in toggle, and power state are saved atomically (without API keys) to:
+Settings (without API keys) are saved atomically to `~/.dsh/voice-live-settings.json` (auto-reads legacy `~/.dsh/voice-mode-settings.json`). Call transcripts are saved to `~/.dsh/voice-calls/`.
 
-- `~/.dsh/voice-live-settings.json` (override: `DSH_VOICE_LIVE_SETTINGS_PATH`; legacy fallback read from `~/.dsh/voice-mode-settings.json` and `DSH_VOICE_SETTINGS_PATH`).
-
-Call transcripts and summaries are stored in:
-
-- `~/.dsh/voice-calls/` (override: `DSH_VOICE_LIVE_CALLS_DIR`; legacy alias `DSH_VOICE_CALLS_DIR`).
-
-Useful environment overrides:
-
-| Variable | Legacy Alias | Default | Purpose |
+| Environment Variable | Legacy Alias | Default | Purpose |
 | :--- | :--- | :--- | :--- |
-| `DSH_VOICE_LIVE_VOICE_NAME` | `GEMINI_VOICE_NAME` | `Kore` | Default TTS voice |
-| `DSH_VOICE_LIVE_TTS_MODEL` | `GEMINI_TTS_MODEL` | `gemini-3.8-flash-lite-tts` | TTS model id or `cartesia:<model>` |
+| `DSH_VOICE_LIVE_VOICE_NAME` | `GEMINI_VOICE_NAME` | `Aoede` | Default TTS voice |
+| `DSH_VOICE_LIVE_TTS_MODEL` | `GEMINI_TTS_MODEL` | `gemini-3.8-flash-lite-tts` | TTS model id (`cartesia:*`, `edge:default`, `silero:v4_ru`, or Gemini) |
 | `DSH_VOICE_LIVE_STT_MODEL` | `GEMINI_STT_MODEL` | `gemini-transcribe-live-1` | `gemini-transcribe-live-1`, `auto`, or `faster-whisper:<size>` |
 | `DSH_VOICE_LIVE_TTS_LANGUAGE` | `GEMINI_TTS_LANGUAGE` | `ru` | TTS language code (`ru`, `en`, ..., or `auto`) |
+| `DSH_VOICE_LIVE_TTS_GENDER_FILTER` | — | `all` | `all`, `female`, or `male` |
+| `DSH_VOICE_LIVE_TTS_FALLBACK` | — | `1` | Set `0`/`false` to disable TTS fallback chain |
+| `DSH_VOICE_LIVE_VAD_ENGINE` | — | `energy` | `off`, `energy`, or `silero` |
 | `DSH_WHISPER_MODEL` | — | `large-v3` | Default Faster-Whisper model size |
-| `DSH_WHISPER_PYTHON` | — | auto-detect | Explicit Python executable for local STT |
+| `DSH_WHISPER_PYTHON` | — | auto-detect | Explicit Python executable for local workers |
+| `DSH_SILERO_MODELS_DIR` | — | `~/.dsh/silero-models` | Directory for local Silero `.pt` models |
+| `DSH_SILERO_SHA256_V4_RU` | — | *(optional)* | Expected SHA-256 hex digest for `v4_ru.pt` verification |
 
 Slash command in chat: `/voice on|off|status|say <text>`.
+
+---
 
 ## Development & Verification
 
@@ -95,26 +137,16 @@ npm run check:hygiene   # scan for personal paths, secrets, and forbidden files
 npm run verify          # full CI pipeline (build:check + test + check:hygiene)
 ```
 
-Live browser-less probe (consumes API quota):
+---
 
-```sh
-cd voice-link
-GEMINI_API_KEY=... node m0-driver.js <pcm16-16k-mono.raw> "expected transcript"
-```
+## Docs
 
-## Architecture & Docs
-
-- [AGENTS.md](./AGENTS.md) — entry map and workflow protocol for AI agents
-- [docs/architecture.md](./docs/architecture.md) — system layers and module map
-- [docs/protocol.md](./docs/protocol.md) — HTTP RPC, WebSocket, and stdio NDJSON wire contract
-- [docs/providers.md](./docs/providers.md) — adding and configuring STT/TTS providers
-- [docs/dsh-integration.md](./docs/dsh-integration.md) — DSH 0.3 slots, sidebar, events, Electron notes
-- [docs/testing.md](./docs/testing.md) — behavioral testing guide and live verification checklist
-- [docs/adr/](./docs/adr/) — Architecture Decision Records
-- [docs/status.md](./docs/status.md) — current release status and known limits
-- [docs/archive/upstream/](./docs/archive/upstream/) — historical upstream design notes
+- [AGENTS.md](./AGENTS.md) — entry map & workflow protocol for AI agents
+- [docs/architecture.md](./docs/architecture.md) · [docs/protocol.md](./docs/protocol.md) · [docs/providers.md](./docs/providers.md)
+- [docs/dsh-integration.md](./docs/dsh-integration.md) · [docs/testing.md](./docs/testing.md) · [docs/status.md](./docs/status.md)
+- [docs/adr/](./docs/adr/) · [SECURITY.md](./SECURITY.md) · [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)
 
 ## License & Attribution
 
-Licensed under the [MIT License](./LICENSE).
+Licensed under the [MIT License](./LICENSE) (`Copyright (c) 2026 spacemakerman`).
 Initial wire-framing and base orchestrator scaffolding originated from `yankihue/deepseek-harness-voice-mode` (MIT); see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

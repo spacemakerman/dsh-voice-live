@@ -43,6 +43,11 @@ const CONTENT_RULES = [
   { name: 'google-api-key', re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
   { name: 'openai-or-cartesia-key', re: /\bsk(?:_live|_car|-proj)?-[A-Za-z0-9_-]{20,}\b/ },
   { name: 'bearer-secret-literal', re: /x-goog-api-key['"]?\s*[:=]\s*['"](?!<|\$|process\.env)[A-Za-z0-9_-]{20,}['"]/i },
+  { name: 'github-token', re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
+  { name: 'aws-access-key', re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { name: 'slack-token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
+  { name: 'private-key-block', re: /BEGIN [A-Z ]+PRIVATE KEY/ },
+  { name: 'jwt-literal', re: /\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b/ },
 ];
 
 function listFiles() {

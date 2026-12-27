@@ -5,8 +5,19 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { createStore, phaseKeyOf, phaseLabelOf } = require('../packages/client/src/store.js');
 const {
+  ONBOARD_HINT_KEYS,
+  getActiveHintStep,
+  areHintsActive,
+  createStore,
+  phaseKeyOf,
+  phaseLabelOf,
+  GLOW_MODES,
+  normalizeGlowStyle,
+  normalizeGlowBrightness,
+} = require('../packages/client/src/store.js');
+const {
+  formatCallReasonLabel,
   formatDuration,
   formatSpeechRate,
   speechRateIndex,
@@ -14,6 +25,7 @@ const {
   isTransientSttResetMessage,
   languageLabel,
   collectAvailableLanguages,
+  formatPendingStatus,
 } = require('../packages/client/src/utils/format.js');
 const { applyVoiceFilters } = require('../packages/client/src/services/catalog.js');
 const { parseCallMarkerArgs, parseCallIdFromAddress } = require('../packages/client/src/services/calls.js');
@@ -50,12 +62,30 @@ test('language helpers merge catalog languages, pin ru/en, and include fallback 
   assert.ok(collectAvailableLanguages([], 'ru').length > 20);
 });
 
-test('voice error formatting distinguishes quotas, auth, and transient STT resets', () => {
+test('voice error formatting distinguishes quotas, auth, providers, and transient STT resets', () => {
   assert.equal(isTransientSttResetMessage('stt_net', 'WebSocket closed 1008'), true);
+  assert.equal(isTransientSttResetMessage('stt_net', 'STT socket closed unexpectedly (1011: This model is currently experiencing high demand.)'), true);
   assert.match(formatVoiceError('tts_proto', '429 RESOURCE_EXHAUSTED quota'), /лимит/i);
   assert.match(formatVoiceError('tts_proto', 'insufficient balance'), /токены|квота/i);
   assert.match(formatVoiceError('tts_auth', '401 invalid api key'), /API/i);
   assert.match(formatVoiceError('stt_net', 'the operation was aborted'), /Переподключаю/i);
+
+  const edgeErr = formatVoiceError(
+    'tts_net',
+    'ConnectionClosedBeforeAudio: The service closed the connection before sending any audio (close code 1006). Possible rate limiting.',
+    'edge'
+  );
+  assert.match(edgeErr, /Edge TTS/i);
+  assert.doesNotMatch(edgeErr, /Gemini/i);
+  assert.match(formatVoiceError('tts_auth', 'MISSING_EDGE_TTS: pip install edge-tts>=7.3.0', 'edge'), /pip install/i);
+  const cartesiaErr = formatVoiceError('tts_proto', 'Cartesia HTTP 429 quota exceeded', 'cartesia');
+  assert.match(cartesiaErr, /Cartesia/i);
+  assert.doesNotMatch(cartesiaErr, /Gemini/i);
+  const sttErr = formatVoiceError('stt_net', 'WebSocket close code 1006');
+  assert.doesNotMatch(sttErr, /Edge TTS/i);
+  const sileroErr = formatVoiceError('tts_auth', 'MISSING_SILERO: install torch', 'silero');
+  assert.match(sileroErr, /PyTorch/i);
+  assert.doesNotMatch(sileroErr, /Gemini/i);
 });
 
 test('applyVoiceFilters keeps all languages under auto and filters by gender and locale', () => {
@@ -86,6 +116,24 @@ test('call helpers, hotkey matcher, speech rate helpers, and PCM encoder behave 
   assert.equal(encodePcm16(new Float32Array(320), 32000).byteLength, 160 * 2);
 });
 
+test('glow mode and brightness helpers support all four modes and clamp range', () => {
+  assert.deepEqual(GLOW_MODES, ['off', 'aurora', 'grid', 'hybrid']);
+  assert.equal(normalizeGlowStyle('off'), 'off');
+  assert.equal(normalizeGlowStyle('aurora'), 'aurora');
+  assert.equal(normalizeGlowStyle('grid'), 'grid');
+  assert.equal(normalizeGlowStyle('hybrid'), 'hybrid');
+  assert.equal(normalizeGlowStyle('unknown'), 'grid');
+  assert.equal(createStore().get().glowStyle, 'grid');
+  assert.equal(createStore().get().glowBrightness, 0.6);
+  assert.equal(normalizeGlowBrightness(-0.5), 0);
+  assert.equal(normalizeGlowBrightness(1.8), 1);
+  assert.equal(normalizeGlowBrightness('0.35'), 0.35);
+  assert.equal(normalizeGlowBrightness('bad'), 0.6);
+
+  const dockCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/dock.css'), 'utf8');
+  assert.match(dockCss, /\.dvl-glow-group \.dvl-speed-track\s*\{[^}]*flex:\s*none[^}]*height:\s*6px/);
+});
+
 test('dock stylesheet keeps neutral switch bar and red error bar strictly separated', () => {
   const dockCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/dock.css'), 'utf8');
   const switchRule = dockCss.match(/\.dvl-switch-bar\{[^}]*\}/);
@@ -94,4 +142,570 @@ test('dock stylesheet keeps neutral switch bar and red error bar strictly separa
   assert.ok(errorRule, 'missing .dvl-error-bar');
   assert.doesNotMatch(switchRule[0], /danger|error|ef4444|239,\s*68,\s*68|red/i);
   assert.match(errorRule[0], /danger|error-primary/);
+});
+
+test('AmbientGlowOverlay and FallbackPill scope active call UI to origin chat and render return/mute/end capsule', () => {
+  const { createOverlayComponents } = require('../packages/client/src/ui/AmbientGlowOverlay.js');
+  const calls = [];
+  const store = createStore();
+  store.set({
+    liveActive: true,
+    callSessionId: 'session-origin',
+    activeSessionId: 'session-other',
+    phase: 'listening',
+    dockCount: 0,
+    glowStyle: 'hybrid',
+  });
+  const el = (type, props, ...children) => ({ type, props: props || {}, children });
+  const icons = {
+    IconWave: () => 'wave',
+    IconSpinner: () => 'spin',
+    IconMic: () => 'mic',
+    IconMicOff: () => 'mic-off',
+    IconClose: () => 'close',
+    IconPencil: () => 'pencil',
+    IconSendUp: () => 'send-up',
+  };
+  const rt = {
+    useStore: () => store.get(),
+    glow: { refs: {} },
+    session: {
+      returnToCallSession: () => calls.push('return'),
+      toggleUserMute: () => calls.push('mute'),
+      stopLive: () => calls.push('stop'),
+      dismissError: () => calls.push('dismiss'),
+      toggleQuickCompose: () => calls.push('compose-toggle'),
+      closeQuickCompose: () => calls.push('compose-close'),
+      setQuickComposeText: (v) => calls.push('compose-text:' + v),
+      sendQuickCompose: () => calls.push('compose-send'),
+      retryPendingTurn: () => calls.push('pending-retry'),
+      dismissPendingTurn: () => calls.push('pending-dismiss'),
+      takePendingToCompose: () => calls.push('pending-take'),
+    },
+  };
+  const overlays = createOverlayComponents(el, icons, rt);
+
+  assert.equal(overlays.AmbientGlowOverlay(), null, 'no ambient glow in a different chat');
+  const shell = overlays.FallbackPill();
+  assert.ok(shell, 'floating shell rendered when viewing another chat');
+  assert.equal(shell.props.className, 'dvl-float-shell');
+  assert.equal(shell.children[0], null, 'pending cooldown bar hidden by default');
+  assert.equal(shell.children[1], null, 'quick compose popover hidden by default');
+  const row = shell.children[2];
+  assert.equal(row.props.className, 'dvl-float-row');
+  const composeBtn = row.children[0];
+  const capsule = row.children[1];
+  assert.match(composeBtn.props.className, /^dvl-capsule-compose-btn\b/);
+  assert.doesNotMatch(composeBtn.props.className, /dvl-onboard-glow/, 'no onboarding glow on floating compose button');
+  assert.equal(capsule.props.className, 'dvl-float-capsule');
+  assert.equal(capsule.children.length, 3);
+  composeBtn.props.onClick();
+  capsule.children[0].props.onClick();
+  capsule.children[1].props.onClick();
+  capsule.children[2].props.onClick();
+  assert.deepEqual(calls, ['compose-toggle', 'return', 'mute', 'stop']);
+
+  store.set({ quickComposeOpen: true, quickComposeText: 'Привет тихо' });
+  const shellOpen = overlays.FallbackPill();
+  const popover = shellOpen.children[1];
+  assert.ok(popover && popover.props.className === 'dvl-quick-compose', 'quick compose popover shown when opened');
+  const bar = popover.children[0];
+  const input = bar.children[0];
+  const sendBtn = bar.children[1];
+  input.props.onChange({ target: { value: 'Новый текст' } });
+  input.props.onKeyDown({ key: 'Enter', shiftKey: false, preventDefault() {} });
+  input.props.onKeyDown({ key: 'Escape', preventDefault() {} });
+  sendBtn.props.onClick();
+  assert.deepEqual(calls.slice(4), ['compose-text:Новый текст', 'compose-send', 'compose-close', 'compose-send']);
+
+  store.set({
+    quickComposeOpen: false,
+    pendingTurn: {
+      id: 'pt-1',
+      status: 'waiting',
+      kind: 'rate_limit',
+      count: 2,
+      text: 'Длинный важный вопрос',
+      retryAt: Date.now() + 18000,
+    },
+  });
+  const shellPending = overlays.FallbackPill();
+  const pendingBar = shellPending.children[0];
+  assert.ok(pendingBar && /dvl-pending-bar/.test(pendingBar.props.className), 'neutral pending bar rendered');
+  assert.match(shellPending.children[2].children[1].children[0].props.className, /dvl-capsule-orb-cooldown/);
+  assert.equal(shellPending.children[2].children[1].children[1].props.disabled, true, 'mic button locked while working model is unavailable');
+  assert.equal(phaseLabelOf(store.get()), 'Ввод на паузе');
+  pendingBar.children[0].children[2].props.onClick();
+  pendingBar.children[2].children[0].props.onClick();
+  pendingBar.children[2].children[1].props.onClick();
+  assert.deepEqual(calls.slice(8), ['pending-dismiss', 'pending-retry', 'pending-take']);
+  assert.match(formatPendingStatus({ status: 'waiting', kind: 'rate_limit', count: 2, retryAt: 10000 + 18000 }, 10000), /жду в фоне/i);
+  assert.match(formatPendingStatus({ status: 'waiting', kind: 'model_error', count: 1, failedProbes: 2 }), /проверка #2 не пройдена/i);
+  assert.match(formatPendingStatus({ status: 'waiting_passive', kind: 'rate_limit', count: 1 }), /жду ответа модели в фоне/i);
+  assert.match(formatPendingStatus({ status: 'exhausted', kind: 'quota_daily', count: 1 }), /исчерпан/i);
+
+  store.set({ activeSessionId: 'session-origin', dockCount: 1 });
+  assert.ok(overlays.AmbientGlowOverlay(), 'ambient glow shown in origin chat');
+  assert.equal(overlays.FallbackPill(), null, 'capsule hidden while origin dock is visible');
+});
+
+test('pending cooldown stylesheet stays neutral without red danger tokens', () => {
+  const dockCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/dock.css'), 'utf8');
+  const baseCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/base.css'), 'utf8');
+  const pendingRule = dockCss.match(/\.dvl-pending-bar\s*\{[^}]*\}/);
+  const reconnectRule = dockCss.match(/\.dvl-pending-reconnecting\s*\{[^}]*\}/);
+  assert.ok(pendingRule, 'missing .dvl-pending-bar');
+  assert.ok(reconnectRule, 'missing .dvl-pending-reconnecting');
+  assert.doesNotMatch(pendingRule[0], /danger|error|ef4444|239,\s*68,\s*68|red/i);
+  assert.doesNotMatch(reconnectRule[0], /danger|error|ef4444|239,\s*68,\s*68|red/i);
+  assert.match(dockCss, /@keyframes dvlReconnectSlide/);
+  assert.match(baseCss, /prefers-reduced-motion:\s*reduce[\s\S]*?\.dvl-reconnect-fill/);
+  assert.equal(formatPendingStatus({ status: 'reconnecting', kind: 'timeout', count: 1 }), 'Переподключаюсь к рабочей модели…');
+  const st = createStore();
+  st.set({ liveActive: true, phase: 'ready', pendingTurn: { id: 'pt-r', status: 'reconnecting', kind: 'timeout', count: 1 } });
+  assert.equal(phaseKeyOf(st.get()), 'connecting');
+  assert.equal(phaseLabelOf(st.get()), 'Переподключаюсь…');
+});
+
+test('floating capsule blue button pulses distinctly only when AI is speaking and honors reduced motion', () => {
+  const dockCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/dock.css'), 'utf8');
+  const baseCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/base.css'), 'utf8');
+
+  const baseOrbRule = dockCss.match(/\.dvl-capsule-orb-btn\s*\{[^}]*\}/);
+  const speakOrbRule = dockCss.match(/\.dvl-capsule-orb-speaking\s*\{[^}]*\}/);
+  assert.ok(baseOrbRule, 'missing .dvl-capsule-orb-btn');
+  assert.ok(speakOrbRule, 'missing .dvl-capsule-orb-speaking');
+  assert.match(baseOrbRule[0], /animation:\s*none/);
+  assert.match(speakOrbRule[0], /animation:\s*dvlCapsuleSpeakPulse\b/);
+  assert.match(dockCss, /@keyframes dvlCapsuleSpeakPulse\s*\{[\s\S]*?transform:\s*scale\(1\.09\)/);
+  assert.match(dockCss, /\.dvl-capsule-orb-speaking svg path\s*\{[^}]*animation:\s*dvlWaveBar\b/);
+  assert.match(baseCss, /prefers-reduced-motion:\s*reduce[\s\S]*?\.dvl-capsule-orb-speaking/);
+});
+
+test('spoken caption sweeps smoothly from muted gray to primary reading color without blue word highlight', () => {
+  const dockCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/dock.css'), 'utf8');
+  const activeWordRule = dockCss.match(/\.dvl-word-done,\s*\.dvl-word-now\s*\{[^}]*\}/);
+  assert.ok(activeWordRule, 'missing combined .dvl-word-done, .dvl-word-now rule');
+  assert.match(activeWordRule[0], /--dsw-alias-label-primary/);
+  assert.doesNotMatch(activeWordRule[0], /4d6bfe|state-business-primary/i);
+});
+
+test('settings gear button exposes clear pressed state and tooltip when drawer is open', () => {
+  const baseCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/base.css'), 'utf8');
+  const dockSrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/LiveVoiceDock.js'), 'utf8');
+  assert.match(dockSrc, /dvl-settings-btn-open/);
+  assert.match(dockSrc, /Свернуть настройки/);
+  assert.match(dockSrc, /'aria-expanded':\s*s\.drawerOpen/);
+  assert.match(baseCss, /\.dvl-settings-btn-open\s*\{[^}]*box-shadow:/);
+  assert.match(baseCss, /\.dvl-settings-btn-open svg\s*\{[^}]*rotate\(35deg\)/);
+});
+
+test('ending a voice call caches summary without auto-opening the right sidebar', () => {
+  const sessionSrc = fs.readFileSync(path.join(root, 'packages/client/src/call/session.js'), 'utf8');
+  const summaryBlock = sessionSrc.match(/case 'call\.summary':[\s\S]*?break;/);
+  assert.ok(summaryBlock, 'missing call.summary handler');
+  assert.match(summaryBlock[0], /cacheCallSummary/);
+  assert.doesNotMatch(summaryBlock[0], /openVoiceSummaryInSidebar/);
+});
+
+test('sidebar transcript uses messenger-style left/right bubbles with adaptive widths', () => {
+  const sidebarCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/sidebar.css'), 'utf8');
+  assert.match(sidebarCss, /\.dvl-sb-turn\s*\{[^}]*max-width:\s*82%[^}]*width:\s*fit-content/);
+  assert.match(sidebarCss, /\.dvl-sb-turn-ai\s*\{[^}]*align-self:\s*flex-start/);
+  assert.match(sidebarCss, /\.dvl-sb-turn-user\s*\{[^}]*align-self:\s*flex-end/);
+});
+
+test('onboarding hints follow strict sequential order with no extra highlights', () => {
+  const baseCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/base.css'), 'utf8');
+  const dockCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/dock.css'), 'utf8');
+  const cardSrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/VoiceCallCard.js'), 'utf8');
+  const dockSrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/LiveVoiceDock.js'), 'utf8');
+  const overlaySrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/AmbientGlowOverlay.js'), 'utf8');
+
+  assert.deepEqual(ONBOARD_HINT_KEYS, ['settings_open', 'settings_close', 'glow', 'hint_reset', 'summary']);
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: {} }), 'settings_open');
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: true, seenHints: { settings_open: true } }), 'settings_close');
+  // Edge case: restarting a live call with closed drawer after opening once does not deadlock.
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: { settings_open: true } }), 'settings_open');
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: { settings_open: true, settings_close: true } }), 'glow');
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: { settings_open: true, settings_close: true, glow: true } }), 'hint_reset');
+  assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true } }), null);
+  assert.equal(getActiveHintStep({ liveActive: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true } }), 'summary');
+  assert.equal(getActiveHintStep({ liveActive: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true, summary: true } }), null);
+
+  assert.equal(areHintsActive({ liveActive: true, seenHints: { settings_open: true, settings_close: true, glow: true } }), true);
+  assert.equal(areHintsActive({ liveActive: true, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true } }), false);
+  assert.equal(areHintsActive({ liveActive: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true } }), true);
+  assert.equal(areHintsActive({ liveActive: false, seenHints: { settings_open: true, settings_close: true, glow: true, hint_reset: true, summary: true } }), false);
+
+  assert.match(baseCss, /@keyframes dvlOnboardGlow/);
+  assert.match(baseCss, /\.dvl-onboard-tip-left/);
+  assert.match(baseCss, /prefers-reduced-motion:\s*reduce[\s\S]*?\.dvl-onboard-glow[\s\S]*?\.dvl-hint-reset-corner-active/);
+  assert.match(dockCss, /\.dvl-hint-reset-corner-active/);
+  assert.match(dockSrc, /markHintSeen\('settings_open'\)/);
+  assert.match(dockSrc, /markHintSeen\('settings_close'\)/);
+  assert.match(dockSrc, /markHintSeen\('glow'\)/);
+  assert.match(dockSrc, /markHintSeen\('hint_reset'\)/);
+  assert.match(dockSrc, /toggleHints/);
+  assert.match(dockSrc, /dvl-hint-reset-corner-active/);
+  assert.match(cardSrc, /!s\.liveActive && getActiveHintStep\(s\) === 'summary'/);
+  assert.match(cardSrc, /markHintSeen\('summary'\)/);
+  assert.doesNotMatch(cardSrc, /showHeaderHint/, 'header summary button must not show onboarding highlight');
+  assert.doesNotMatch(overlaySrc, /dvl-onboard-/, 'floating capsule must not show onboarding highlight');
+
+  const panelRule = dockCss.match(/\.dvl-dock-panel\s*\{[^}]*\}/);
+  const bgRule = dockCss.match(/\.dvl-dock-bg\s*\{[^}]*\}/);
+  assert.ok(panelRule, 'missing .dvl-dock-panel');
+  assert.doesNotMatch(panelRule[0], /overflow:\s*hidden/, 'dock panel must not clip upward onboarding tips');
+  assert.ok(bgRule, 'missing .dvl-dock-bg');
+  assert.match(bgRule[0], /overflow:\s*hidden/);
+  assert.match(bgRule[0], /border-radius:\s*inherit/);
+  assert.match(dockSrc, /dvl-dock-bg[\s\S]*?dvl-dock-dots-canvas[\s\S]*?dvl-aurora/);
+});
+
+test('dismissing or taking a pending turn resumes listening only when call is live, unmuted, and silent', async () => {
+  const { createCallSession } = require('../packages/client/src/call/session.js');
+  const prevFetch = globalThis.fetch;
+  const rpcCalls = [];
+  let micStarts = 0;
+  let nextRpcOk = true;
+  let nextRpcText = 'Сохранённая фраза';
+
+  globalThis.fetch = async (url, opts) => {
+    const method = String(url).split('/').pop();
+    const body = opts && opts.body ? JSON.parse(opts.body) : {};
+    rpcCalls.push({ method, body });
+    if (!nextRpcOk) return { ok: true, json: async () => ({ ok: false }) };
+    if (method === 'voice.pending.take') return { ok: true, json: async () => ({ ok: true, text: nextRpcText }) };
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+
+  try {
+    const store = createStore();
+    const rt = {
+      ctx: { interval: () => () => {}, timeout: () => () => {} },
+      store,
+      mic: {
+        state: { stream: null, previewMute: false, suppress: false, ttsStartedAt: 0, vadVoiceMs: 0, vadPreRoll: [] },
+        startMic: async () => { micStarts += 1; return true; },
+        stopMic: () => { rt.mic.state.stream = null; },
+      },
+      playback: {
+        state: { activeCount: 0 },
+        speakSync: { active: false, duration: 0 },
+        seedPlayCtx: () => {},
+        applySpeakerGain: () => {},
+        applyPlaybackRate: () => {},
+        resetPlayback: () => {},
+      },
+    };
+    const session = createCallSession(rt);
+
+    // 1. Live, unmuted, no TTS -> dismiss resumes listening and restarts mic + STT with ifNeeded: true.
+    store.set({ liveActive: true, activeSessionId: 's1', userMuted: false, phase: 'ready', pendingTurn: { id: 'p1', status: 'reconnecting', text: 'Привет' } });
+    await session.dismissPendingTurn();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(store.get().pendingTurn, null);
+    assert.equal(store.get().phase, 'listening');
+    assert.equal(micStarts, 1);
+    const listenCall = rpcCalls.find((c) => c.method === 'voice.listen.start');
+    assert.ok(listenCall && listenCall.body.ifNeeded === true);
+
+    // 2. User muted -> dismiss clears pending without restarting mic/STT.
+    rpcCalls.length = 0;
+    micStarts = 0;
+    store.set({ userMuted: true, phase: 'ready', pendingTurn: { id: 'p2', status: 'waiting', text: 'Тест' } });
+    await session.dismissPendingTurn();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(store.get().pendingTurn, null);
+    assert.equal(store.get().phase, 'ready');
+    assert.equal(micStarts, 0);
+    assert.equal(rpcCalls.some((c) => c.method === 'voice.listen.start'), false);
+
+    // 3. Active TTS playback -> take clears pending and populates compose without interrupting playback.
+    rpcCalls.length = 0;
+    store.set({ userMuted: false, dockCount: 0, phase: 'speaking', pendingTurn: { id: 'p3', status: 'waiting', text: 'Фраза' } });
+    rt.playback.state.activeCount = 1;
+    const taken = await session.takePendingToCompose();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(taken, 'Сохранённая фраза');
+    assert.equal(store.get().pendingTurn, null);
+    assert.equal(store.get().phase, 'speaking');
+    assert.equal(micStarts, 0);
+
+    // 4. Silent live call -> take clears pending and resumes listening.
+    rpcCalls.length = 0;
+    rt.playback.state.activeCount = 0;
+    store.set({ phase: 'ready', pendingTurn: { id: 'p4', status: 'waiting', text: 'Ещё раз' } });
+    await session.takePendingToCompose();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(store.get().pendingTurn, null);
+    assert.equal(store.get().phase, 'listening');
+    assert.equal(micStarts, 1);
+
+    // 5. Failed RPC -> pendingTurn is kept untouched and mic is not restarted.
+    micStarts = 0;
+    nextRpcOk = false;
+    store.set({ phase: 'ready', pendingTurn: { id: 'p5', status: 'waiting', text: 'Не удалять' } });
+    await session.dismissPendingTurn();
+    assert.ok(store.get().pendingTurn && store.get().pendingTurn.id === 'p5');
+    assert.equal(micStarts, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('VAD settings expose off option to disable local VAD and client barge-in', () => {
+  const { renderSttSettingsSection } = require('../packages/client/src/ui/SttSettingsSection.js');
+  const micSrc = fs.readFileSync(path.join(root, 'packages/client/src/audio/mic.js'), 'utf8');
+  const whisperPy = fs.readFileSync(path.join(root, 'voice-link/providers/stt/whisper_stt.py'), 'utf8');
+  const el = (type, props, ...children) => ({ type, props: props || {}, children });
+  const rt = { store: createStore(), catalog: { switchVoiceConfig: () => {}, loadSttStatus: () => {} }, ctx: { timeout: () => () => {} } };
+  const tree = renderSttSettingsSection(el, rt, Object.assign({}, rt.store.get(), { vadEngine: 'off' }));
+  const vadRow = tree.children.find((n) => n && n.props && n.props.className === 'dvl-model-row' && n.children.some((c) => c && c.type === 'select' && c.props.value === 'off'));
+  assert.ok(vadRow, 'VAD select supports value="off"');
+  const vadSelect = vadRow.children.find((c) => c && c.type === 'select');
+  assert.ok(vadSelect.children.some((o) => o && o.props && o.props.value === 'off'));
+  assert.match(micSrc, /stNow\.vadEngine !== 'off'/);
+  assert.match(whisperPy, /choices=\("off", "energy", "silero"\)/);
+});
+
+test('refreshState avoids redundant re-renders and skips voice.config.get when hotkey is included', async () => {
+  const { createCallSession } = require('../packages/client/src/call/session.js');
+  const prevFetch = globalThis.fetch;
+  const calls = [];
+  const statePayload = () => ({
+    ok: true,
+    state: {
+      enabled: true,
+      phase: 'ready',
+      muted: false,
+      hotkey: 'Alt+V',
+      helper: { running: true, ready: true },
+      captions: [{ kind: 'status', text: 'ok' }],
+      models: { stt: 'gemini-transcribe-live-1', tts: 'gemini-3.8-flash-lite-tts', voice: 'Aoede', language: 'ru' },
+      providers: { gemini: true, cartesia: false },
+      filters: { gender: 'all' },
+      speakerMuted: false,
+      bargeInEnabled: true,
+      vadEngine: 'energy',
+      speechRate: 1,
+      lastCallSummary: null,
+      agentProgress: null,
+      chatProgress: null,
+      pendingTurn: null,
+    },
+  });
+  globalThis.fetch = async (url) => {
+    calls.push(String(url).split('/').pop());
+    return { ok: true, json: async () => statePayload() };
+  };
+  try {
+    const store = createStore();
+    let notifications = 0;
+    store.subscribe(() => { notifications += 1; });
+    const session = createCallSession({
+      ctx: { interval: () => () => {}, timeout: () => () => {} },
+      store,
+      mic: { state: { stream: null, previewMute: false, suppress: false, ttsStartedAt: 0, vadVoiceMs: 0, vadPreRoll: [] }, stopMic: () => {} },
+      playback: { state: { activeCount: 0 }, applySpeakerGain: () => {}, applyPlaybackRate: () => {} },
+    });
+    await session.refreshState();
+    assert.equal(notifications, 1);
+    assert.equal(store.get().hotkey, 'Alt+V');
+    assert.deepEqual(calls, ['voice.state.get']);
+
+    await session.refreshState();
+    assert.equal(notifications, 1, 'identical polled state must not trigger React re-renders');
+    assert.deepEqual(calls, ['voice.state.get', 'voice.state.get']);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('switchVoiceConfig clears switchStatus immediately when host reports restarted=false', async () => {
+  const { createCatalogService } = require('../packages/client/src/services/catalog.js');
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true, restarted: false }) });
+  try {
+    const store = createStore();
+    store.set({ liveActive: true });
+    const catalog = createCatalogService(store);
+    await catalog.switchVoiceConfig({ vadEngine: 'off' }, 'Отключаю детектор речи…');
+    assert.equal(store.get().switchStatus, '');
+    assert.equal(store.get().errorText, '');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('TtsSettingsSection memoizes voice options and language list across repeated renders for all providers', () => {
+  const { renderTtsSettingsSection } = require('../packages/client/src/ui/TtsSettingsSection.js');
+  const el = (type, props, ...children) => ({ type, props: props || {}, children });
+  const rt = { store: createStore(), catalog: { switchVoiceConfig: () => {}, loadTtsVoices: () => {} }, session: { playVoicePreview: () => {} } };
+  const bigCatalog = [
+    { id: 'v1', name: 'Daria', language: 'ru', gender: 'female' },
+    { id: 'v2', name: 'Daniel', language: 'en', gender: 'male' },
+  ];
+  const stCartesia = Object.assign({}, rt.store.get(), {
+    ttsVoices: bigCatalog,
+    ttsGenderFilter: 'all',
+    models: { stt: 'gemini-transcribe-live-1', tts: 'cartesia:sonic-3.6', voice: 'v1', language: 'ru' },
+  });
+  const first = renderTtsSettingsSection(el, rt, stCartesia);
+  const second = renderTtsSettingsSection(el, rt, stCartesia);
+  const getVoiceOpts = (tree) => tree.children[tree.children.length - 1].children[1].children[0];
+  const getLangOpts = (tree) => tree.children[tree.children.length - 2].children[1].children[1].children[1];
+  assert.equal(getVoiceOpts(first), getVoiceOpts(second), 'reuses cached Cartesia voice <option> nodes');
+  assert.equal(getLangOpts(first), getLangOpts(second), 'reuses cached language <option> nodes');
+
+  const stGemini = Object.assign({}, stCartesia, {
+    models: { stt: 'gemini-transcribe-live-1', tts: 'gemini-3.8-flash-lite-tts', voice: 'Aoede', language: 'ru' },
+  });
+  const g1 = renderTtsSettingsSection(el, rt, stGemini);
+  const g2 = renderTtsSettingsSection(el, rt, stGemini);
+  assert.equal(getVoiceOpts(g1), getVoiceOpts(g2), 'reuses cached Gemini voice <option> nodes');
+  assert.equal(getLangOpts(g1), getLangOpts(g2), 'reuses cached language <option> nodes across providers');
+});
+
+test('client handles idle warning, idle disconnect, noise filtering, and host-ended reconciliation safely', async () => {
+  const { createCallSession } = require('../packages/client/src/call/session.js');
+  assert.equal(formatCallReasonLabel('idle'), 'по неактивности');
+
+  const prevFetch = globalThis.fetch;
+  let hostState = {
+    enabled: true,
+    liveMode: false,
+    phase: 'ready',
+    lastIdleNotice: 'Связь автоматически завершена из-за отсутствия активности.',
+    helper: { running: true, ready: true },
+    captions: [],
+    models: { stt: 'gemini-transcribe-live-1', tts: 'gemini-3.8-flash-lite-tts', voice: 'Aoede', language: 'ru' },
+    providers: { gemini: true, cartesia: false },
+    hotkey: '',
+  };
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true, state: hostState }) });
+
+  try {
+    const store = createStore();
+    const rt = {
+      ctx: { interval: () => () => {}, timeout: () => () => {} },
+      store,
+      getLiveGen: () => 1,
+      bumpLiveGen: () => 2,
+      ws: { resetReconnectFlags: () => {} },
+      mic: {
+        state: { stream: null, previewMute: false, suppress: false, bargePaused: false, ttsStartedAt: 0, vadVoiceMs: 0, vadPreRoll: [] },
+        stopMic: () => {},
+        clearBargePauseTimer: () => {},
+        resumePlaybackAfterBargeNoise: () => {},
+      },
+      playback: {
+        state: { activeCount: 0 },
+        speakSync: { active: false, duration: 0 },
+        applySpeakerGain: () => {},
+        applyPlaybackRate: () => {},
+        resetPlayback: () => {},
+        bargeIn: () => {},
+      },
+    };
+    const session = createCallSession(rt);
+
+    // 1. call.idle.warning shows warning visibly in dock; noise does not clear it; real speech clears it.
+    store.set({ liveActive: true, phase: 'listening' });
+    session.handleServer({ type: 'call.idle.warning', text: 'Вы ещё здесь? Отключусь через пару минут.' });
+    assert.equal(store.get().switchStatus, 'Вы ещё здесь? Отключусь через пару минут.');
+    assert.equal(store.get().speakingText, 'Вы ещё здесь? Отключусь через пару минут.');
+
+    session.handleServer({ type: 'stt.partial', text: '   ' });
+    session.handleServer({ type: 'stt.partial', text: '[кашель]' });
+    assert.equal(store.get().switchStatus, 'Вы ещё здесь? Отключусь через пару минут.');
+
+    session.handleServer({ type: 'stt.partial', text: 'Я тут' });
+    assert.equal(store.get().switchStatus, '');
+
+    // 2. call.ended with reason=idle ends call and shows explanation.
+    session.handleServer({ type: 'call.ended', reason: 'idle', message: 'Связь автоматически завершена из-за отсутствия активности.' });
+    assert.equal(store.get().liveActive, false);
+    assert.equal(store.get().errorText, 'Связь автоматически завершена из-за отсутствия активности.');
+
+    // 3. refreshState reconciles host-ended call after WS drop, but never kills a call still connecting.
+    store.set({ liveActive: true, phase: 'connecting', errorText: '' });
+    await session.refreshState();
+    assert.equal(store.get().liveActive, true, 'must not kill call while still connecting');
+
+    store.set({ liveActive: true, phase: 'listening', errorText: '' });
+    await session.refreshState();
+    assert.equal(store.get().liveActive, false);
+    assert.equal(store.get().errorText, 'Связь автоматически завершена из-за отсутствия активности.');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('call.ended with reason=goodbye waits for active farewell playback to finish before tearing down', async () => {
+  const { createCallSession } = require('../packages/client/src/call/session.js');
+  const prevFetch = globalThis.fetch;
+  let resetCalls = 0;
+  let micStops = 0;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      ok: true,
+      state: {
+        enabled: true,
+        liveMode: false,
+        phase: 'ready',
+        helper: { running: true, ready: true },
+        captions: [],
+        models: { stt: 'gemini-transcribe-live-1', tts: 'cartesia:sonic-3.6', voice: 'v1', language: 'ru' },
+        providers: { gemini: true, cartesia: true },
+        hotkey: '',
+      },
+    }),
+  });
+  try {
+    const store = createStore();
+    const rt = {
+      ctx: { interval: () => () => {}, timeout: () => () => {} },
+      store,
+      getLiveGen: () => 1,
+      bumpLiveGen: () => 2,
+      ws: { resetReconnectFlags: () => {} },
+      mic: {
+        state: { stream: null, previewMute: false, suppress: true, bargePaused: false, ttsStartedAt: 0, vadVoiceMs: 0, vadPreRoll: [] },
+        stopMic: () => { micStops += 1; },
+        clearBargePauseTimer: () => {},
+        resumePlaybackAfterBargeNoise: () => {},
+      },
+      playback: {
+        state: { activeCount: 1 },
+        speakSync: { active: true, duration: 3 },
+        applySpeakerGain: () => {},
+        applyPlaybackRate: () => {},
+        resetPlayback: () => { resetCalls += 1; },
+        bargeIn: () => {},
+      },
+    };
+    const session = createCallSession(rt);
+    store.set({ liveActive: true, phase: 'speaking', speakingText: 'До связи! Если понадоблюсь — зови.' });
+
+    session.handleServer({ type: 'call.ended', reason: 'goodbye' });
+    assert.equal(micStops, 1, 'stops mic immediately on goodbye');
+    assert.equal(resetCalls, 0, 'must NOT cut off playing farewell audio');
+    assert.equal(store.get().liveActive, true, 'keeps call UI open while farewell plays');
+
+    // Poll while farewell is still playing must not cut playback short.
+    await session.refreshState();
+    assert.equal(resetCalls, 0);
+    assert.equal(store.get().liveActive, true);
+
+    // Once audio ends, playback calls resumeListeningAfterSpeech() -> finishes teardown cleanly.
+    rt.playback.state.activeCount = 0;
+    session.resumeListeningAfterSpeech(true);
+    assert.equal(store.get().liveActive, false);
+    assert.equal(resetCalls, 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });

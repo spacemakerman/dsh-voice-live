@@ -205,7 +205,7 @@ ThreadManager.prototype.speakReply = function (id) {
   if (!text) return false;
   var pending = st.queue.pending;
   for (var j = pending.length - 1; j >= 0; j--) {
-    if (pending[j].priority >= 1 && pending[j].ts >= w.armedAt) pending.splice(j, 1);
+    if (pending[j].source === 'system' && pending[j].priority >= 2 && pending[j].ts >= w.armedAt) pending.splice(j, 1);
   }
   this.lastSpoke.set(id, { status: Date.now(), end: Date.now(), error: Date.now(), goal: Date.now() });
   var prefix = (st.conversationId === id) ? '' : ('По задаче «' + threadName(st, id) + '»: ');
@@ -215,7 +215,7 @@ ThreadManager.prototype.speakReply = function (id) {
       st.chatProgress = null;
       var spokenSummary = sanitizeSpeech(summary) || compactSpeechFallback(rawText);
       if (!spokenSummary) { releaseThinking(st, id, 'summary-empty'); return; }
-      var ok = st.queue.push(prefix + spokenSummary, 0);
+      var ok = st.queue.push(prefix + spokenSummary, 1, { source: 'task', taskId: id });
       if (ok) {
         st.voiceChat.remember('assistant', spokenSummary);
         recordCallEntry(st, 'assistant', spokenSummary, 'voice');
@@ -225,14 +225,14 @@ ThreadManager.prototype.speakReply = function (id) {
     }, function () {
       st.chatProgress = null;
       var fallback = compactSpeechFallback(rawText);
-      if (!fallback || !st.queue.push(prefix + fallback, 0)) {
+      if (!fallback || !st.queue.push(prefix + fallback, 1, { source: 'task', taskId: id })) {
         releaseThinking(st, id, 'summary-failed');
       }
     });
     return true;
   }
   var spoken = prefix + text;
-  var queued = st.queue.push(spoken, 0);
+  var queued = st.queue.push(spoken, 1, { source: 'task', taskId: id });
   if (queued && st.liveMode && st.voiceChat) st.voiceChat.remember('assistant', text);
   if (queued && st.liveMode) recordCallEntry(st, 'assistant', text, 'voice');
   return queued;
@@ -320,21 +320,30 @@ ThreadManager.prototype.message = function (id, text) {
   }
 };
 
-ThreadManager.prototype.interrupt = function (id) {
+ThreadManager.prototype.interrupt = function (id, opts) {
   var st = this.state;
+  var silent = !!(opts && opts.silent === true);
+  var keepInbox = !!(opts && opts.keepInbox === true);
+  var lang = st.voice && typeof st.voice.language === 'string'
+    ? st.voice.language.trim().toLowerCase().split('-')[0]
+    : 'ru';
+  var ack = lang === 'en' ? 'Stopping the current task.' : 'Останавливаю текущую задачу.';
   var agent = liveAgent(st, id);
   if (agent) {
-    try { agent.cancel({ kind: 'user' }, { keepInbox: true }); }
+    try { agent.cancel({ kind: 'user' }, { keepInbox: keepInbox }); }
     catch (err) { return Promise.resolve({ ok: false, code: 'interrupt_failed', message: String(err && err.message || err) }); }
-    this.touch(id, { watching: true });
+    this.touch(id, { status: 'idle', watching: true });
     this.clearReply(id);
-    st.queue.push('Stopping that thread.', 1);
+    releaseThinking(st, id, 'thread-interrupt');
+    if (!silent) st.queue.push(ack, 1, { source: 'ack' });
     return Promise.resolve({ ok: true, id: id });
   }
   var subagents = st.svc.subagents;
   if (subagents) {
     try {
       subagents.interrupt(id, { kind: 'user', parentSessionId: id });
+      releaseThinking(st, id, 'subagent-interrupt');
+      if (!silent) st.queue.push(ack, 1, { source: 'ack' });
       return Promise.resolve({ ok: true, id: id });
     } catch (err) {
       return Promise.resolve({ ok: false, code: 'interrupt_failed', message: String(err && err.message || err) });
@@ -465,7 +474,7 @@ ThreadManager.prototype.announce = function (id, kind, text) {
   if (typeof last[kind] === 'number' && now - last[kind] < TIMING.THROTTLE_MS) return false;
   last[kind] = now;
   this.lastSpoke.set(id, last);
-  st.queue.push(text, 2);
+  st.queue.push(text, 2, { source: 'system', taskId: id });
   return true;
 };
 
@@ -486,6 +495,11 @@ ThreadManager.prototype.statusSummary = function () {
   if (running) parts.push('выполняется ' + running);
   if (idle) parts.push('в ожидании ' + idle);
   var summary = 'Всего чатов: ' + rows.length + (parts.length ? ' (' + parts.join(', ') + ')' : '') + '.';
+  if (this.state && this.state.agentProgress && this.state.agentProgress.busy) {
+    var ap = this.state.agentProgress;
+    summary = 'Сейчас в работе: ' + (ap.text || (ap.tool ? ('инструмент ' + ap.tool) : 'выполняю задачу')) +
+      (ap.step ? (' (шаг ' + ap.step + ')') : '') + '. ' + summary;
+  }
   if (titled.length) summary += ' Последние: ' + titled.join(', ') + '.';
   return summary.slice(0, 400);
 };
