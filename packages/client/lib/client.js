@@ -720,65 +720,68 @@ module.exports = { parseCombo: parseCombo, createHotkeyController: createHotkeyC
     }
   },
   "packages/client/src/call/session.js": {
-    deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../../../shared/catalog.js":"packages/shared/catalog.js","../../../shared/text-utils.js":"packages/shared/text-utils.js","../transport/rpc.js":"packages/client/src/transport/rpc.js","../utils/format.js":"packages/client/src/utils/format.js"},
+    deps: {"../../../shared/catalog.js":"packages/shared/catalog.js","../../../shared/text-utils.js":"packages/shared/text-utils.js","../transport/rpc.js":"packages/client/src/transport/rpc.js","../utils/format.js":"packages/client/src/utils/format.js"},
     fn: function (module, exports, require, __dirname) {
 'use strict';
 
-var { TIMING } = require('../../../shared/defaults.js');
 var { normalizeSpeechRate, pickVoicePreviewPhrase } = require('../../../shared/catalog.js');
-var { isNonSpeechText } = require('../../../shared/text-utils.js');
+var { isNonSpeechText, classifyNonSpeech } = require('../../../shared/text-utils.js');
 var { rpc } = require('../transport/rpc.js');
 var { STT_RECONNECT_NOTICE, isTransientSttResetMessage, formatVoiceError } = require('../utils/format.js');
 
+var IDLE_DROP_FALLBACK = 'Связь автоматически завершена из-за отсутствия активности.';
+
 function createCallSession(rt) {
   var callTimerDisposer = null;
-  var idleLastActivityAt = 0;
-  var idleWarnedAt = 0;
+  var idleWarnNotice = '';
   var idleNotice = '';
+  var pendingGoodbyeEnd = false;
+  var pendingGoodbyeTimer = null;
   var lastPreviewIdx = -1;
   var uiWorkspaceApi = null;
 
-  function markActivity() {
-    idleLastActivityAt = Date.now();
-    idleWarnedAt = 0;
-    if (idleNotice) {
-      idleNotice = '';
-      if (rt.store.get().errorText === 'Лайв-чат отключён из-за неактивности.') {
-        rt.store.set({ errorText: '' });
-      }
+  function clearPendingGoodbyeEnd() {
+    pendingGoodbyeEnd = false;
+    if (pendingGoodbyeTimer) {
+      try { pendingGoodbyeTimer(); } catch (_) { /* ignore */ }
+      pendingGoodbyeTimer = null;
     }
+  }
+
+  function touchHostActivity() {
+    if (rt.store.get().liveActive) rpc('voice.activity.touch');
+  }
+
+  function markActivity() {
+    var patch = {};
+    if (idleWarnNotice) {
+      if (rt.store.get().switchStatus === idleWarnNotice) patch.switchStatus = '';
+      idleWarnNotice = '';
+    }
+    if (idleNotice) {
+      var curErr = rt.store.get().errorText;
+      if (curErr === idleNotice || curErr === IDLE_DROP_FALLBACK || curErr === 'Лайв-чат отключён из-за неактивности.') {
+        patch.errorText = '';
+      }
+      idleNotice = '';
+    }
+    if (Object.keys(patch).length) rt.store.set(patch);
   }
 
   function stopCallTimer() {
     if (callTimerDisposer) { try { callTimerDisposer(); } catch (e) {} callTimerDisposer = null; }
-    idleLastActivityAt = 0;
-    idleWarnedAt = 0;
     rt.store.set({ callStartedAt: 0, callElapsedSec: 0 });
   }
 
   function startCallTimer() {
     stopCallTimer();
     var started = Date.now();
-    idleLastActivityAt = started;
-    idleWarnedAt = 0;
     rt.store.set({ callStartedAt: started, callElapsedSec: 0 });
     callTimerDisposer = rt.ctx.interval(function () {
       var st = rt.store.get();
       if (!st.liveActive) { stopCallTimer(); return; }
       var now = Date.now();
       rt.store.set({ callElapsedSec: Math.max(0, Math.floor((now - started) / 1000)) });
-      if (st.userMuted || st.phase !== 'listening') return;
-      if (!idleWarnedAt && now - idleLastActivityAt >= TIMING.IDLE_WARN_MS) {
-        idleWarnedAt = now;
-        var checkInText = 'Вы ещё здесь? Если нет, я отключусь через пару минут.';
-        rt.store.set({ lastCommitted: '', partial: '', speakingText: checkInText, speakProgress: 0 });
-        rpc('voice.tts.say', { text: checkInText, priority: 1 });
-      } else if (idleWarnedAt && now - idleWarnedAt >= TIMING.IDLE_DROP_MS) {
-        idleNotice = 'Лайв-чат отключён из-за неактивности.';
-        endLiveLocal();
-        rt.store.set({ errorText: idleNotice });
-        rpc('voice.call.stop');
-      }
     }, 1000);
   }
 
@@ -807,6 +810,10 @@ function createCallSession(rt) {
   }
 
   function resumeListeningAfterSpeech(ensureStt) {
+    if (pendingGoodbyeEnd) {
+      endLiveLocal();
+      return;
+    }
     var st = rt.store.get();
     var restoreAfterPreview = rt.mic.state.previewMute === true;
     rt.playback.speakSync.active = false;
@@ -820,7 +827,6 @@ function createCallSession(rt) {
       rt.mic.stopMic();
       rt.store.markLocal({ phase: 'ready', speakingText: '', speakProgress: 0, partial: '' });
     } else if (st.liveActive && (!st.userMuted || restoreAfterPreview)) {
-      if (!idleWarnedAt) markActivity();
       var patch = { phase: 'listening', speakingText: '', speakProgress: 0 };
       if (restoreAfterPreview) patch.userMuted = false;
       rt.store.markLocal(patch);
@@ -921,6 +927,16 @@ function createCallSession(rt) {
         patch.speechRate = clampedRate;
         rt.playback.applyPlaybackRate(clampedRate);
       }
+      var hostIdleNotice = (typeof st.lastIdleNotice === 'string' && st.lastIdleNotice) ? st.lastIdleNotice : '';
+      var hostEndedCall = cur.phase !== 'connecting' && cur.liveActive && !pendingGoodbyeEnd && st.liveMode === false && (!withinLocalGuard || !!hostIdleNotice);
+      if (hostEndedCall) {
+        endLiveLocal();
+        if (hostIdleNotice) {
+          idleNotice = hostIdleNotice;
+          rt.store.set({ errorText: hostIdleNotice });
+        }
+        return rt.store.get();
+      }
       if (!withinLocalGuard && cur.phase !== 'connecting') {
         if (rt.playback.state.activeCount > 0) {
           patch.phase = 'speaking';
@@ -935,6 +951,11 @@ function createCallSession(rt) {
             patch.phase = 'disconnected';
           }
           if (!cur.callSessionId && st.boundSessionId) patch.callSessionId = String(st.boundSessionId);
+          if (st.idleWarning && typeof st.idleWarning.text === 'string' && st.idleWarning.text && !cur.errorText && !cur.switchStatus) {
+            idleWarnNotice = st.idleWarning.text;
+            patch.switchStatus = st.idleWarning.text;
+            if (!cur.speakingText) patch.speakingText = st.idleWarning.text;
+          }
         } else {
           patch.phase = st.phase || 'disconnected';
         }
@@ -979,6 +1000,7 @@ function createCallSession(rt) {
   }
 
   function endLiveLocal() {
+    clearPendingGoodbyeEnd();
     rt.bumpLiveGen();
     rt.ws.resetReconnectFlags();
     stopCallTimer();
@@ -1011,6 +1033,9 @@ function createCallSession(rt) {
     if (hasExplicitSid) rt.store.set({ activeSessionId: targetCallSid });
     if (rt.probe().length) return;
     var myGen = rt.bumpLiveGen();
+    clearPendingGoodbyeEnd();
+    idleWarnNotice = '';
+    idleNotice = '';
     rt.ws.resetReconnectFlags();
     rt.store.markLocal({
       liveActive: true,
@@ -1087,6 +1112,7 @@ function createCallSession(rt) {
         return;
       }
       markActivity();
+      touchHostActivity();
       rt.store.set({ userMuted: false, errorText: '' });
       if (rt.playback.state.activeCount <= 0) {
         rt.store.markLocal({ phase: 'listening' });
@@ -1126,6 +1152,7 @@ function createCallSession(rt) {
     var text = picked.text || 'Привет! Вот так звучит этот голос.';
     rt.playback.seedPlayCtx();
     markActivity();
+    touchHostActivity();
     if (st.liveActive && !st.userMuted) {
       rt.mic.state.suppress = true;
       rt.mic.state.previewMute = true;
@@ -1148,6 +1175,7 @@ function createCallSession(rt) {
   function interruptSpeech() {
     rt.playback.seedPlayCtx();
     markActivity();
+    touchHostActivity();
     rt.playback.bargeIn();
     rpc('voice.error.clear');
     resumeListeningAfterSpeech(true);
@@ -1324,14 +1352,15 @@ function createCallSession(rt) {
         }
         break;
       case 'stt.partial': {
-        markActivity();
         var partialStr = typeof msg.text === 'string' ? msg.text : '';
+        var hasRealPartial = !!(partialStr.trim() && !isNonSpeechText(partialStr));
+        if (hasRealPartial) markActivity();
         if (rt.mic.state.bargePaused) {
-          if (partialStr.trim() && !isNonSpeechText(partialStr)) {
+          if (hasRealPartial) {
             rt.mic.clearBargePauseTimer();
             interruptSpeech();
           }
-        } else if (rt.store.get().phase === 'speaking' && partialStr.trim() && !isNonSpeechText(partialStr)) {
+        } else if (rt.store.get().phase === 'speaking' && hasRealPartial) {
           rt.playback.bargeIn();
         }
         rt.store.set({
@@ -1342,8 +1371,8 @@ function createCallSession(rt) {
         break;
       }
       case 'stt.committed': {
-        markActivity();
         var commitStr = typeof msg.text === 'string' ? msg.text : '';
+        if (commitStr.trim() && classifyNonSpeech(commitStr) === null) markActivity();
         if (rt.mic.state.bargePaused && isNonSpeechText(commitStr)) {
           rt.mic.resumePlaybackAfterBargeNoise();
           rt.store.set({ partial: '' });
@@ -1403,8 +1432,38 @@ function createCallSession(rt) {
         }
         break;
       }
+      case 'call.idle.warning': {
+        var warnText = (typeof msg.text === 'string' && msg.text.trim())
+          ? msg.text.trim()
+          : 'Вы ещё здесь? Если не будет новых команд, я отключусь через пару минут.';
+        idleWarnNotice = warnText;
+        rt.store.set({
+          lastCommitted: '',
+          partial: '',
+          speakingText: warnText,
+          speakProgress: 0,
+          switchStatus: warnText,
+        });
+        break;
+      }
       case 'call.ended':
+        if (msg.reason === 'goodbye' && rt.playback.state.activeCount > 0) {
+          if (!pendingGoodbyeEnd) {
+            pendingGoodbyeEnd = true;
+            rt.mic.stopMic();
+            stopCallTimer();
+            rt.store.markLocal({ userMuted: false, partial: '', switchStatus: '' });
+            pendingGoodbyeTimer = rt.ctx.timeout(function () {
+              if (pendingGoodbyeEnd) endLiveLocal();
+            }, 15000);
+          }
+          break;
+        }
         endLiveLocal();
+        if (msg.reason === 'idle') {
+          idleNotice = (typeof msg.message === 'string' && msg.message.trim()) ? msg.message.trim() : IDLE_DROP_FALLBACK;
+          rt.store.set({ errorText: idleNotice });
+        }
         break;
       case 'call.summary':
         if (msg.summary && typeof msg.summary === 'object' && msg.summary.id) {
@@ -2854,6 +2913,7 @@ function createWsClient(rt) {
       return rpc('voice.listen.start', {
         mode: 'live',
         commit: 'vad',
+        resume: true,
         sessionId: rt.store.get().activeSessionId || '',
       }).then(function (res) {
         if (myGen !== rt.getLiveGen() || net.ws !== socket) return;
@@ -4628,7 +4688,7 @@ module.exports = { renderTtsSettingsSection: renderTtsSettingsSection };
 var { parseCallMarkerArgs } = require('../services/calls.js');
 var { getActiveHintStep } = require('../store.js');
 var { rpc } = require('../transport/rpc.js');
-var { formatCallClock, formatCallDurationLabel } = require('../utils/format.js');
+var { formatCallClock, formatCallDurationLabel, formatCallReasonLabel } = require('../utils/format.js');
 
 function createCallCardComponents(React, el, icons, rt) {
   function VoiceCallCommandCard(props) {
@@ -4673,10 +4733,12 @@ function createCallCardComponents(React, el, icons, rt) {
       }
     };
 
+    var reason = (cached && cached.reason) || meta.reason || '';
     var metaParts = [];
     if (count) metaParts.push(String(count) + ' репл.');
     if (startedAt && endedAt && endedAt >= startedAt) metaParts.push(formatCallDurationLabel(startedAt, endedAt));
     if (endedAt) metaParts.push(formatCallClock(endedAt));
+    if (reason === 'idle') metaParts.push(formatCallReasonLabel(reason));
 
     return el('div', {
       className: 'dvl-chat-call-card dvl-chat-call-clickable',
@@ -4705,7 +4767,11 @@ function createCallCardComponents(React, el, icons, rt) {
         )
       ),
       el('div', { className: 'dvl-chat-call-body' },
-        summaryText ? summaryText : (isPending ? el('span', { className: 'dvl-shimmer' }, 'Готовлю итог разговора…') : 'Сводка голосового звонка')
+        summaryText
+          ? summaryText
+          : (reason === 'idle'
+            ? 'Связь автоматически завершена из-за отсутствия активности.'
+            : (isPending ? el('span', { className: 'dvl-shimmer' }, 'Готовлю итог разговора…') : 'Сводка голосового звонка'))
       ),
       (fallbackOpen && entries.length) ? el('div', { className: 'dvl-hist-list dvl-summary-transcript' },
         entries.map(function (e, i) {
@@ -4921,6 +4987,7 @@ function formatCallDurationLabel(startedAt, endedAt) {
 
 function formatCallReasonLabel(reason) {
   if (reason === 'goodbye') return 'по прощанию';
+  if (reason === 'idle') return 'по неактивности';
   if (reason === 'stop') return 'вручную';
   return reason ? String(reason) : 'завершён';
 }
@@ -5651,9 +5718,10 @@ function compactSpeechFallback(rawText) {
 
 function isGoodbyePhrase(transcript) {
   if (!isNonEmptyString(transcript)) return false;
-  var t = transcript.trim().toLowerCase().replace(/[.!?,…]+$/g, '').trim();
-  t = t.replace(/^(?:ну|ладно|окей|ок|хорошо|всё|все|спасибо)\s+/i, '').trim();
-  return /^(?:пока|до\s+свидания|прощай|до\s+встречи|всего\s+доброго|увидимся|спокойной\s+ночи|отключайся|заверши(?:ть)?\s+(?:разговор|лайв(?:\s+чат)?|звонок)|выключи(?:ть)?\s+лайв(?:\s+чат)?|конец\s+связи|хватит\s+на\s+сегодня|bye|goodbye|see\s+you|end\s+(?:voice|call|live))$/.test(t);
+  var t = transcript.trim().toLowerCase().replace(/[.!?,…;:—–-]+$/g, '').trim();
+  t = t.replace(/^(?:(?:ну|ладно|окей|ок|хорошо|вс[её]|давай|так|понятно|ясно|отлично|супер|спасибо(?:\s+большое)?|большое\s+спасибо|благодарю|извини|прости|ok|okay|alright|well|thanks|thank\s+you)[,.\s]+)+/i, '').trim();
+  t = t.replace(/(?:[,.\s]+(?:спасибо(?:\s+большое)?|большое\s+спасибо|благодарю|пока[\s-]+пока|пока|хорошего\s+(?:дня|вечера)|удачи|всего\s+доброго|всего\s+хорошего|спокойной\s+ночи|доброй\s+ночи|до\s+связи|до\s+встречи|до\s+скорого|до\s+завтра|счастливо|давай|ага|угу|thanks|thank\s+you|bye[\s-]+bye|bye))+$/i, '').trim();
+  return /^(?:пока|пока[\s-]+пока|до\s+связи|до\s+свидания|до\s+завтра|до\s+встречи|до\s+скорого|прощай(?:те)?|всего\s+доброго|всего\s+хорошего|хорошего\s+(?:дня|вечера)|увидимся|услышимся|созвонимся|спишемся|счастливо|спокойной\s+ночи|доброй\s+ночи|бывай|отбой|конец\s+связи|закругляемся|хватит\s+на\s+сегодня|на\s+сегодня\s+вс[её]|отключайся|отключись|выключайся|выключись|можешь\s+отключаться|можешь\s+выключаться|ложись\s+спать|заверши(?:ть|м)?\s+(?:разговор|лайв(?:\s+чат)?|звонок|вызов|сессию|диалог)|выключи(?:ть|м)?\s+(?:лайв(?:\s+чат)?|звонок|вызов|голос)|положи(?:ть)?\s+трубку|сбрось\s+(?:звонок|вызов)|bye|bye[\s-]+bye|goodbye|good\s+bye|see\s+you(?:\s+(?:later|soon|tomorrow))?|talk\s+to\s+you\s+later|good\s+night|have\s+a\s+(?:good|nice)\s+(?:day|night|evening)|hang\s+up|end\s+(?:the\s+)?(?:voice|call|live|chat))$/.test(t);
 }
 
 function goodbyeReplyText(language) {
@@ -5767,6 +5835,12 @@ function parseVoiceChatReply(raw) {
       return {
         action: 'interrupt',
         ack: intAck || 'Хорошо, останавливаю текущую задачу.',
+      };
+    } else if (action === 'goodbye') {
+      var gbText = typeof obj.text === 'string' ? obj.text.trim() : '';
+      return {
+        action: 'goodbye',
+        text: gbText,
       };
     } else if (action === 'answer' && typeof obj.text === 'string' && obj.text.trim()) {
       return { action: 'answer', text: obj.text.trim() };

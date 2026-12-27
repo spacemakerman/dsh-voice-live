@@ -17,6 +17,7 @@ const {
   normalizeGlowBrightness,
 } = require('../packages/client/src/store.js');
 const {
+  formatCallReasonLabel,
   formatDuration,
   formatSpeechRate,
   speechRateIndex,
@@ -565,4 +566,146 @@ test('TtsSettingsSection memoizes voice options and language list across repeate
   const g2 = renderTtsSettingsSection(el, rt, stGemini);
   assert.equal(getVoiceOpts(g1), getVoiceOpts(g2), 'reuses cached Gemini voice <option> nodes');
   assert.equal(getLangOpts(g1), getLangOpts(g2), 'reuses cached language <option> nodes across providers');
+});
+
+test('client handles idle warning, idle disconnect, noise filtering, and host-ended reconciliation safely', async () => {
+  const { createCallSession } = require('../packages/client/src/call/session.js');
+  assert.equal(formatCallReasonLabel('idle'), 'по неактивности');
+
+  const prevFetch = globalThis.fetch;
+  let hostState = {
+    enabled: true,
+    liveMode: false,
+    phase: 'ready',
+    lastIdleNotice: 'Связь автоматически завершена из-за отсутствия активности.',
+    helper: { running: true, ready: true },
+    captions: [],
+    models: { stt: 'gemini-transcribe-live-1', tts: 'gemini-3.8-flash-lite-tts', voice: 'Aoede', language: 'ru' },
+    providers: { gemini: true, cartesia: false },
+    hotkey: '',
+  };
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true, state: hostState }) });
+
+  try {
+    const store = createStore();
+    const rt = {
+      ctx: { interval: () => () => {}, timeout: () => () => {} },
+      store,
+      getLiveGen: () => 1,
+      bumpLiveGen: () => 2,
+      ws: { resetReconnectFlags: () => {} },
+      mic: {
+        state: { stream: null, previewMute: false, suppress: false, bargePaused: false, ttsStartedAt: 0, vadVoiceMs: 0, vadPreRoll: [] },
+        stopMic: () => {},
+        clearBargePauseTimer: () => {},
+        resumePlaybackAfterBargeNoise: () => {},
+      },
+      playback: {
+        state: { activeCount: 0 },
+        speakSync: { active: false, duration: 0 },
+        applySpeakerGain: () => {},
+        applyPlaybackRate: () => {},
+        resetPlayback: () => {},
+        bargeIn: () => {},
+      },
+    };
+    const session = createCallSession(rt);
+
+    // 1. call.idle.warning shows warning visibly in dock; noise does not clear it; real speech clears it.
+    store.set({ liveActive: true, phase: 'listening' });
+    session.handleServer({ type: 'call.idle.warning', text: 'Вы ещё здесь? Отключусь через пару минут.' });
+    assert.equal(store.get().switchStatus, 'Вы ещё здесь? Отключусь через пару минут.');
+    assert.equal(store.get().speakingText, 'Вы ещё здесь? Отключусь через пару минут.');
+
+    session.handleServer({ type: 'stt.partial', text: '   ' });
+    session.handleServer({ type: 'stt.partial', text: '[кашель]' });
+    assert.equal(store.get().switchStatus, 'Вы ещё здесь? Отключусь через пару минут.');
+
+    session.handleServer({ type: 'stt.partial', text: 'Я тут' });
+    assert.equal(store.get().switchStatus, '');
+
+    // 2. call.ended with reason=idle ends call and shows explanation.
+    session.handleServer({ type: 'call.ended', reason: 'idle', message: 'Связь автоматически завершена из-за отсутствия активности.' });
+    assert.equal(store.get().liveActive, false);
+    assert.equal(store.get().errorText, 'Связь автоматически завершена из-за отсутствия активности.');
+
+    // 3. refreshState reconciles host-ended call after WS drop, but never kills a call still connecting.
+    store.set({ liveActive: true, phase: 'connecting', errorText: '' });
+    await session.refreshState();
+    assert.equal(store.get().liveActive, true, 'must not kill call while still connecting');
+
+    store.set({ liveActive: true, phase: 'listening', errorText: '' });
+    await session.refreshState();
+    assert.equal(store.get().liveActive, false);
+    assert.equal(store.get().errorText, 'Связь автоматически завершена из-за отсутствия активности.');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('call.ended with reason=goodbye waits for active farewell playback to finish before tearing down', async () => {
+  const { createCallSession } = require('../packages/client/src/call/session.js');
+  const prevFetch = globalThis.fetch;
+  let resetCalls = 0;
+  let micStops = 0;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      ok: true,
+      state: {
+        enabled: true,
+        liveMode: false,
+        phase: 'ready',
+        helper: { running: true, ready: true },
+        captions: [],
+        models: { stt: 'gemini-transcribe-live-1', tts: 'cartesia:sonic-3.6', voice: 'v1', language: 'ru' },
+        providers: { gemini: true, cartesia: true },
+        hotkey: '',
+      },
+    }),
+  });
+  try {
+    const store = createStore();
+    const rt = {
+      ctx: { interval: () => () => {}, timeout: () => () => {} },
+      store,
+      getLiveGen: () => 1,
+      bumpLiveGen: () => 2,
+      ws: { resetReconnectFlags: () => {} },
+      mic: {
+        state: { stream: null, previewMute: false, suppress: true, bargePaused: false, ttsStartedAt: 0, vadVoiceMs: 0, vadPreRoll: [] },
+        stopMic: () => { micStops += 1; },
+        clearBargePauseTimer: () => {},
+        resumePlaybackAfterBargeNoise: () => {},
+      },
+      playback: {
+        state: { activeCount: 1 },
+        speakSync: { active: true, duration: 3 },
+        applySpeakerGain: () => {},
+        applyPlaybackRate: () => {},
+        resetPlayback: () => { resetCalls += 1; },
+        bargeIn: () => {},
+      },
+    };
+    const session = createCallSession(rt);
+    store.set({ liveActive: true, phase: 'speaking', speakingText: 'До связи! Если понадоблюсь — зови.' });
+
+    session.handleServer({ type: 'call.ended', reason: 'goodbye' });
+    assert.equal(micStops, 1, 'stops mic immediately on goodbye');
+    assert.equal(resetCalls, 0, 'must NOT cut off playing farewell audio');
+    assert.equal(store.get().liveActive, true, 'keeps call UI open while farewell plays');
+
+    // Poll while farewell is still playing must not cut playback short.
+    await session.refreshState();
+    assert.equal(resetCalls, 0);
+    assert.equal(store.get().liveActive, true);
+
+    // Once audio ends, playback calls resumeListeningAfterSpeech() -> finishes teardown cleanly.
+    rt.playback.state.activeCount = 0;
+    session.resumeListeningAfterSpeech(true);
+    assert.equal(store.get().liveActive, false);
+    assert.equal(resetCalls, 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });

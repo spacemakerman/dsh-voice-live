@@ -124,7 +124,24 @@ test('speech summarization helpers strip hashes, paths, and function signatures'
 test('goodbye and non-speech classifiers distinguish farewell, sneeze, noise, and speech', () => {
   assert.equal(textUtils.isGoodbyePhrase('пока'), true);
   assert.equal(textUtils.isGoodbyePhrase('ладно до свидания!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Ладно, пока.'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Ну ладно, пока!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Ок, спасибо, до встречи.'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Пока, спасибо!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Всё, отбой.'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Хорошо, закругляемся'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Спасибо, до завтра!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Можешь отключаться'), true);
+  assert.equal(textUtils.isGoodbyePhrase('На сегодня всё, пока-пока'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Alright, goodbye!'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Thanks, see you later'), true);
+  assert.equal(textUtils.isGoodbyePhrase('Ладно, пока не делай этого'), false);
+  assert.equal(textUtils.isGoodbyePhrase('Хорошо, пока подождём'), false);
   assert.equal(textUtils.isGoodbyePhrase('Расскажи про погоду'), false);
+  assert.deepEqual(
+    textUtils.parseVoiceChatReply('{"action":"goodbye","text":"До связи!"}'),
+    { action: 'goodbye', text: 'До связи!' }
+  );
   assert.equal(textUtils.classifyNonSpeech('апчхи!'), 'sneeze');
   assert.equal(textUtils.classifyNonSpeech('[кашель]'), 'noise');
   assert.equal(textUtils.classifyNonSpeech('...'), 'noise');

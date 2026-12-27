@@ -8,6 +8,7 @@ var {
   sanitizeSpeech,
   needsSpeechSummary,
   compactSpeechFallback,
+  goodbyeReplyText,
   buildVoicePersonaInstruction,
   parseVoiceChatReply,
 } = require('../../../shared/text-utils.js');
@@ -32,11 +33,11 @@ var VOICE_CHAT_SYSTEM = [
   'Когда пользователь подтверждает продолжение («да», «продолжай», «давай», «сделай» и похожее) после твоего вопроса — тогда верни action "delegate" с понятной полной формулировкой задачи, чтобы продолжить именно с того места.',
   'Если блока истории нет или он пуст — честно и коротко скажи, что предыдущей переписки пока не видно, не выдумывай прошлые задачи.',
   'Факты о голосовом режиме (используй их, если пользователь спросит): при 5 минутах тишины в режиме ожидания я спрашиваю, здесь ли ты, и ещё через 2 минуты (итого 7 минут без активности, когда микрофон не на паузе) автоматически завершаю звонок; при возвращении в чат я могу перечитать прошлую переписку и предложить продолжить; если меняются настройки озвучки или распознавание речи переподключается, звонок восстанавливается автоматически.',
-  'Если пользователь прощается («пока», «до свидания», «прощай», «до встречи», «спокойной ночи», «отключайся») — отвечай коротко и тепло прощанием (например «До связи!»), без встречных вопросов.',
+  'Если пользователь прощается или явно завершает звонок («пока», «ладно, пока», «до свидания», «прощай», «до встречи», «до завтра», «спокойной ночи», «отключайся», «закругляемся», «мне пора, пока», «на сегодня всё») — верни action "goodbye" с короткой тёплой прощальной фразой в поле text (например «До связи!»), без встречных вопросов.',
   'Если в речи пользователя попалось чихание, кашель, вздох или резкий звук без нового вопроса — на чихание коротко скажи «Будьте здоровы!» и продолжай текущую тему, а кашель или случайный шум просто игнорируй, не теряя контекст разговора.',
   'Если не уверен, нужна ли реальная работа, — отвечай сам через answer.',
   'Ответ — строго один JSON-объект, без пояснений и без markdown-обёртки:',
-  '{"action":"answer","text":"..."} или {"action":"delegate","ack":"...","task":"..."} или {"action":"interrupt","ack":"..."}',
+  '{"action":"answer","text":"..."} или {"action":"delegate","ack":"...","task":"..."} или {"action":"interrupt","ack":"..."} или {"action":"goodbye","text":"..."}',
 ].join(' ');
 
 var VOICE_SUMMARY_SYSTEM = [
@@ -248,6 +249,28 @@ VoiceChat.prototype.respond = function (transcript, opts) {
       if (!parsed) return fail('invalid_reply');
       var latencyMs = Date.now() - startedAt;
       var speech = '';
+      if (parsed.action === 'goodbye') {
+        var gbLang = st.voice && typeof st.voice.language === 'string' ? st.voice.language : 'ru';
+        speech = sanitizeSpeech(parsed.text) || goodbyeReplyText(gbLang);
+        if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
+        self.pending = null;
+        st.chatProgress = null;
+        self.remember('user', text);
+        self.remember('assistant', speech);
+        st.chatDiag = {
+          ts: Date.now(), kind: 'goodbye', latencyMs: latencyMs,
+          provider: model.provider, model: model.model || null, chars: speech.length,
+        };
+        st.captions.push('status', 'voice-chat: goodbye in ' + latencyMs + 'ms');
+        if (typeof st.beginGoodbye === 'function') {
+          st.beginGoodbye(speech);
+        } else {
+          recordCallEntry(st, 'assistant', speech, 'voice');
+          var gbQueued = st.queue.push(speech, 0, { source: 'chat' });
+          if (!gbQueued) releaseThinking(st, null, 'voice-chat-goodbye-unspoken');
+        }
+        return { ok: true, action: 'goodbye', latencyMs: latencyMs };
+      }
       if (parsed.action === 'interrupt') {
         speech = sanitizeSpeech(parsed.ack) || 'Хорошо, останавливаю текущую задачу.';
         if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
@@ -376,6 +399,56 @@ VoiceChat.prototype.summarizeForSpeech = function (rawText) {
     return spoken.length > 420 ? compactSpeechFallback(spoken) : spoken;
   }).catch(function () {
     return compactSpeechFallback(text);
+  });
+};
+
+VoiceChat.prototype.idleCheckIn = function (fallbackText) {
+  var st = this.state;
+  var fallback = isNonEmptyString(fallbackText)
+    ? String(fallbackText).trim()
+    : 'Вы ещё здесь? Если не будет новых команд, я отключусь через пару минут.';
+  var model = currentModel(st.svc);
+  var llm = st.svc.llm;
+  if (!llm || !model.provider || typeof llm.stream !== 'function') {
+    return Promise.resolve(fallback);
+  }
+  var lang = st && st.voice && typeof st.voice.language === 'string'
+    ? st.voice.language.trim().toLowerCase().split('-')[0]
+    : 'ru';
+  var persona = buildVoicePersonaInstruction(st);
+  var system = (lang === 'en'
+    ? 'You are a live voice assistant. The user has been silent for 5 minutes. Say ONE short, warm sentence asking if they are still there and noting that you will disconnect automatically in a couple of minutes if there are no new commands. Plain text only, no quotes, no markdown.'
+    : 'Ты голосовой ассистент в живом звонке. Пользователь молчит уже 5 минут. Скажи ОДНУ короткую, тёплую и естественную фразу: спроси, здесь ли он, и предупреди, что если не будет новых команд, ты отключишься через пару минут. Верни только текст для озвучивания, без JSON, без кавычек и без markdown.');
+  if (persona) system += ' ' + persona;
+  var options = {
+    provider: model.provider,
+    model: model.model,
+    purpose: 'voice-idle-checkin',
+    reasoningEffort: ROUTER_REASONING_EFFORT,
+    messages: [{ role: 'user', content: [{ type: 'text', text: lang === 'en' ? '5 minutes of silence. Give a brief disconnect warning.' : 'Прошло 5 минут тишины. Коротко предупреди об отключении.' }] }],
+    system: system,
+    temperature: 0.4,
+    maxTokens: 120,
+  };
+  var call = Promise.resolve().then(function () {
+    return collectStream(llm.stream(options));
+  }).then(function (raw) {
+    return { kind: 'ok', raw: raw };
+  }, function () {
+    return { kind: 'error' };
+  });
+  var deadline = this.ctx.timeout(5000).then(function () { return { kind: 'timeout' }; });
+  return Promise.race([call, deadline]).then(function (res) {
+    if (!res || res.kind !== 'ok' || !isNonEmptyString(res.raw)) return fallback;
+    var cleaned = String(res.raw)
+      .replace(/^```[\w]*\s*/, '')
+      .replace(/```$/, '')
+      .replace(/^["«„']+|["»“']+$/g, '')
+      .trim();
+    var spoken = sanitizeSpeech(cleaned, 240);
+    return spoken || fallback;
+  }).catch(function () {
+    return fallback;
   });
 };
 

@@ -21,6 +21,7 @@ import glob
 import json
 import math
 import os
+import re
 import site
 import sys
 import warnings
@@ -84,6 +85,10 @@ BYTES_PER_SECOND = SAMPLE_RATE * BYTES_PER_SAMPLE
 HALLUCINATION_PHRASES = {
     "субтитры добавил dimatorzok",
     "субтитры сделал dimatorzok",
+    "субтитры создавал dimatorzok",
+    "субтитры создал dimatorzok",
+    "субтитры делал dimatorzok",
+    "субтитры подготовил dimatorzok",
     "редактор субтитров",
     "продолжение следует",
     "спасибо за просмотр",
@@ -93,6 +98,26 @@ HALLUCINATION_PHRASES = {
     "you",
     "...",
 }
+
+HALLUCINATION_PATTERNS = (
+    re.compile(r"\bdimatorzok\b", re.IGNORECASE),
+    re.compile(r"^\s*субтитры\s+(?:добавил[аи]?|сделал[аи]?|создавал[аи]?|создал[аи]?|делал[аи]?|подготовил[аи]?|перев[её]л[аи]?)\b", re.IGNORECASE),
+    re.compile(r"^\s*редактор\s+субтитров\b", re.IGNORECASE),
+    re.compile(r"^\s*(?:подписывайтесь|подпишись)\s+на\s+(?:мой\s+)?канал\b", re.IGNORECASE),
+    re.compile(r"^\s*спасибо\s+за\s+(?:просмотр|субтитры)\b", re.IGNORECASE),
+    re.compile(r"^\s*продолжение\s+следует\s*$", re.IGNORECASE),
+    re.compile(r"^\s*thanks?\s+(?:you\s+)?for\s+watching\b", re.IGNORECASE),
+    re.compile(r"^\s*subtitles\s+by\b", re.IGNORECASE),
+)
+
+
+def is_hallucination(text):
+    if not text:
+        return True
+    norm = str(text).lower().strip(" .!?,;:-—…")
+    if not norm or norm in HALLUCINATION_PHRASES:
+        return True
+    return any(p.search(norm) for p in HALLUCINATION_PATTERNS)
 
 
 def emit(obj):
@@ -240,8 +265,7 @@ def transcribe_pcm(model, pcm_bytes, language):
     text = " ".join((seg.text or "").strip() for seg in segments).strip()
     if not text:
         return ""
-    norm = text.lower().strip(" .!?,;:-—…")
-    if norm in HALLUCINATION_PHRASES:
+    if is_hallucination(text):
         return ""
     return text
 

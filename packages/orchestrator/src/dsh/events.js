@@ -147,6 +147,7 @@ function registerEvents(state, ctx, logger) {
             newW.claimed = true;
             newW.texts = [];
             state.conversationId = sid;
+            if (state.idleWatchdog) state.idleWatchdog.touchActivity();
             if (state.voiceChat) state.voiceChat.remember('user', typed.text);
             recordCallEntry(state, 'user', typed.text, 'typed');
             if (!state.queue.active) {

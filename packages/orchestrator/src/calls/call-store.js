@@ -80,14 +80,22 @@ function buildCallTranscriptText(entries) {
   return lines.join('\n');
 }
 
-function buildCallSummaryFallback(entries) {
+function buildCallSummaryFallback(entries, reason) {
+  var isIdle = reason === 'idle';
   var userLines = [];
   var assistantCount = 0;
   for (var i = 0; i < entries.length; i++) {
     if (entries[i].role === 'user') userLines.push(entries[i].text);
     else assistantCount += 1;
   }
-  var parts = ['Сообщений: ' + entries.length + ' (пользователь: ' + userLines.length + ', ассистент: ' + assistantCount + ').'];
+  var parts = [];
+  if (isIdle) {
+    parts.push('Связь автоматически завершена из-за отсутствия активности.');
+  }
+  if (!userLines.length && isIdle) {
+    return parts[0];
+  }
+  parts.push('Сообщений: ' + entries.length + ' (пользователь: ' + userLines.length + ', ассистент: ' + assistantCount + ').');
   if (userLines.length) {
     var first = userLines[0];
     if (first.length > 120) first = first.slice(0, 120).trim() + '…';
@@ -370,10 +378,10 @@ function appendCallHistoryStart(state, ctx, record, logger) {
   var openedTurn = false;
   try {
     // DSH keeps a session blank (hiding command cards and reusing the chat on "New chat")
-    // until a turn/start event exists. Using turn: 0 avoids colliding with agent-loop's first
-    // real turn (phase.lastTurn + 1 = 1) and keeps LLM context clean (no fake user/message).
+    // until a turn/start event exists. DSH v4 requires turn numbers to start at 1 (strictly
+    // lastTurn + 1); agent-loop will continue from turn 2 on the first real user turn.
     if (blankSession) {
-      sess.append('turn/start', { turn: 0 });
+      sess.append('turn/start', { turn: 1 });
       openedTurn = true;
     }
     sess.append('command/run', {
@@ -383,7 +391,7 @@ function appendCallHistoryStart(state, ctx, record, logger) {
       source: { kind: 'user' },
     });
     if (openedTurn) {
-      sess.append('turn/end', { turn: 0, reason: { kind: 'completed' } });
+      sess.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
       ensureVoiceSessionTitle(state, ctx, sess, record, log);
     }
     log.log('[dsh-voice-live:call] pinned in chat history: ' + record.sessionId + ' (' + commandId + (openedTurn ? ', materialized blank chat' : '') + ')');
@@ -414,13 +422,14 @@ function appendCallHistoryDone(state, ctx, sessionId, commandId, summaryText, lo
   }
 }
 
-function summarizeCallWithLlm(state, ctx, entries) {
+function summarizeCallWithLlm(state, ctx, entries, reason) {
   var llm = state && state.svc && state.svc.llm;
   var model = currentModel(state && state.svc);
   var transcript = buildCallTranscriptText(entries);
+  var paused = !!(state && state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause());
   if (transcript.length > 10000) transcript = transcript.slice(-10000);
-  if (!llm || !model.provider || typeof llm.stream !== 'function' || !transcript) {
-    return Promise.resolve(buildCallSummaryFallback(entries));
+  if (paused || !llm || !model.provider || typeof llm.stream !== 'function' || !transcript) {
+    return Promise.resolve(buildCallSummaryFallback(entries, reason));
   }
   var persona = buildVoicePersonaInstruction(state);
   var system = persona ? (VOICE_CALL_SUMMARY_SYSTEM + '\n\n' + persona) : VOICE_CALL_SUMMARY_SYSTEM;
@@ -438,15 +447,19 @@ function summarizeCallWithLlm(state, ctx, entries) {
     return collectStream(llm.stream(options));
   }).then(function (raw) {
     var cleaned = isNonEmptyString(raw) ? String(raw).trim() : '';
-    return cleaned || buildCallSummaryFallback(entries);
+    if (!cleaned) return buildCallSummaryFallback(entries, reason);
+    if (reason === 'idle' && !/неактив|отсутств/i.test(cleaned)) {
+      return 'Связь автоматически завершена из-за отсутствия активности. ' + cleaned;
+    }
+    return cleaned;
   }, function () {
-    return buildCallSummaryFallback(entries);
+    return buildCallSummaryFallback(entries, reason);
   });
   var timerP = ctx.timeout(TIMING.CALL_SUMMARY_TIMEOUT_MS).then(function () {
-    return buildCallSummaryFallback(entries);
+    return buildCallSummaryFallback(entries, reason);
   });
   return Promise.race([callP, timerP]).catch(function () {
-    return buildCallSummaryFallback(entries);
+    return buildCallSummaryFallback(entries, reason);
   });
 }
 
@@ -469,16 +482,28 @@ function finalizeCallSession(state, ctx, reason, logger) {
     filePath: '',
     entries: cs.entries.slice(),
   };
+  var hasUserTurn = record.entries.some(function (e) { return e && e.role === 'user'; });
+  var idleOnly = record.reason === 'idle' && !hasUserTurn;
+  if (idleOnly) {
+    record.status = 'ready';
+    record.summary = 'Связь автоматически завершена из-за отсутствия активности.';
+  }
   writeCallMarkdown(record, log);
   state.lastCallSummary = record;
   upsertCallSummary(state, record);
   var markerCmdId = appendCallHistoryStart(state, ctx, record, log);
   state.captions.push('status', 'call transcript saved (' + record.count + ' msgs): ' + (record.fileName || record.id));
   sendBrowserEvent(state, { type: 'call.summary', summary: record });
-  summarizeCallWithLlm(state, ctx, record.entries).then(function (summaryText) {
+  if (idleOnly) {
+    if (markerCmdId) {
+      appendCallHistoryDone(state, ctx, record.sessionId, markerCmdId, record.summary, log);
+    }
+    return record;
+  }
+  summarizeCallWithLlm(state, ctx, record.entries, record.reason).then(function (summaryText) {
     var updated = Object.assign({}, record, {
       status: 'ready',
-      summary: summaryText || buildCallSummaryFallback(record.entries),
+      summary: summaryText || buildCallSummaryFallback(record.entries, record.reason),
     });
     writeCallMarkdown(updated, log);
     if (state.lastCallSummary && state.lastCallSummary.id === updated.id) {

@@ -208,3 +208,48 @@ test('AutoSttSession fails over immediately on Gemini 1011 high demand and skips
   assert.equal(events2[0][0], 'fallback');
   assert.equal(events2[1][1], 'whisper');
 });
+
+test('whisper_stt.is_hallucination catches DimaTorzok variants and preserves normal speech', (t) => {
+  const { execFileSync } = require('node:child_process');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const workerDir = path.resolve(__dirname, '../providers/stt');
+  const candidates = [
+    path.join(os.homedir(), '.dsh', 'whisper-venv', 'Scripts', 'python.exe'),
+    path.join(os.homedir(), '.dsh', 'whisper-venv', 'bin', 'python'),
+    'python3',
+    'python',
+  ];
+  const py = candidates.find((c) => {
+    if (c.includes(path.sep)) return fs.existsSync(c);
+    try {
+      execFileSync(c, ['-c', 'print(1)'], { stdio: 'ignore', timeout: 3000 });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  });
+  if (!py) {
+    t.skip('python unavailable');
+    return;
+  }
+  const script = [
+    'import sys, json',
+    `sys.path.insert(0, ${JSON.stringify(workerDir)})`,
+    'from whisper_stt import is_hallucination',
+    'samples = [',
+    '  "Субтитры создавал DimaTorzok",',
+    '  "Субтитры подготовил Иван",',
+    '  "Редактор субтитров А.Семкин",',
+    '  "Спасибо за просмотр!",',
+    '  "Подписывайтесь на канал",',
+    '  "Привет, проверь тесты",',
+    '  "Да ты услышала не то",',
+    '  "Расскажи про субтитры в видео"',
+    ']',
+    'print(json.dumps([bool(is_hallucination(s)) for s in samples]))',
+  ].join('\n');
+  const out = execFileSync(py, ['-c', script], { encoding: 'utf8', timeout: 5000 }).trim();
+  assert.deepEqual(JSON.parse(out), [true, true, true, true, true, false, false, false]);
+});

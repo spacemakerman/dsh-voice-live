@@ -31,6 +31,7 @@ function formatCallDurationLabel(startedAt, endedAt) {
 
 function formatCallReasonLabel(reason) {
   if (reason === 'goodbye') return 'по прощанию';
+  if (reason === 'idle') return 'по неактивности';
   if (reason === 'stop') return 'вручную';
   return reason ? String(reason) : 'завершён';
 }

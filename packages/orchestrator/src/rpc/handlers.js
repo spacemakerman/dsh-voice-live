@@ -29,6 +29,8 @@ function snapshotState(state) {
     liveMode: state.liveMode === true,
     partial: state.lastPartial || '',
     lastError: state.lastError || '',
+    lastIdleNotice: state.lastIdleNotice || '',
+    idleWarning: state.idleWarning || null,
     boundSessionId: state.boundSessionId || null,
     agentProgress: state.agentProgress || null,
     chatProgress: state.chatProgress || null,
@@ -87,8 +89,18 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
         state.boundSessionId = nextBoundSid || null;
         state.conversationId = nextBoundSid || null;
       }
+      var wasLiveMode = state.liveMode === true;
+      var isResume = !!(args && (args.ifNeeded || args.resume));
       state.liveMode = !(args && args.mode === 'ptt');
-      if (state.liveMode) ensureCallSession(state);
+      if (state.liveMode) {
+        ensureCallSession(state);
+        if (state.idleWatchdog) {
+          if (!wasLiveMode || !state.idleWatchdog.active) state.idleWatchdog.start();
+          else if (!isResume) state.idleWatchdog.touchActivity();
+        }
+      } else if (state.idleWatchdog) {
+        state.idleWatchdog.stop();
+      }
       state.lastError = '';
       state.lastPartial = '';
       state.tunnel.sendJson(msg);
@@ -100,6 +112,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.liveMode = false;
       state.listening = false;
       state.lastPartial = '';
+      if (state.idleWatchdog) state.idleWatchdog.stop();
       if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
       state.tunnel.sendJson({ type: 'listen.stop' });
       state.fsm.transition('ready', 'rpc-listen-stop');
@@ -113,7 +126,13 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.fsm.transition('ready', 'rpc-listen-pause');
       return { ok: true };
     },
-    'voice.call.stop': function () {
+    'voice.activity.touch': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      return { ok: true };
+    },
+    'voice.call.stop': function (args) {
+      var reason = (args && args.reason === 'idle') ? 'idle' : 'stop';
+      if (state.idleWatchdog) state.idleWatchdog.stop();
       if (state.voiceChat) state.voiceChat.cancel('call-stop');
       if (state.pendingTurns && typeof state.pendingTurns.clear === 'function') state.pendingTurns.clear('call-stop');
       state.pendingGoodbye = false;
@@ -121,7 +140,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.liveMode = false;
       state.listening = false;
       state.lastPartial = '';
-      finalizeCallSession(state, ctx, 'stop', log);
+      finalizeCallSession(state, ctx, reason, log);
       if (state.conn && !state.conn.closed) {
         state.tunnel.sendJson({ type: 'listen.stop' });
         state.queue.cancelAll();
@@ -191,6 +210,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       if (text.length > TIMING.VOICE_CHAT_MAX_INPUT_CHARS) text = text.slice(0, TIMING.VOICE_CHAT_MAX_INPUT_CHARS);
       state.lastPartial = '';
       state.lastError = '';
+      if (state.idleWatchdog) state.idleWatchdog.touchActivity();
       if (state.fsm.phase === 'speaking' && state.conn && !state.conn.closed && state.queue) {
         state.queue.cancelAll();
       }
@@ -210,6 +230,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       return { ok: true };
     },
     'voice.pending.retry': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
       if (!state.pendingTurns || typeof state.pendingTurns.retryNow !== 'function') {
         return { ok: false, error: { code: 'no_pending', message: 'nothing pending' } };
       }
@@ -220,14 +241,17 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       });
     },
     'voice.pending.dismiss': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
       if (state.pendingTurns && typeof state.pendingTurns.dismiss === 'function') state.pendingTurns.dismiss();
       return { ok: true };
     },
     'voice.pending.take': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
       var saved = (state.pendingTurns && typeof state.pendingTurns.takeText === 'function') ? state.pendingTurns.takeText() : '';
       return { ok: true, text: saved };
     },
     'voice.tts.cancel': function () {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
       if (state.conn && !state.conn.closed) {
         state.queue.cancelAll();
       } else {
@@ -239,6 +263,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       return { ok: true };
     },
     'voice.agent.cancel': function (args) {
+      if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
       var targetId = (args && isNonEmptyString(args.id))
         ? args.id
         : (state.agentProgress && state.agentProgress.sessionId) || state.boundSessionId || state.conversationId;

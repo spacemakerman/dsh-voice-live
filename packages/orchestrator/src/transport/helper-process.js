@@ -9,6 +9,7 @@ var {
   isGoodbyePhrase,
   goodbyeReplyText,
   classifyNonSpeech,
+  isNonSpeechText,
   blessYouText,
 } = require('../../../shared/text-utils.js');
 var { readVoice } = require('../config/settings.js');
@@ -54,6 +55,7 @@ function finishPendingGoodbye(state, ctx, delayMs, logger) {
     state.pendingGoodbye = false;
     state.liveMode = false;
     state.listening = false;
+    if (state.idleWatchdog) state.idleWatchdog.stop();
     state.captions.push('status', 'call ended by voice');
     sendBrowserEvent(state, { type: 'call.ended', reason: 'goodbye' });
     finalizeCallSession(state, ctx, 'goodbye', logger);
@@ -61,6 +63,34 @@ function finishPendingGoodbye(state, ctx, delayMs, logger) {
   }
   if (delayMs > 0) ctx.timeout(delayMs).then(finalize, finalize);
   else finalize();
+}
+
+function beginPendingGoodbye(state, ctx, replyText, logger) {
+  if (!state || state.pendingGoodbye) return false;
+  var log = logger || console;
+  var lang = state.voice && state.voice.language;
+  state.listening = false;
+  state.pendingGoodbye = true;
+  state.goodbyeGen = (state.goodbyeGen || 0) + 1;
+  var gbGen = state.goodbyeGen;
+  if (state.idleWatchdog) state.idleWatchdog.stop();
+  if (state.conn && !state.conn.closed) state.tunnel.sendJson({ type: 'listen.stop' });
+  if (state.queue && typeof state.queue.cancelAll === 'function') state.queue.cancelAll();
+  var gbText = isNonEmptyString(replyText) ? replyText.trim() : goodbyeReplyText(lang);
+  recordCallEntry(state, 'assistant', gbText, 'voice');
+  var gbQueued = state.queue && typeof state.queue.push === 'function'
+    ? state.queue.push(gbText, 0, { source: 'chat' })
+    : false;
+  if (!gbQueued) {
+    finishPendingGoodbye(state, ctx, 0, log);
+  } else {
+    ctx.timeout(7000).then(function () {
+      if (state.pendingGoodbye && (state.goodbyeGen || 0) === gbGen) {
+        finishPendingGoodbye(state, ctx, 0, log);
+      }
+    }, function () {});
+  }
+  return true;
 }
 
 function handleControl(state, obj, logger) {
@@ -108,27 +138,10 @@ function peekWsFrame(state, ctx, payload, logger) {
       return;
     }
     state.captions.push('transcript', obj.text);
+    if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
     if (state.liveMode) recordCallEntry(state, 'user', obj.text, 'voice');
     if (state.liveMode && isGoodbyePhrase(obj.text)) {
-      if (state.pendingGoodbye) return;
-      state.listening = false;
-      state.pendingGoodbye = true;
-      state.goodbyeGen = (state.goodbyeGen || 0) + 1;
-      var gbGen = state.goodbyeGen;
-      if (state.conn && !state.conn.closed) state.tunnel.sendJson({ type: 'listen.stop' });
-      state.queue.cancelAll();
-      var gbText = goodbyeReplyText(lang);
-      recordCallEntry(state, 'assistant', gbText, 'voice');
-      var gbQueued = state.queue.push(gbText, 0, { source: 'chat' });
-      if (!gbQueued) {
-        finishPendingGoodbye(state, ctx, 0, log);
-      } else {
-        ctx.timeout(7000).then(function () {
-          if (state.pendingGoodbye && (state.goodbyeGen || 0) === gbGen) {
-            finishPendingGoodbye(state, ctx, 0, log);
-          }
-        }, function () {});
-      }
+      beginPendingGoodbye(state, ctx, goodbyeReplyText(lang), log);
       return;
     }
     if (!state.liveMode) state.listening = false;
@@ -149,6 +162,9 @@ function peekWsFrame(state, ctx, payload, logger) {
       return;
     }
     state.lastPartial = typeof obj.text === 'string' ? obj.text : '';
+    if (state.liveMode && state.lastPartial.trim() && !isNonSpeechText(state.lastPartial) && state.idleWatchdog) {
+      state.idleWatchdog.touchActivity();
+    }
     if (isTransientSttReset(state.lastError)) state.lastError = '';
     if (!state.lastPartial && state.queue && typeof state.queue.pump === 'function') state.queue.pump();
     return;
@@ -186,6 +202,7 @@ function peekWsFrame(state, ctx, payload, logger) {
     if (obj.code !== 'stt_net') {
       state.listening = false;
       state.liveMode = false;
+      if (state.idleWatchdog) state.idleWatchdog.stop();
     }
     state.fsm.transition(state.conn ? 'ready' : 'disconnected', 'stt-error');
     return;
@@ -404,6 +421,7 @@ module.exports = {
   installedHelperPath: installedHelperPath,
   writeCtrl: writeCtrl,
   closeConn: closeConn,
+  beginPendingGoodbye: beginPendingGoodbye,
   handleControl: handleControl,
   peekWsFrame: peekWsFrame,
   handleTunnelRecord: handleTunnelRecord,

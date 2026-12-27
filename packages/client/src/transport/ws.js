@@ -96,6 +96,7 @@ function createWsClient(rt) {
       return rpc('voice.listen.start', {
         mode: 'live',
         commit: 'vad',
+        resume: true,
         sessionId: rt.store.get().activeSessionId || '',
       }).then(function (res) {
         if (myGen !== rt.getLiveGen() || net.ws !== socket) return;

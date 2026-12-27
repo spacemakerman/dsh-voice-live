@@ -24,6 +24,8 @@ const { loadPersistedVoiceSettings, savePersistedVoiceSettings, readVoice } = re
 const { detectLocalSttStatus } = require('../packages/orchestrator/src/stt/local-status.js');
 const { createRpcHandlers } = require('../packages/orchestrator/src/rpc/handlers.js');
 const { classifyModelPause, parseRetryAfterMs, PendingTurns } = require('../packages/orchestrator/src/core/pending-turns.js');
+const { IdleWatchdog } = require('../packages/orchestrator/src/core/idle-watchdog.js');
+const { peekWsFrame } = require('../packages/orchestrator/src/transport/helper-process.js');
 const { collectStream } = require('../packages/orchestrator/src/utils.js');
 
 const silentLogger = { log() {}, error() {}, warn() {} };
@@ -744,7 +746,7 @@ test('VoiceChat includes live agentProgress and handles interrupt action cleanly
   assert.match(state.pushes[0].text, /Останавливаю текущую задачу/);
 });
 
-test('finalizeCallSession materializes blank sessions with turn 0 and title, leaves active chats untouched', async () => {
+test('finalizeCallSession materializes blank sessions with turn 1 and title, leaves active chats untouched', async () => {
   const prevCallsDir = process.env.DSH_VOICE_LIVE_CALLS_DIR;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dvl-blank-call-'));
   process.env.DSH_VOICE_LIVE_CALLS_DIR = tmpDir;
@@ -795,11 +797,11 @@ test('finalizeCallSession materializes blank sessions with turn 0 and title, lea
     assert.deepEqual(
       blankAppends.map((e) => e.type),
       ['turn/start', 'command/run', 'turn/end', 'command/done'],
-      'blank session receives turn/start(0), command/run, turn/end(0), and command/done'
+      'blank session receives turn/start(1), command/run, turn/end(1), and command/done'
     );
-    assert.deepEqual(blankAppends[0].data, { turn: 0 });
+    assert.deepEqual(blankAppends[0].data, { turn: 1 });
     assert.equal(blankAppends[1].data.name, 'voice-call');
-    assert.deepEqual(blankAppends[2].data, { turn: 0, reason: { kind: 'completed' } });
+    assert.deepEqual(blankAppends[2].data, { turn: 1, reason: { kind: 'completed' } });
     assert.equal(blankAppends[3].data.commandId, 'vcall-call-blank-1');
     assert.deepEqual(renamed, ['Голосовой звонок · Расскажи короткую историю']);
 
@@ -860,4 +862,208 @@ test('finalizeCallSession materializes blank sessions with turn 0 and title, lea
     else process.env.DSH_VOICE_LIVE_CALLS_DIR = prevCallsDir;
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
   }
+});
+
+test('IdleWatchdog warns at idle threshold even while muted, falls back without models, and pins idle disconnect in chat', async () => {
+  const prevCallsDir = process.env.DSH_VOICE_LIVE_CALLS_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dvl-idle-test-'));
+  process.env.DSH_VOICE_LIVE_CALLS_DIR = tmpDir;
+  try {
+    let now = 1000000;
+    const browserEvents = [];
+    const sessionAppends = [];
+    const queuedSpeech = [];
+    const session = {
+      id: 'sess-idle',
+      events: [{ type: 'turn/start', data: { turn: 1 } }],
+      append(type, data) { sessionAppends.push({ type, data }); },
+    };
+    const socket = {
+      write(bytes) {
+        const buf = Buffer.from(bytes);
+        const len = buf[1] & 0x7f;
+        const json = buf.slice(len === 126 ? 4 : (len === 127 ? 10 : 2)).toString('utf8');
+        try { browserEvents.push(JSON.parse(json)); } catch (_) {}
+      },
+    };
+    const state = {
+      liveMode: true,
+      listening: false, // muted
+      lastPartial: '',
+      lastError: '',
+      lastIdleNotice: '',
+      idleWarning: null,
+      boundSessionId: 'sess-idle',
+      conversationId: 'sess-idle',
+      voice: { enabled: true, language: 'ru', fastChat: true },
+      conn: { closed: false, socket },
+      tunnel: { sendJson() {} },
+      fsm: new Fsm(silentLogger),
+      captions: new Captions(),
+      queue: {
+        pending: [],
+        active: null,
+        push(text) { queuedSpeech.push(text); return false; }, // simulate TTS failure/mute
+        cancelAll() {},
+      },
+      voiceChat: {
+        async idleCheckIn(fallback) { return fallback; },
+        cancel() {},
+      },
+      pendingTurns: {
+        hasActivePause: () => true, // simulate all working models down
+        clear() {},
+      },
+      svc: {
+        sessions: { get: (id) => (id === 'sess-idle' ? session : null) },
+      },
+      callSession: {
+        id: 'call-idle-1',
+        startedAt: now,
+        endedAt: 0,
+        sessionId: 'sess-idle',
+        entries: [],
+      },
+      callSummaries: [],
+      lastCallSummary: null,
+    };
+    state.fsm.transition('ready', 'muted');
+
+    const wd = new IdleWatchdog(state, neverTimeout, silentLogger, {
+      warnMs: 5000,
+      dropMs: 2000,
+      nowFn: () => now,
+      setIntervalFn: () => 1,
+      clearIntervalFn: () => {},
+    });
+    wd.start();
+
+    // Before threshold: nothing happens.
+    now += 4000;
+    wd.tick();
+    assert.equal(browserEvents.length, 0);
+    assert.equal(state.liveMode, true);
+
+    // At 5s (5m equivalent): warning triggers even while listening=false and models are paused.
+    now += 1500;
+    wd.tick();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(browserEvents.length, 1);
+    assert.equal(browserEvents[0].type, 'call.idle.warning');
+    assert.match(browserEvents[0].text, /Вы ещё здесь/);
+    assert.equal(queuedSpeech.length, 1);
+    assert.equal(state.callSession.entries.length, 1);
+    assert.equal(state.callSession.entries[0].kind, 'idle-warn');
+
+    // Real activity cancels the pending disconnect countdown.
+    now += 1000;
+    wd.touchActivity();
+    assert.equal(state.idleWarning, null);
+    now += 1500;
+    wd.tick();
+    assert.equal(state.liveMode, true);
+
+    // Let warning + drop run to completion with zero user turns.
+    now += 5000;
+    wd.tick();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(browserEvents.filter((e) => e.type === 'call.idle.warning').length, 2);
+    now += 2100;
+    wd.tick();
+
+    assert.equal(state.liveMode, false);
+    const ended = browserEvents.find((e) => e.type === 'call.ended');
+    assert.ok(ended);
+    assert.equal(ended.reason, 'idle');
+    assert.match(ended.message, /отсутствия активности/i);
+    assert.equal(state.lastCallSummary.reason, 'idle');
+    assert.equal(state.lastCallSummary.status, 'ready');
+    assert.match(state.lastCallSummary.summary, /отсутствия активности/i);
+
+    const runEv = sessionAppends.find((e) => e.type === 'command/run' && e.data.name === 'voice-call');
+    const doneEv = sessionAppends.find((e) => e.type === 'command/done' && runEv && e.data.commandId === runEv.data.commandId);
+    assert.ok(runEv, 'idle call card pinned in chat even with zero user messages');
+    assert.ok(doneEv, 'command/done written immediately without waiting for dead LLM');
+    assert.equal(JSON.parse(runEv.data.args).reason, 'idle');
+    assert.match(doneEv.data.text, /отсутствия активности/i);
+  } finally {
+    if (prevCallsDir === undefined) delete process.env.DSH_VOICE_LIVE_CALLS_DIR;
+    else process.env.DSH_VOICE_LIVE_CALLS_DIR = prevCallsDir;
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
+test('IdleWatchdog uses VoiceChat.idleCheckIn when available and ignores non-speech STT noise', async () => {
+  let checkIns = 0;
+  let touches = 0;
+  const events = [];
+  const state = {
+    liveMode: true,
+    listening: true,
+    lastPartial: '',
+    lastError: '',
+    lastIdleNotice: '',
+    idleWarning: null,
+    voice: { enabled: true, language: 'ru', fastChat: true },
+    conn: {
+      closed: false,
+      socket: {
+        write(bytes) {
+          const buf = Buffer.from(bytes);
+          const len = buf[1] & 0x7f;
+          try { events.push(JSON.parse(buf.slice(len === 126 ? 4 : 2).toString('utf8'))); } catch (_) {}
+        },
+      },
+    },
+    fsm: new Fsm(silentLogger),
+    captions: new Captions(),
+    queue: { push: () => true },
+    router: { route: () => Promise.resolve({ ok: true }) },
+    voiceChat: {
+      async idleCheckIn() { checkIns += 1; return 'Ты ещё тут? Через пару минут завершу звонок.'; },
+      cancel() {},
+    },
+    idleWatchdog: { touchActivity() { touches += 1; } },
+  };
+  state.fsm.transition('ready', 'test');
+  state.fsm.transition('listening', 'test');
+
+  const enc = new TextEncoder();
+  peekWsFrame(state, neverTimeout, enc.encode(JSON.stringify({ type: 'stt.partial', text: '   ' })), silentLogger);
+  peekWsFrame(state, neverTimeout, enc.encode(JSON.stringify({ type: 'stt.partial', text: '[кашель]' })), silentLogger);
+  peekWsFrame(state, neverTimeout, enc.encode(JSON.stringify({ type: 'stt.committed', text: 'апчхи!' })), silentLogger);
+  assert.equal(touches, 0, 'empty/noise/sneeze must not reset idle timer');
+
+  peekWsFrame(state, neverTimeout, enc.encode(JSON.stringify({ type: 'stt.partial', text: 'Привет' })), silentLogger);
+  peekWsFrame(state, neverTimeout, enc.encode(JSON.stringify({ type: 'stt.committed', text: 'Привет' })), silentLogger);
+  assert.equal(touches, 2, 'real speech resets idle timer');
+
+  let now = 500000;
+  const wd = new IdleWatchdog(state, neverTimeout, silentLogger, {
+    warnMs: 1000,
+    dropMs: 1000,
+    nowFn: () => now,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  wd.start();
+  now += 1000;
+  await wd._triggerWarning(now);
+  assert.equal(checkIns, 1);
+  assert.equal(events[0].type, 'call.idle.warning');
+  assert.equal(events[0].text, 'Ты ещё тут? Через пару минут завершу звонок.');
+  wd.stop();
+});
+
+test('VoiceChat action goodbye triggers beginGoodbye with spoken farewell', async () => {
+  const goodbyes = [];
+  const state = makeChatState(() => makeStream('{"action":"goodbye","text":"До связи, хорошего дня!"}'));
+  state.liveMode = true;
+  state.voice = { enabled: true, fastChat: true, language: 'ru' };
+  state.beginGoodbye = (text) => { goodbyes.push(text); return true; };
+  const vc = new VoiceChat(state, neverTimeout, silentLogger);
+  const res = await vc.respond('Ладно, пойду пообедаю, попозже поговорим');
+  assert.equal(res.ok, true);
+  assert.equal(res.action, 'goodbye');
+  assert.deepEqual(goodbyes, ['До связи, хорошего дня!']);
 });

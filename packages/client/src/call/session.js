@@ -1,60 +1,63 @@
 'use strict';
 
-var { TIMING } = require('../../../shared/defaults.js');
 var { normalizeSpeechRate, pickVoicePreviewPhrase } = require('../../../shared/catalog.js');
-var { isNonSpeechText } = require('../../../shared/text-utils.js');
+var { isNonSpeechText, classifyNonSpeech } = require('../../../shared/text-utils.js');
 var { rpc } = require('../transport/rpc.js');
 var { STT_RECONNECT_NOTICE, isTransientSttResetMessage, formatVoiceError } = require('../utils/format.js');
 
+var IDLE_DROP_FALLBACK = 'Связь автоматически завершена из-за отсутствия активности.';
+
 function createCallSession(rt) {
   var callTimerDisposer = null;
-  var idleLastActivityAt = 0;
-  var idleWarnedAt = 0;
+  var idleWarnNotice = '';
   var idleNotice = '';
+  var pendingGoodbyeEnd = false;
+  var pendingGoodbyeTimer = null;
   var lastPreviewIdx = -1;
   var uiWorkspaceApi = null;
 
-  function markActivity() {
-    idleLastActivityAt = Date.now();
-    idleWarnedAt = 0;
-    if (idleNotice) {
-      idleNotice = '';
-      if (rt.store.get().errorText === 'Лайв-чат отключён из-за неактивности.') {
-        rt.store.set({ errorText: '' });
-      }
+  function clearPendingGoodbyeEnd() {
+    pendingGoodbyeEnd = false;
+    if (pendingGoodbyeTimer) {
+      try { pendingGoodbyeTimer(); } catch (_) { /* ignore */ }
+      pendingGoodbyeTimer = null;
     }
+  }
+
+  function touchHostActivity() {
+    if (rt.store.get().liveActive) rpc('voice.activity.touch');
+  }
+
+  function markActivity() {
+    var patch = {};
+    if (idleWarnNotice) {
+      if (rt.store.get().switchStatus === idleWarnNotice) patch.switchStatus = '';
+      idleWarnNotice = '';
+    }
+    if (idleNotice) {
+      var curErr = rt.store.get().errorText;
+      if (curErr === idleNotice || curErr === IDLE_DROP_FALLBACK || curErr === 'Лайв-чат отключён из-за неактивности.') {
+        patch.errorText = '';
+      }
+      idleNotice = '';
+    }
+    if (Object.keys(patch).length) rt.store.set(patch);
   }
 
   function stopCallTimer() {
     if (callTimerDisposer) { try { callTimerDisposer(); } catch (e) {} callTimerDisposer = null; }
-    idleLastActivityAt = 0;
-    idleWarnedAt = 0;
     rt.store.set({ callStartedAt: 0, callElapsedSec: 0 });
   }
 
   function startCallTimer() {
     stopCallTimer();
     var started = Date.now();
-    idleLastActivityAt = started;
-    idleWarnedAt = 0;
     rt.store.set({ callStartedAt: started, callElapsedSec: 0 });
     callTimerDisposer = rt.ctx.interval(function () {
       var st = rt.store.get();
       if (!st.liveActive) { stopCallTimer(); return; }
       var now = Date.now();
       rt.store.set({ callElapsedSec: Math.max(0, Math.floor((now - started) / 1000)) });
-      if (st.userMuted || st.phase !== 'listening') return;
-      if (!idleWarnedAt && now - idleLastActivityAt >= TIMING.IDLE_WARN_MS) {
-        idleWarnedAt = now;
-        var checkInText = 'Вы ещё здесь? Если нет, я отключусь через пару минут.';
-        rt.store.set({ lastCommitted: '', partial: '', speakingText: checkInText, speakProgress: 0 });
-        rpc('voice.tts.say', { text: checkInText, priority: 1 });
-      } else if (idleWarnedAt && now - idleWarnedAt >= TIMING.IDLE_DROP_MS) {
-        idleNotice = 'Лайв-чат отключён из-за неактивности.';
-        endLiveLocal();
-        rt.store.set({ errorText: idleNotice });
-        rpc('voice.call.stop');
-      }
     }, 1000);
   }
 
@@ -83,6 +86,10 @@ function createCallSession(rt) {
   }
 
   function resumeListeningAfterSpeech(ensureStt) {
+    if (pendingGoodbyeEnd) {
+      endLiveLocal();
+      return;
+    }
     var st = rt.store.get();
     var restoreAfterPreview = rt.mic.state.previewMute === true;
     rt.playback.speakSync.active = false;
@@ -96,7 +103,6 @@ function createCallSession(rt) {
       rt.mic.stopMic();
       rt.store.markLocal({ phase: 'ready', speakingText: '', speakProgress: 0, partial: '' });
     } else if (st.liveActive && (!st.userMuted || restoreAfterPreview)) {
-      if (!idleWarnedAt) markActivity();
       var patch = { phase: 'listening', speakingText: '', speakProgress: 0 };
       if (restoreAfterPreview) patch.userMuted = false;
       rt.store.markLocal(patch);
@@ -197,6 +203,16 @@ function createCallSession(rt) {
         patch.speechRate = clampedRate;
         rt.playback.applyPlaybackRate(clampedRate);
       }
+      var hostIdleNotice = (typeof st.lastIdleNotice === 'string' && st.lastIdleNotice) ? st.lastIdleNotice : '';
+      var hostEndedCall = cur.phase !== 'connecting' && cur.liveActive && !pendingGoodbyeEnd && st.liveMode === false && (!withinLocalGuard || !!hostIdleNotice);
+      if (hostEndedCall) {
+        endLiveLocal();
+        if (hostIdleNotice) {
+          idleNotice = hostIdleNotice;
+          rt.store.set({ errorText: hostIdleNotice });
+        }
+        return rt.store.get();
+      }
       if (!withinLocalGuard && cur.phase !== 'connecting') {
         if (rt.playback.state.activeCount > 0) {
           patch.phase = 'speaking';
@@ -211,6 +227,11 @@ function createCallSession(rt) {
             patch.phase = 'disconnected';
           }
           if (!cur.callSessionId && st.boundSessionId) patch.callSessionId = String(st.boundSessionId);
+          if (st.idleWarning && typeof st.idleWarning.text === 'string' && st.idleWarning.text && !cur.errorText && !cur.switchStatus) {
+            idleWarnNotice = st.idleWarning.text;
+            patch.switchStatus = st.idleWarning.text;
+            if (!cur.speakingText) patch.speakingText = st.idleWarning.text;
+          }
         } else {
           patch.phase = st.phase || 'disconnected';
         }
@@ -255,6 +276,7 @@ function createCallSession(rt) {
   }
 
   function endLiveLocal() {
+    clearPendingGoodbyeEnd();
     rt.bumpLiveGen();
     rt.ws.resetReconnectFlags();
     stopCallTimer();
@@ -287,6 +309,9 @@ function createCallSession(rt) {
     if (hasExplicitSid) rt.store.set({ activeSessionId: targetCallSid });
     if (rt.probe().length) return;
     var myGen = rt.bumpLiveGen();
+    clearPendingGoodbyeEnd();
+    idleWarnNotice = '';
+    idleNotice = '';
     rt.ws.resetReconnectFlags();
     rt.store.markLocal({
       liveActive: true,
@@ -363,6 +388,7 @@ function createCallSession(rt) {
         return;
       }
       markActivity();
+      touchHostActivity();
       rt.store.set({ userMuted: false, errorText: '' });
       if (rt.playback.state.activeCount <= 0) {
         rt.store.markLocal({ phase: 'listening' });
@@ -402,6 +428,7 @@ function createCallSession(rt) {
     var text = picked.text || 'Привет! Вот так звучит этот голос.';
     rt.playback.seedPlayCtx();
     markActivity();
+    touchHostActivity();
     if (st.liveActive && !st.userMuted) {
       rt.mic.state.suppress = true;
       rt.mic.state.previewMute = true;
@@ -424,6 +451,7 @@ function createCallSession(rt) {
   function interruptSpeech() {
     rt.playback.seedPlayCtx();
     markActivity();
+    touchHostActivity();
     rt.playback.bargeIn();
     rpc('voice.error.clear');
     resumeListeningAfterSpeech(true);
@@ -600,14 +628,15 @@ function createCallSession(rt) {
         }
         break;
       case 'stt.partial': {
-        markActivity();
         var partialStr = typeof msg.text === 'string' ? msg.text : '';
+        var hasRealPartial = !!(partialStr.trim() && !isNonSpeechText(partialStr));
+        if (hasRealPartial) markActivity();
         if (rt.mic.state.bargePaused) {
-          if (partialStr.trim() && !isNonSpeechText(partialStr)) {
+          if (hasRealPartial) {
             rt.mic.clearBargePauseTimer();
             interruptSpeech();
           }
-        } else if (rt.store.get().phase === 'speaking' && partialStr.trim() && !isNonSpeechText(partialStr)) {
+        } else if (rt.store.get().phase === 'speaking' && hasRealPartial) {
           rt.playback.bargeIn();
         }
         rt.store.set({
@@ -618,8 +647,8 @@ function createCallSession(rt) {
         break;
       }
       case 'stt.committed': {
-        markActivity();
         var commitStr = typeof msg.text === 'string' ? msg.text : '';
+        if (commitStr.trim() && classifyNonSpeech(commitStr) === null) markActivity();
         if (rt.mic.state.bargePaused && isNonSpeechText(commitStr)) {
           rt.mic.resumePlaybackAfterBargeNoise();
           rt.store.set({ partial: '' });
@@ -679,8 +708,38 @@ function createCallSession(rt) {
         }
         break;
       }
+      case 'call.idle.warning': {
+        var warnText = (typeof msg.text === 'string' && msg.text.trim())
+          ? msg.text.trim()
+          : 'Вы ещё здесь? Если не будет новых команд, я отключусь через пару минут.';
+        idleWarnNotice = warnText;
+        rt.store.set({
+          lastCommitted: '',
+          partial: '',
+          speakingText: warnText,
+          speakProgress: 0,
+          switchStatus: warnText,
+        });
+        break;
+      }
       case 'call.ended':
+        if (msg.reason === 'goodbye' && rt.playback.state.activeCount > 0) {
+          if (!pendingGoodbyeEnd) {
+            pendingGoodbyeEnd = true;
+            rt.mic.stopMic();
+            stopCallTimer();
+            rt.store.markLocal({ userMuted: false, partial: '', switchStatus: '' });
+            pendingGoodbyeTimer = rt.ctx.timeout(function () {
+              if (pendingGoodbyeEnd) endLiveLocal();
+            }, 15000);
+          }
+          break;
+        }
         endLiveLocal();
+        if (msg.reason === 'idle') {
+          idleNotice = (typeof msg.message === 'string' && msg.message.trim()) ? msg.message.trim() : IDLE_DROP_FALLBACK;
+          rt.store.set({ errorText: idleNotice });
+        }
         break;
       case 'call.summary':
         if (msg.summary && typeof msg.summary === 'object' && msg.summary.id) {

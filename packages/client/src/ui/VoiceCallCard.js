@@ -3,7 +3,7 @@
 var { parseCallMarkerArgs } = require('../services/calls.js');
 var { getActiveHintStep } = require('../store.js');
 var { rpc } = require('../transport/rpc.js');
-var { formatCallClock, formatCallDurationLabel } = require('../utils/format.js');
+var { formatCallClock, formatCallDurationLabel, formatCallReasonLabel } = require('../utils/format.js');
 
 function createCallCardComponents(React, el, icons, rt) {
   function VoiceCallCommandCard(props) {
@@ -48,10 +48,12 @@ function createCallCardComponents(React, el, icons, rt) {
       }
     };
 
+    var reason = (cached && cached.reason) || meta.reason || '';
     var metaParts = [];
     if (count) metaParts.push(String(count) + ' репл.');
     if (startedAt && endedAt && endedAt >= startedAt) metaParts.push(formatCallDurationLabel(startedAt, endedAt));
     if (endedAt) metaParts.push(formatCallClock(endedAt));
+    if (reason === 'idle') metaParts.push(formatCallReasonLabel(reason));
 
     return el('div', {
       className: 'dvl-chat-call-card dvl-chat-call-clickable',
@@ -80,7 +82,11 @@ function createCallCardComponents(React, el, icons, rt) {
         )
       ),
       el('div', { className: 'dvl-chat-call-body' },
-        summaryText ? summaryText : (isPending ? el('span', { className: 'dvl-shimmer' }, 'Готовлю итог разговора…') : 'Сводка голосового звонка')
+        summaryText
+          ? summaryText
+          : (reason === 'idle'
+            ? 'Связь автоматически завершена из-за отсутствия активности.'
+            : (isPending ? el('span', { className: 'dvl-shimmer' }, 'Готовлю итог разговора…') : 'Сводка голосового звонка'))
       ),
       (fallbackOpen && entries.length) ? el('div', { className: 'dvl-hist-list dvl-summary-transcript' },
         entries.map(function (e, i) {
