@@ -92,7 +92,7 @@ function createInitialState(ctx, logger) {
 }
 
 module.exports = {
-  inject: ['timer', 'settings', 'credentials', 'subprocess', 'webServer', 'commands'],
+  inject: ['std:timer', 'settings', 'credentials', 'subprocess', 'webServer', 'commands'],
   apply: function apply(ctx) {
     var logger = console;
     var pkgDir = __dirname;

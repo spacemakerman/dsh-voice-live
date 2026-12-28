@@ -28,7 +28,7 @@ test('built orchestrator bundle exports static Cordis plugin object directly', (
   const plugin = require(filename);
   assert.equal(typeof plugin, 'object');
   assert.equal(typeof plugin.apply, 'function');
-  assert.deepEqual(plugin.inject, ['timer', 'settings', 'credentials', 'subprocess', 'webServer', 'commands']);
+  assert.deepEqual(plugin.inject, ['std:timer', 'settings', 'credentials', 'subprocess', 'webServer', 'commands']);
 });
 
 test('built client bundle registers dsh-voice-live with Cordis loader and omits ElevenLabs stub', () => {
@@ -45,7 +45,7 @@ test('built client bundle registers dsh-voice-live with Cordis loader and omits 
       throw new Error(`unexpected client dependency: ${name}`);
     });
     assert.equal(typeof exported.apply, 'function');
-    assert.deepEqual(exported.inject, ['slots', 'timer']);
+    assert.deepEqual(exported.inject, ['slots', 'std:timer']);
 
     const clientSrc = fs.readFileSync(filename, 'utf8');
     assert.doesNotMatch(clientSrc, /elevenlabs:eleven_multilingual_v2/);

@@ -30,8 +30,8 @@ function buildIdleCheckInPrompt(state) {
   var lang = langBase(state);
   var persona = buildVoicePersonaInstruction(state);
   var base = lang === 'en'
-    ? 'You are a live voice assistant. The user has been silent for 5 minutes. Say ONE short, warm, natural sentence asking if they are still there and letting them know you will disconnect automatically in a couple of minutes if there are no new commands. Plain text only, no markdown, no quotes.'
-    : 'Ты голосовой ассистент в живом звонке. Пользователь молчит уже 5 минут. Скажи ОДНУ короткую, тёплую и естественную фразу: спроси, здесь ли он, и предупреди, что если не будет новых команд, ты отключишься через пару минут. Верни только текст для озвучивания, без JSON, без кавычек и без markdown.';
+    ? 'You are a live voice assistant. The user has been silent for 10 minutes. Say ONE short, warm, natural sentence asking if they are still there and letting them know you will disconnect automatically in a couple of minutes if there are no new commands. Plain text only, no markdown, no quotes.'
+    : 'Ты голосовой ассистент в живом звонке. Пользователь молчит уже 10 минут. Скажи ОДНУ короткую, тёплую и естественную фразу: спроси, здесь ли он, и предупреди, что если не будет новых команд, ты отключишься через пару минут. Верни только текст для озвучивания, без JSON, без кавычек и без markdown.';
   return persona ? (base + ' ' + persona) : base;
 }
 
