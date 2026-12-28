@@ -20,7 +20,7 @@ var { createCallSummarySidebarComponents } = require('./ui/CallSummarySidebar.js
 var { createLiveCallButton } = require('./ui/LiveCallButton.js');
 var { createOverlayComponents } = require('./ui/AmbientGlowOverlay.js');
 
-var inject = ['slots', 'timer'];
+var inject = ['slots', 'std:timer'];
 
 function apply(ctx) {
   if (!React) { console.error('[dvl] missing react'); return; }

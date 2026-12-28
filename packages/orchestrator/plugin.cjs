@@ -1029,8 +1029,8 @@ function buildIdleCheckInPrompt(state) {
   var lang = langBase(state);
   var persona = buildVoicePersonaInstruction(state);
   var base = lang === 'en'
-    ? 'You are a live voice assistant. The user has been silent for 5 minutes. Say ONE short, warm, natural sentence asking if they are still there and letting them know you will disconnect automatically in a couple of minutes if there are no new commands. Plain text only, no markdown, no quotes.'
-    : 'Ты голосовой ассистент в живом звонке. Пользователь молчит уже 5 минут. Скажи ОДНУ короткую, тёплую и естественную фразу: спроси, здесь ли он, и предупреди, что если не будет новых команд, ты отключишься через пару минут. Верни только текст для озвучивания, без JSON, без кавычек и без markdown.';
+    ? 'You are a live voice assistant. The user has been silent for 10 minutes. Say ONE short, warm, natural sentence asking if they are still there and letting them know you will disconnect automatically in a couple of minutes if there are no new commands. Plain text only, no markdown, no quotes.'
+    : 'Ты голосовой ассистент в живом звонке. Пользователь молчит уже 10 минут. Скажи ОДНУ короткую, тёплую и естественную фразу: спроси, здесь ли он, и предупреди, что если не будет новых команд, ты отключишься через пару минут. Верни только текст для озвучивания, без JSON, без кавычек и без markdown.';
   return persona ? (base + ' ' + persona) : base;
 }
 
@@ -2245,7 +2245,7 @@ var VOICE_CHAT_SYSTEM = [
   'Если пользователь явно спрашивает, на чём вы остановились в текстовом чате, что делали раньше, какую задачу ставили или просит напомнить контекст проекта — опирайся на блок «Предыдущая переписка и задачи в текущем чате» (если он передан). Коротко и по-человечески перескажи, на чём остановились (без хэшей коммитов, путей и лишних цифр), и сначала обязательно спроси подтверждение: «Продолжить с этого момента?» (или аналогично). На такой вопрос НЕ запускай задачу, верни action "answer".',
   'Когда пользователь подтверждает продолжение («да», «продолжай», «давай», «сделай» и похожее) после твоего вопроса — тогда верни action "delegate" с понятной полной формулировкой задачи, чтобы продолжить именно с того места.',
   'Если блока истории нет или он пуст — честно и коротко скажи, что предыдущей переписки пока не видно, не выдумывай прошлые задачи.',
-  'Факты о голосовом режиме (используй их, если пользователь спросит): при 5 минутах тишины в режиме ожидания я спрашиваю, здесь ли ты, и ещё через 2 минуты (итого 7 минут без активности, когда микрофон не на паузе) автоматически завершаю звонок; при возвращении в чат я могу перечитать прошлую переписку и предложить продолжить; если меняются настройки озвучки или распознавание речи переподключается, звонок восстанавливается автоматически.',
+  'Факты о голосовом режиме (используй их, если пользователь спросит): при 10 минутах тишины я спрашиваю, здесь ли ты, и ещё через 2 минуты (итого 12 минут без активности, даже если микрофон на паузе) автоматически завершаю звонок; при возвращении в чат я могу перечитать прошлую переписку и предложить продолжить; если меняются настройки озвучки или распознавание речи переподключается, звонок восстанавливается автоматически.',
   'Если пользователь прощается или явно завершает звонок («пока», «ладно, пока», «до свидания», «прощай», «до встречи», «до завтра», «спокойной ночи», «отключайся», «закругляемся», «мне пора, пока», «на сегодня всё») — верни action "goodbye" с короткой тёплой прощальной фразой в поле text (например «До связи!»), без встречных вопросов.',
   'Если в речи пользователя попалось чихание, кашель, вздох или резкий звук без нового вопроса — на чихание коротко скажи «Будьте здоровы!» и продолжай текущую тему, а кашель или случайный шум просто игнорируй, не теряя контекст разговора.',
   'Если не уверен, нужна ли реальная работа, — отвечай сам через answer.',
@@ -2630,15 +2630,15 @@ VoiceChat.prototype.idleCheckIn = function (fallbackText) {
     : 'ru';
   var persona = buildVoicePersonaInstruction(st);
   var system = (lang === 'en'
-    ? 'You are a live voice assistant. The user has been silent for 5 minutes. Say ONE short, warm sentence asking if they are still there and noting that you will disconnect automatically in a couple of minutes if there are no new commands. Plain text only, no quotes, no markdown.'
-    : 'Ты голосовой ассистент в живом звонке. Пользователь молчит уже 5 минут. Скажи ОДНУ короткую, тёплую и естественную фразу: спроси, здесь ли он, и предупреди, что если не будет новых команд, ты отключишься через пару минут. Верни только текст для озвучивания, без JSON, без кавычек и без markdown.');
+    ? 'You are a live voice assistant. The user has been silent for 10 minutes. Say ONE short, warm sentence asking if they are still there and noting that you will disconnect automatically in a couple of minutes if there are no new commands. Plain text only, no quotes, no markdown.'
+    : 'Ты голосовой ассистент в живом звонке. Пользователь молчит уже 10 минут. Скажи ОДНУ короткую, тёплую и естественную фразу: спроси, здесь ли он, и предупреди, что если не будет новых команд, ты отключишься через пару минут. Верни только текст для озвучивания, без JSON, без кавычек и без markdown.');
   if (persona) system += ' ' + persona;
   var options = {
     provider: model.provider,
     model: model.model,
     purpose: 'voice-idle-checkin',
     reasoningEffort: ROUTER_REASONING_EFFORT,
-    messages: [{ role: 'user', content: [{ type: 'text', text: lang === 'en' ? '5 minutes of silence. Give a brief disconnect warning.' : 'Прошло 5 минут тишины. Коротко предупреди об отключении.' }] }],
+    messages: [{ role: 'user', content: [{ type: 'text', text: lang === 'en' ? '10 minutes of silence. Give a brief disconnect warning.' : 'Прошло 10 минут тишины. Коротко предупреди об отключении.' }] }],
     system: system,
     temperature: 0.4,
     maxTokens: 120,
@@ -3090,7 +3090,7 @@ function createInitialState(ctx, logger) {
 }
 
 module.exports = {
-  inject: ['timer', 'settings', 'credentials', 'subprocess', 'webServer', 'commands'],
+  inject: ['std:timer', 'settings', 'credentials', 'subprocess', 'webServer', 'commands'],
   apply: function apply(ctx) {
     var logger = console;
     var pkgDir = __dirname;
@@ -5640,7 +5640,7 @@ var TIMING = Object.freeze({
   REPLY_WATCH_MAX_MS: 20 * 60 * 1000,
   REPLY_MAX_CHARS: 1100,
   CALL_SUMMARY_TIMEOUT_MS: 15000,
-  IDLE_WARN_MS: 5 * 60 * 1000,
+  IDLE_WARN_MS: 10 * 60 * 1000,
   IDLE_DROP_MS: 2 * 60 * 1000,
   BARGE_IN_GRACE_MS: 350,
   BARGE_IN_HOLD_MS: 260,

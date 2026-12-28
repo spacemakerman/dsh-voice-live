@@ -2046,7 +2046,7 @@ var { createCallSummarySidebarComponents } = require('./ui/CallSummarySidebar.js
 var { createLiveCallButton } = require('./ui/LiveCallButton.js');
 var { createOverlayComponents } = require('./ui/AmbientGlowOverlay.js');
 
-var inject = ['slots', 'timer'];
+var inject = ['slots', 'std:timer'];
 
 function apply(ctx) {
   if (!React) { console.error('[dvl] missing react'); return; }
@@ -5471,7 +5471,7 @@ var TIMING = Object.freeze({
   REPLY_WATCH_MAX_MS: 20 * 60 * 1000,
   REPLY_MAX_CHARS: 1100,
   CALL_SUMMARY_TIMEOUT_MS: 15000,
-  IDLE_WARN_MS: 5 * 60 * 1000,
+  IDLE_WARN_MS: 10 * 60 * 1000,
   IDLE_DROP_MS: 2 * 60 * 1000,
   BARGE_IN_GRACE_MS: 350,
   BARGE_IN_HOLD_MS: 260,
