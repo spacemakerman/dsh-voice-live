@@ -1,6 +1,6 @@
 'use strict';
 
-var { DEFAULT_GEMINI_TTS_MODEL, DEFAULT_GEMINI_STT_MODEL, DEFAULT_GEMINI_VOICE } = require('../../shared/catalog.js');
+var { DEFAULT_GEMINI_TTS_MODEL, DEFAULT_GEMINI_STT_MODEL, DEFAULT_GEMINI_VOICE, DEFAULT_VAD_SENSITIVITY, DEFAULT_UTTERANCE_PAUSE_MS } = require('../../shared/catalog.js');
 
 var PHASE_LABEL = Object.freeze({
   disconnected: 'Выключено',
@@ -106,6 +106,8 @@ function createInitialClientState() {
     userMuted: false,
     speakerMuted: false,
     bargeInEnabled: true,
+    vadSensitivity: DEFAULT_VAD_SENSITIVITY,
+    utterancePauseMs: DEFAULT_UTTERANCE_PAUSE_MS,
     vadEngine: 'energy',
     speechRate: 1,
     partial: '',

@@ -38,10 +38,10 @@ Talk naturally in a continuous live call while staying synced with your working 
 - **Multi-backend STT with automatic failover:**
   - **Gemini Live API** (`gemini-transcribe-live-1`, streaming WebSocket transcription).
   - **Local Faster-Whisper** (`large-v3`, `small`, `base`, `tiny`) via Python worker (CUDA or CPU).
-  - **Local `tinyasr` (`en-ru-uk`, WASM):** lightweight ~34 MiB INT4 Zipformer (`dkaraush/tinyasr`, Apache 2.0) running in Node `worker_threads` with built-in Silero VAD + end-of-turn detection — no Python, Rust, or CUDA needed (1 language per session).
+  - **Local `tinyasr` (`en-ru-uk`, WASM):** lightweight ~34 MiB INT4 Zipformer ([`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr/tree/main), Apache 2.0) running in Node `worker_threads` with built-in Silero VAD + end-of-turn detection — no Python, Rust, or CUDA needed (1 language per session: `ru`, `en`, or `uk`).
   - **Auto mode:** starts on Gemini Live and fails over to Faster-Whisper on auth/protocol/startup timeout, overload (`1011`), or repeated network errors.
-  - **Optional Silero VAD** (`silero-vad` + `onnxruntime`) for local speech detection alongside energy VAD / off.
-- **Responsive live UX:** composer dock, trailing call button, directional ambient glow + halftone overlay (4 modes + brightness slider), synced word-by-word caption, soft pause-and-verify barge-in, non-speech filtering, speech rate (`0.5x–2.5x`, pitch-preserving), speaker mute, neutral model-switch bar, and auto-reconnect.
+  - **Optional Silero VAD** (`silero-vad` + `onnxruntime`) for local speech detection alongside energy VAD / off, plus live **barge-in threshold (`Порог`, default `85%`)** and **utterance pause (`Пауза`, default `1.8 s`, `1.0–5.0 s`)** sliders with live mic speech detection and phrase coalescing.
+- **Responsive live UX:** composer dock, trailing call button, GPU-composited directional ambient glow & smooth halftone overlay (zero full-screen `filter: blur`, 4 modes + brightness slider, full `rAF` stop when off), persistent spoken caption kept until user speaks, playback serialization queue (prevents overlapping double-voice replies), soft pause-and-verify barge-in, non-speech filtering, speech rate (`0.5x–2.5x`, pitch-preserving), speaker mute, neutral model-switch bar, preserved task progress/resume across model rate limits, and auto-reconnect.
 - **Persistent call summaries:** Markdown transcripts in `~/.dsh/voice-calls/call-*.md`, pinned chronologically in chat via `command/run` + `command/done` (`name: 'voice-call'`), viewable in the Right Sidebar.
 
 ---
@@ -102,7 +102,7 @@ refs:
 
 ### Optional Local `tinyasr` (WASM, no Python/Rust needed)
 
-Download the prebuilt WASM binary and model files from [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) (Apache 2.0) into `~/.dsh/tinyasr/` (or set `DSH_TINYASR_DIR`):
+Download the prebuilt WASM binary and model files from [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr/tree/main) (Apache 2.0) into `~/.dsh/tinyasr/` (or set `DSH_TINYASR_DIR`):
 
 - `tinyasr-relaxed.wasm` (and/or fallback `tinyasr.wasm`) from `web/`
 - `en-ru-uk.tzf.gz` (~32 MiB) from `models/`

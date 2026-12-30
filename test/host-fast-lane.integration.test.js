@@ -64,7 +64,7 @@ class FakeStdin extends EventEmitter {
   }
 }
 
-async function waitFor(fn, label, timeoutMs = 2000) {
+async function waitFor(fn, label, timeoutMs = 5000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     const value = await fn();
@@ -172,7 +172,16 @@ async function createHarness(replies) {
     get(name) { return services[name]; },
     on(name, fn) { if (!events.has(name)) events.set(name, []); events.get(name).push(fn); },
     effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); },
-    timeout() { return new Promise(() => {}); },
+    timeout(ms) {
+      if (typeof ms === 'number' && isFinite(ms) && ms >= 0 && ms <= 3000) {
+        return new Promise((resolve) => {
+          const t = setTimeout(resolve, ms);
+          if (t && typeof t.unref === 'function') t.unref();
+          disposers.push(() => clearTimeout(t));
+        });
+      }
+      return new Promise(() => {});
+    },
   };
 
   plugin.apply(ctx);

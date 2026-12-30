@@ -11,7 +11,12 @@ Model lists, defaults, supported Gemini voices, voice genders, and retired-model
 | `gemini-transcribe-live-1` (default) | `gemini-live.js` (WebSocket `BidiGenerateContent`) | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 | `auto` | `auto-failover.js` (Gemini Live → Faster-Whisper) | Gemini key optional; falls back immediately if missing/failing |
 | `faster-whisper:large-v3` / `small` / `base` / `tiny` | `faster-whisper.js` + `whisper_stt.py` | Python with `faster-whisper` (`DSH_WHISPER_PYTHON`, `~/.dsh/whisper-venv`, or `PATH`) |
-| `tinyasr:en-ru-uk` | `tinyasr.js` + `tinyasr-worker.js` (Node `worker_threads` WASM) | `tinyasr-relaxed.wasm` (or `tinyasr.wasm`), `en-ru-uk.tzf.gz`, and `silero_vad.onnx.gz` in `~/.dsh/tinyasr/` (or `DSH_TINYASR_DIR`); no Python/Rust needed. Uses built-in Silero VAD + end-of-turn (`eou`); 1 language per session (`ru`, `en`, or `uk`). Apache 2.0 (`dkaraush/tinyasr`). |
+| `tinyasr:en-ru-uk` | `tinyasr.js` + `tinyasr-worker.js` (Node `worker_threads` WASM) | Prebuilt `tinyasr-relaxed.wasm` (or `tinyasr.wasm`), `en-ru-uk.tzf.gz` (~32 MiB), and `silero_vad.onnx.gz` (~1.9 MiB) from [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr/tree/main) placed in `~/.dsh/tinyasr/` (or `DSH_TINYASR_DIR`); no Python, Rust, or CUDA needed. Uses built-in Silero VAD + end-of-turn (`eou`); 1 language per session (`ru`, `en`, or `uk`). Apache 2.0 (models trained mainly on YODAS v3 CC BY 3.0; bundled VAD is Silero VAD MIT). |
+
+### Live STT tuning settings
+
+- **Barge-in threshold (`vadSensitivity`):** `0..1` (UI slider **«Порог»** `0–100%`, default **`85%`**). Higher values make interrupting the assistant easier with a calm voice; lower values protect against loud speakers and background noise.
+- **Utterance pause (`utterancePauseMs`):** `1000..5000 ms` (UI slider **«Пауза»** `1,0–5,0 с`, default **`1,8 с`**). Silence wait after the user stops speaking before merging buffered `stt.committed` fragments and emitting `turn.sending` to the model. Extended automatically while live mic speech energy is active.
 
 ## Active TTS providers (`voice-link/providers/tts/`)
 

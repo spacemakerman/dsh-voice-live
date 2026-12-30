@@ -2,6 +2,7 @@
 
 var path = require('node:path');
 var { TIMING, VOICE_DEFAULTS, ENV_KEYS } = require('../../../shared/defaults.js');
+var { normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
 var { CONN_NAME, REF_KEY_PRIMARY, REF_KEY_CARTESIA } = require('../../../shared/protocol.js');
 var {
   isNonEmptyString,
@@ -65,10 +66,111 @@ function finishPendingGoodbye(state, ctx, delayMs, logger) {
   else finalize();
 }
 
+function ensurePendingUtterance(state) {
+  if (!state.pendingUtterance || typeof state.pendingUtterance !== 'object') {
+    state.pendingUtterance = { parts: [], timerGen: 0, firstAt: 0, lastSpeechAt: 0 };
+  }
+  return state.pendingUtterance;
+}
+
+function utteranceDelayOf(state) {
+  var raw = state && state.voice ? state.voice.utterancePauseMs : undefined;
+  return normalizeUtterancePauseMs(raw !== undefined ? raw : TIMING.UTTERANCE_COMMIT_DELAY_MS);
+}
+
+function cancelPendingUtterance(state) {
+  if (!state || !state.pendingUtterance) return;
+  state.pendingUtterance.parts.length = 0;
+  state.pendingUtterance.timerGen = (state.pendingUtterance.timerGen || 0) + 1;
+  state.pendingUtterance.firstAt = 0;
+  state.pendingUtterance.lastSpeechAt = 0;
+}
+
+function flushPendingUtterance(state, ctx, logger) {
+  var log = logger || console;
+  var pu = ensurePendingUtterance(state);
+  if (!pu.parts.length) return;
+  var now = Date.now();
+  var delay = utteranceDelayOf(state);
+  var maxHold = TIMING.UTTERANCE_MAX_HOLD_MS || 60000;
+  // Never flush while live mic voice energy was detected moments ago (unless safety cap hit).
+  if (pu.lastSpeechAt > 0 && (now - pu.lastSpeechAt) < Math.round(delay * 0.75) && (now - (pu.firstAt || now)) < maxHold) {
+    scheduleUtteranceFlush(state, ctx, log);
+    return;
+  }
+  var combined = pu.parts.join(' ').replace(/\s+/g, ' ').trim();
+  pu.parts.length = 0;
+  pu.timerGen = (pu.timerGen || 0) + 1;
+  pu.firstAt = 0;
+  pu.lastSpeechAt = 0;
+  if (!combined) return;
+  state.lastPartial = '';
+  if (state.liveMode) recordCallEntry(state, 'user', combined, 'voice');
+  if (state.liveMode && state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+    state.captions.push('status', 'voice input ignored while working model is unavailable');
+    return;
+  }
+  state.lastUserTurnText = combined;
+  state.fsm.transition('thinking', 'committed');
+  sendBrowserEvent(state, { type: 'turn.sending', text: combined });
+  state.router.route(combined).catch(function (err) {
+    log.error('[dsh-voice-live] router chain failed: ' + String(err && err.message || err));
+  });
+}
+
+function scheduleUtteranceFlush(state, ctx, logger) {
+  var pu = ensurePendingUtterance(state);
+  if (!pu.parts.length) return;
+  var now = Date.now();
+  if (!pu.firstAt) pu.firstAt = now;
+  var maxHold = TIMING.UTTERANCE_MAX_HOLD_MS || 60000;
+  var elapsed = now - pu.firstAt;
+  var delay = utteranceDelayOf(state);
+  if (elapsed >= maxHold) {
+    flushPendingUtterance(state, ctx, logger);
+    return;
+  }
+  var waitMs = Math.max(0, Math.min(delay, maxHold - elapsed));
+  pu.timerGen = (pu.timerGen || 0) + 1;
+  var gen = pu.timerGen;
+  ctx.timeout(waitMs).then(function () {
+    if (!state.pendingUtterance || state.pendingUtterance.timerGen !== gen) return;
+    flushPendingUtterance(state, ctx, logger);
+  }, function () {});
+}
+
+function extendPendingUtterance(state, ctx, logger) {
+  if (!state || !state.liveMode) return;
+  var pu = ensurePendingUtterance(state);
+  pu.lastSpeechAt = Date.now();
+  // If user keeps speaking while VoiceChat is still thinking (not yet speaking audio), cancel premature turn.
+  var thinkingUnspoken = !!(state.voiceChat && state.voiceChat.pending && !(state.queue && state.queue.active));
+  if (thinkingUnspoken) {
+    var prevText = typeof state.voiceChat.pending.text === 'string' ? state.voiceChat.pending.text.trim() : '';
+    state.voiceChat.cancel('user-continued');
+    state.chatProgress = null;
+    if (prevText && !pu.parts.length) {
+      pu.parts.push(prevText);
+      pu.firstAt = Date.now();
+      state.lastPartial = prevText;
+    }
+    if (state.fsm && state.fsm.phase === 'thinking') {
+      state.fsm.transition('listening', 'user-continued');
+    }
+    if (pu.parts.length) {
+      sendBrowserEvent(state, { type: 'turn.merged', text: pu.parts.join(' ') });
+    }
+  }
+  if (pu.parts.length) {
+    scheduleUtteranceFlush(state, ctx, logger);
+  }
+}
+
 function beginPendingGoodbye(state, ctx, replyText, logger) {
   if (!state || state.pendingGoodbye) return false;
   var log = logger || console;
   var lang = state.voice && state.voice.language;
+  cancelPendingUtterance(state);
   state.listening = false;
   state.pendingGoodbye = true;
   state.goodbyeGen = (state.goodbyeGen || 0) + 1;
@@ -139,16 +241,39 @@ function peekWsFrame(state, ctx, payload, logger) {
     }
     state.captions.push('transcript', obj.text);
     if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
-    if (state.liveMode) recordCallEntry(state, 'user', obj.text, 'voice');
-    if (state.liveMode && isGoodbyePhrase(obj.text)) {
-      beginPendingGoodbye(state, ctx, goodbyeReplyText(lang), log);
-      return;
-    }
-    if (!state.liveMode) state.listening = false;
     if (state.liveMode && state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
+      cancelPendingUtterance(state);
       state.captions.push('status', 'voice input ignored while working model is unavailable');
       return;
     }
+    if (state.liveMode) {
+      var pu = ensurePendingUtterance(state);
+      var trimmed = obj.text.trim();
+      // If user continued talking while fast-chat was still thinking, merge back instead of firing two turns.
+      if (state.voiceChat && state.voiceChat.pending && !(state.queue && state.queue.active)) {
+        var prevPending = typeof state.voiceChat.pending.text === 'string' ? state.voiceChat.pending.text.trim() : '';
+        state.voiceChat.cancel('user-continued');
+        state.chatProgress = null;
+        if (prevPending && !pu.parts.length) pu.parts.push(prevPending);
+        if (state.fsm && state.fsm.phase === 'thinking') state.fsm.transition('listening', 'user-continued');
+        if (prevPending) {
+          sendBrowserEvent(state, { type: 'turn.merged', text: pu.parts.join(' ') });
+        }
+      }
+      var candidate = pu.parts.length ? (pu.parts.join(' ') + ' ' + trimmed) : trimmed;
+      if (isGoodbyePhrase(candidate) || isGoodbyePhrase(trimmed)) {
+        recordCallEntry(state, 'user', candidate, 'voice');
+        beginPendingGoodbye(state, ctx, goodbyeReplyText(lang), log);
+        return;
+      }
+      pu.parts.push(trimmed);
+      pu.lastSpeechAt = Date.now();
+      state.lastPartial = pu.parts.join(' ');
+      scheduleUtteranceFlush(state, ctx, log);
+      return;
+    }
+    recordCallEntry(state, 'user', obj.text, 'voice');
+    state.listening = false;
     state.lastUserTurnText = obj.text;
     state.fsm.transition('thinking', 'committed');
     state.router.route(obj.text).catch(function (err) {
@@ -161,9 +286,20 @@ function peekWsFrame(state, ctx, payload, logger) {
       state.lastPartial = '';
       return;
     }
-    state.lastPartial = typeof obj.text === 'string' ? obj.text : '';
-    if (state.liveMode && state.lastPartial.trim() && !isNonSpeechText(state.lastPartial) && state.idleWatchdog) {
-      state.idleWatchdog.touchActivity();
+    var rawPartial = typeof obj.text === 'string' ? obj.text : '';
+    var hasBuffered = !!(state.pendingUtterance && state.pendingUtterance.parts && state.pendingUtterance.parts.length);
+    if (hasBuffered) {
+      var prefix = state.pendingUtterance.parts.join(' ');
+      state.lastPartial = rawPartial.trim() ? (prefix + ' ' + rawPartial.trim()) : prefix;
+      if (rawPartial.trim() && !isNonSpeechText(rawPartial)) {
+        if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+        scheduleUtteranceFlush(state, ctx, log);
+      }
+    } else {
+      state.lastPartial = rawPartial;
+      if (state.liveMode && state.lastPartial.trim() && !isNonSpeechText(state.lastPartial) && state.idleWatchdog) {
+        state.idleWatchdog.touchActivity();
+      }
     }
     if (isTransientSttReset(state.lastError)) state.lastError = '';
     if (!state.lastPartial && state.queue && typeof state.queue.pump === 'function') state.queue.pump();
@@ -201,6 +337,7 @@ function peekWsFrame(state, ctx, payload, logger) {
     var sttRaw = String(obj.message || obj.code || 'STT error').slice(0, 300);
     if (!isTransientSttReset(sttRaw)) state.lastError = sttRaw;
     if (obj.code !== 'stt_net') {
+      cancelPendingUtterance(state);
       state.listening = false;
       state.liveMode = false;
       if (state.idleWatchdog) state.idleWatchdog.stop();
@@ -395,6 +532,7 @@ function stopHelper(state, logger) {
   state.helper.alive = false;
   state.helper.ready = false;
   state.helper.pid = -1;
+  cancelPendingUtterance(state);
   if (state.queue) {
     state.queue.pending.length = 0;
     state.queue.active = null;
@@ -426,6 +564,9 @@ module.exports = {
   writeCtrl: writeCtrl,
   closeConn: closeConn,
   beginPendingGoodbye: beginPendingGoodbye,
+  cancelPendingUtterance: cancelPendingUtterance,
+  extendPendingUtterance: extendPendingUtterance,
+  flushPendingUtterance: flushPendingUtterance,
   handleControl: handleControl,
   peekWsFrame: peekWsFrame,
   handleTunnelRecord: handleTunnelRecord,

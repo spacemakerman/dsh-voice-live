@@ -47,6 +47,7 @@ function registerEvents(state, ctx, logger) {
       var errObj = payload && (payload.error || payload.reason || payload);
       var pauseInfo = classifyModelPause('agent_error', errObj);
       if (pauseInfo && state.liveMode && state.pendingTurns && typeof state.pendingTurns.schedulePause === 'function') {
+        var prevProg = (state.agentProgress && state.agentProgress.sessionId === id) ? state.agentProgress : null;
         var savedText = state.lastUserTurnText || '';
         if (!savedText && state.callSession && Array.isArray(state.callSession.entries)) {
           for (var ei = state.callSession.entries.length - 1; ei >= 0; ei--) {
@@ -56,9 +57,21 @@ function registerEvents(state, ctx, logger) {
             }
           }
         }
-        if (savedText) {
-          state.pendingTurns.schedulePause(savedText, pauseInfo, { source: 'agent' });
+        if (!savedText && prevProg && prevProg.text) savedText = prevProg.text;
+        var agentContext = {
+          sessionId: id,
+          step: (prevProg && typeof prevProg.step === 'number') ? prevProg.step : 0,
+          tool: (prevProg && typeof prevProg.tool === 'string') ? prevProg.tool : '',
+          progressText: (prevProg && typeof prevProg.text === 'string') ? prevProg.text : '',
+          originalText: savedText,
+        };
+        if (prevProg) {
+          state.agentProgress = Object.assign({}, prevProg, { busy: false, paused: true, updatedAt: Date.now() });
         }
+        state.pendingTurns.schedulePause(savedText || 'продолжить текущую задачу', pauseInfo, {
+          source: 'agent',
+          agentContext: agentContext,
+        });
       }
       state.replyWatch.delete(id);
       releaseThinking(state, id, 'agent-error');

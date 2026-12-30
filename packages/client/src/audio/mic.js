@@ -1,6 +1,8 @@
 'use strict';
 
 var { TIMING } = require('../../../shared/defaults.js');
+var { computeBargeInThreshold } = require('../../../shared/catalog.js');
+var { rpc } = require('../transport/rpc.js');
 
 var WORKLET_SRC =
   'class DvlTap extends AudioWorkletProcessor {' +
@@ -51,7 +53,7 @@ function ensureWorklet(ctxA) {
 function createMicController(rt) {
   var mic = {
     stream: null, ctxA: null, node: null, analyser: null, freqBuf: null,
-    lastLevelTs: 0, suppress: false, previewMute: false,
+    lastLevelTs: 0, lastSpeechSignalTs: 0, suppress: false, previewMute: false,
     bargePaused: false, bargeTimer: null,
     ttsStartedAt: 0, vadVoiceMs: 0, vadLastChunkAt: 0, vadPreRoll: [],
   };
@@ -147,9 +149,7 @@ function createMicController(rt) {
                 mic.vadLastChunkAt = now;
                 var graceElapsed = !mic.ttsStartedAt || (now - mic.ttsStartedAt) >= TIMING.BARGE_IN_GRACE_MS;
                 var playEnergy = rt.playback.samplePlayEnergy();
-                var vadThreshold = stNow.speakerMuted
-                  ? 0.032
-                  : Math.max(0.055, 0.045 + playEnergy * 0.14);
+                var vadThreshold = computeBargeInThreshold(playEnergy, stNow.speakerMuted, stNow.vadSensitivity);
                 if (graceElapsed && rms >= vadThreshold) {
                   mic.vadVoiceMs += chunkMs;
                   if (mic.vadVoiceMs >= TIMING.BARGE_IN_HOLD_MS) {
@@ -171,6 +171,10 @@ function createMicController(rt) {
                 mic.vadPreRoll.length = 0;
               }
               return;
+            }
+            if (stNow.liveActive && !stNow.pendingTurn && rms >= 0.02 && (now - mic.lastSpeechSignalTs) >= 400) {
+              mic.lastSpeechSignalTs = now;
+              rpc('voice.activity.touch', { speaking: true });
             }
             rt.ws.sendBinary(encodePcm16(f32, ctxA.sampleRate));
           };

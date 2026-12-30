@@ -3,7 +3,7 @@
 ## Plugin entry points
 
 - Host face: `packages/orchestrator/plugin.cjs` — exports `{ inject, apply }` **directly** (object export, not a constructor function).
-- Client face: `packages/client/lib/client.js` — calls `window.__ModuleLoader__.load({ id: 'dsh-voice-live', factory })` with `inject: ['slots', 'timer']`.
+- Client face: `packages/client/lib/client.js` — calls `window.__ModuleLoader__.load({ id: 'dsh-voice-live', factory })` with `inject: ['slots', 'std:timer']`.
 - Bundle manifest: `cordis.patch.yml` inserts `id: dsh-voice-live`, `name: dsh-voice-live`.
 
 ## Client UI slots used
@@ -26,9 +26,10 @@
   - In `user/message` events, the message payload lives directly on `ev.data` (defensively handle `ev.data.message` as fallback).
 - Persisted call history markers use `command/run` + `command/done` with `name: 'voice-call'`, keeping compatibility with all prior call archives in `~/.dsh/voice-calls/`.
 
-## DSH 0.3 settings & credentials
+## DSH 0.3 / 0.4 settings & credentials
 
-- DSH 0.3 replaced legacy `ctx.settings.register/get/update` with Config-derived forms, so `settings.js` stores user preferences atomically in `~/.dsh/voice-live-settings.json` (with silent fallback read from legacy `~/.dsh/voice-mode-settings.json`).
+- DSH `0.4.0-rc.1` renamed the core timer service from `'timer'` to `'std:timer'`; both host and client bundles inject `'std:timer'`.
+- DSH 0.3+ replaced legacy `ctx.settings.register/get/update` with Config-derived forms, so `settings.js` stores user preferences atomically in `~/.dsh/voice-live-settings.json` (with silent fallback read from legacy `~/.dsh/voice-mode-settings.json`).
 - Host resolves `GEMINI_API_KEY` → `GOOGLE_API_KEY` via `ctx.credentials`, and reads `CARTESIA_API_KEY` via env or `ctx.credentials` (falling back to `~/.dsh/.credentials.yaml`).
 
 ## Safe restart rule

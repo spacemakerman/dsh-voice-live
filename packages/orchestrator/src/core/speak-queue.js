@@ -24,7 +24,24 @@ function SpeakQueue(state, opts) {
   this.taskGapMs = (opts && typeof opts.taskGapMs === 'number' && opts.taskGapMs > 0) ? Math.floor(opts.taskGapMs) : 0;
   this.taskCooldownUntil = 0;
   this.deferTimer = null;
+  this.recentSpoken = [];
 }
+
+var DUPLICATE_SPEECH_MS = 3500;
+
+SpeakQueue.prototype.isDuplicateRecent = function (text, now) {
+  var key = normalizeQueueKey(text);
+  if (!key) return false;
+  if (this.active && normalizeQueueKey(this.active.rawText || this.active.text) === key) return true;
+  for (var i = 0; i < this.pending.length; i++) {
+    if (normalizeQueueKey(this.pending[i].rawText || this.pending[i].text) === key) return true;
+  }
+  this.recentSpoken = this.recentSpoken.filter(function (e) { return (now - e.ts) < DUPLICATE_SPEECH_MS; });
+  for (var j = 0; j < this.recentSpoken.length; j++) {
+    if (this.recentSpoken[j].key === key) return true;
+  }
+  return false;
+};
 
 SpeakQueue.prototype._clearDeferTimer = function () {
   if (this.deferTimer) {
@@ -90,6 +107,12 @@ SpeakQueue.prototype.push = function (text, priority, meta) {
     return false;
   }
 
+  var now = Date.now();
+  if (source !== 'task' && this.isDuplicateRecent(text, now)) {
+    st.captions.push('status', 'duplicate speech suppressed');
+    return false;
+  }
+
   st.captions.push('tts', text);
   if (!st.voice.enabled) return false;
   if (st.muted) return false;
@@ -99,7 +122,6 @@ SpeakQueue.prototype.push = function (text, priority, meta) {
   }
   if (this.count() >= TIMING.QUEUE_ABS_CAP) return false;
 
-  var now = Date.now();
   var deferred = source === 'task' && (this.isDialogActive() || this.pending.some(function (e) {
     return e && (e.source === 'chat' || e.source === 'ack');
   }));
@@ -201,6 +223,7 @@ SpeakQueue.prototype.pump = function () {
     entry.deferred = false;
   }
   this.active = entry;
+  this.recentSpoken.push({ key: normalizeQueueKey(entry.rawText || entry.text), ts: now });
   st.fsm.transition('speaking', 'queue');
   st.tunnel.sendJson({ type: 'tts.speak', id: entry.id, text: entry.text, priority: entry.priority });
 };

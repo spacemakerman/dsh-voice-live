@@ -123,6 +123,26 @@ function speakerForms(state) {
   };
 }
 
+function buildAgentResumePrompt(item, lang) {
+  var ac = (item && item.agentContext && typeof item.agentContext === 'object') ? item.agentContext : null;
+  var step = (ac && typeof ac.step === 'number' && ac.step > 0) ? ac.step : 0;
+  var tool = (ac && typeof ac.tool === 'string' && ac.tool) ? ac.tool : '';
+  var orig = (ac && typeof ac.originalText === 'string' && ac.originalText.trim())
+    ? ac.originalText.trim()
+    : (item && typeof item.text === 'string' ? item.text.trim() : '');
+  var isEn = String(lang || 'ru').trim().toLowerCase().indexOf('en') === 0;
+  var whereParts = [];
+  if (step > 0) whereParts.push((isEn ? 'step ' : 'шаг ') + step);
+  if (tool) whereParts.push((isEn ? 'tool ' : 'инструмент ') + tool);
+  var where = whereParts.length ? (' (' + whereParts.join(', ') + ')') : '';
+  if (isEn) {
+    return 'The model is available again. Continue the interrupted task from where it stopped' + where +
+      ' without restarting or losing completed progress.' + (orig ? (' Original request: ' + orig) : '');
+  }
+  return 'Модель снова доступна. Продолжи выполнение прерванной задачи с места обрыва' + where +
+    ', не начиная её заново и сохраняя уже выполненный прогресс.' + (orig ? (' Исходный запрос: ' + orig) : '');
+}
+
 function PendingTurns(state, ctx, logger) {
   this.state = state;
   this.ctx = ctx;
@@ -325,6 +345,7 @@ PendingTurns.prototype.schedulePause = function (text, info, opts) {
       id: 'pt-' + (++this.seq),
       text: clean,
       source: source,
+      agentContext: (opts && opts.agentContext && typeof opts.agentContext === 'object') ? Object.assign({}, opts.agentContext) : null,
       createdAt: now,
       attempts: 0,
       status: 'waiting',
@@ -341,6 +362,10 @@ PendingTurns.prototype.schedulePause = function (text, info, opts) {
   }
 
   var head = this.items[0];
+  if (opts && opts.source === 'agent') head.source = 'agent';
+  if (opts && opts.agentContext && typeof opts.agentContext === 'object') {
+    head.agentContext = Object.assign({}, head.agentContext || {}, opts.agentContext);
+  }
   if (!head.modelKey) head.modelKey = this._currentModelKey();
   var escalatingFromGrace = head.status === 'reconnecting';
   this._pauseListening();
@@ -477,9 +502,42 @@ PendingTurns.prototype.schedulePause = function (text, info, opts) {
   return this.snapshot();
 };
 
+PendingTurns.prototype.resumeAgentTask = function () {
+  var st = this.state;
+  if (!this.items.length) return Promise.resolve({ ok: false, code: 'no_pending' });
+  var head = this.items[0];
+  var ac = head.agentContext;
+  if (!ac || !isNonEmptyString(ac.sessionId) || !st.threads || typeof st.threads.message !== 'function') {
+    return Promise.resolve({ ok: false, code: 'no_agent_context' });
+  }
+  var lang = st.voice && typeof st.voice.language === 'string' ? st.voice.language : 'ru';
+  var resumePrompt = buildAgentResumePrompt(head, lang);
+  this.activeRetry = true;
+  st.agentProgress = {
+    sessionId: ac.sessionId,
+    step: typeof ac.step === 'number' ? ac.step : 0,
+    tool: typeof ac.tool === 'string' ? ac.tool : '',
+    text: (String(lang).trim().toLowerCase().indexOf('en') === 0 ? 'Resuming task…' : 'Продолжаю задачу с места обрыва…'),
+    busy: true,
+    paused: false,
+    updatedAt: Date.now(),
+  };
+  st.captions.push('status', 'resuming paused agent task on ' + ac.sessionId);
+  this.logger.log('[dsh-voice-live:pending] resuming agent task ' + ac.sessionId + ' (step=' + (ac.step || 0) + ', tool=' + (ac.tool || '') + ')');
+  return Promise.resolve().then(function () {
+    return st.threads.message(ac.sessionId, resumePrompt);
+  }).catch(function () {
+    return { ok: false, code: 'resume_error' };
+  });
+};
+
 PendingTurns.prototype.probeSilently = function () {
   var st = this.state;
   if (!this.items.length) return Promise.resolve({ ok: false, code: 'no_pending' });
+  var head = this.items[0];
+  if (head.source === 'agent' && head.agentContext && isNonEmptyString(head.agentContext.sessionId) && st.threads && typeof st.threads.message === 'function') {
+    return this.resumeAgentTask();
+  }
   var text = this._combinedText();
   if (!text) {
     this.clear('empty');
@@ -498,6 +556,17 @@ PendingTurns.prototype.probeSilently = function () {
 PendingTurns.prototype.retryNow = function () {
   var st = this.state;
   if (!this.items.length) return Promise.resolve({ ok: false, code: 'no_pending' });
+  var head = this.items[0];
+  if (head.source === 'agent' && head.agentContext && isNonEmptyString(head.agentContext.sessionId) && st.threads && typeof st.threads.message === 'function') {
+    this._clearTimer();
+    for (var ri = 0; ri < this.items.length; ri++) {
+      this.items[ri].status = 'retrying';
+      this.items[ri].retryAt = 0;
+    }
+    st.lastError = '';
+    if (st.fsm && typeof st.fsm.transition === 'function') st.fsm.transition('thinking', 'pending-agent-resume');
+    return this.resumeAgentTask();
+  }
   if (!st.router || typeof st.router.route !== 'function') return Promise.resolve({ ok: false, code: 'no_router' });
   this._clearTimer();
   var text = this._combinedText();
@@ -554,6 +623,9 @@ PendingTurns.prototype.clear = function (reason) {
   this.announcedCycle = false;
   this.announcedPassive = false;
   this.activeRetry = false;
+  if (this.state.agentProgress && this.state.agentProgress.paused) {
+    this.state.agentProgress = null;
+  }
 };
 
 PendingTurns.prototype.snapshot = function () {
@@ -563,6 +635,8 @@ PendingTurns.prototype.snapshot = function () {
   var remainingSec = head.retryAt > 0 ? Math.max(0, Math.ceil((head.retryAt - Date.now()) / 1000)) : 0;
   return {
     id: head.id,
+    source: head.source || 'voice',
+    agentContext: head.agentContext ? Object.assign({}, head.agentContext) : null,
     status: head.status,
     kind: head.kind,
     count: this.items.length,
@@ -582,5 +656,6 @@ PendingTurns.prototype.snapshot = function () {
 module.exports = {
   classifyModelPause: classifyModelPause,
   parseRetryAfterMs: parseRetryAfterMs,
+  buildAgentResumePrompt: buildAgentResumePrompt,
   PendingTurns: PendingTurns,
 };

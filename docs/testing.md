@@ -11,7 +11,7 @@ npm run verify
 That executes:
 1. `npm run build:check` — confirms committed `plugin.cjs` and `lib/client.js` match source deterministically.
 2. `npm run test:root` — `test/*.test.js` (shared, orchestrator, client, contract smoke tests).
-3. `npm run test:voice-link` — `voice-link/test/*.test.js` (framing, WS, bridge, STT, TTS, Cartesia, Whisper, auto-failover).
+3. `npm run test:voice-link` — `voice-link/test/*.test.js` (framing, WS, bridge, STT, TTS, Cartesia, Whisper, `tinyasr`, auto-failover).
 4. `npm run check:hygiene` — blocks personal paths, leaked keys, and forbidden local files.
 
 ## Rules for new tests

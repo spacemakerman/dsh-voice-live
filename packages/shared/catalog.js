@@ -10,6 +10,8 @@ var DEFAULT_SILERO_TTS_MODEL = 'silero:v4_ru';
 var DEFAULT_SILERO_VOICE = 'xenia';
 var DEFAULT_WHISPER_MODEL = 'large-v3';
 var DEFAULT_TINYASR_MODEL = 'en-ru-uk';
+var DEFAULT_VAD_SENSITIVITY = 0.85;
+var DEFAULT_UTTERANCE_PAUSE_MS = 1800;
 var CARTESIA_VOICES_VERSION = '2026-08-14';
 var CARTESIA_TTS_VERSION = '2024-06-10';
 var DEFAULT_SAMPLE_RATE = 24000;
@@ -238,6 +240,31 @@ function parseTinyAsrModel(modelId, fallback) {
   return s && s.toLowerCase() !== 'auto' ? s : fb;
 }
 
+function normalizeVadSensitivity(val) {
+  var n = Number(val);
+  if (!isFinite(n)) return DEFAULT_VAD_SENSITIVITY;
+  return Math.max(0, Math.min(1, Math.round(n * 100) / 100));
+}
+
+function normalizeUtterancePauseMs(val) {
+  var n = Number(val);
+  if (!isFinite(n)) return DEFAULT_UTTERANCE_PAUSE_MS;
+  return Math.max(1000, Math.min(5000, Math.round(n / 100) * 100));
+}
+
+function computeBargeInThreshold(playEnergy, speakerMuted, vadSensitivity) {
+  var s = normalizeVadSensitivity(vadSensitivity);
+  var pe = (typeof playEnergy === 'number' && isFinite(playEnergy) && playEnergy > 0) ? playEnergy : 0;
+  var strict = 1 - s;
+  if (speakerMuted) {
+    return 0.012 + strict * 0.028;
+  }
+  var baseFloor = 0.018 + strict * 0.047;
+  var base = 0.014 + strict * 0.038;
+  var echoGain = 0.04 + strict * 0.10;
+  return Math.max(baseFloor, base + pe * echoGain);
+}
+
 module.exports = {
   DEFAULT_GEMINI_TTS_MODEL: DEFAULT_GEMINI_TTS_MODEL,
   DEFAULT_GEMINI_STT_MODEL: DEFAULT_GEMINI_STT_MODEL,
@@ -249,6 +276,8 @@ module.exports = {
   DEFAULT_SILERO_VOICE: DEFAULT_SILERO_VOICE,
   DEFAULT_WHISPER_MODEL: DEFAULT_WHISPER_MODEL,
   DEFAULT_TINYASR_MODEL: DEFAULT_TINYASR_MODEL,
+  DEFAULT_VAD_SENSITIVITY: DEFAULT_VAD_SENSITIVITY,
+  DEFAULT_UTTERANCE_PAUSE_MS: DEFAULT_UTTERANCE_PAUSE_MS,
   CARTESIA_VOICES_VERSION: CARTESIA_VOICES_VERSION,
   CARTESIA_TTS_VERSION: CARTESIA_TTS_VERSION,
   DEFAULT_SAMPLE_RATE: DEFAULT_SAMPLE_RATE,
@@ -278,4 +307,7 @@ module.exports = {
   parseWhisperModel: parseWhisperModel,
   isTinyAsrModel: isTinyAsrModel,
   parseTinyAsrModel: parseTinyAsrModel,
+  normalizeVadSensitivity: normalizeVadSensitivity,
+  normalizeUtterancePauseMs: normalizeUtterancePauseMs,
+  computeBargeInThreshold: computeBargeInThreshold,
 };

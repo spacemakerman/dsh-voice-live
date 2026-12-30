@@ -1,7 +1,7 @@
 # Wire Protocol — dsh-voice-live
 
 Current contract across Browser ↔ Host ↔ `voice-link` helper.
-(Historical upstream ElevenLabs protocol files are omitted from this standalone release; see THIRD_PARTY_NOTICES.md for attribution.)
+(The superseded upstream ElevenLabs spec lives in [docs/archive/upstream/PROTOCOL.md](./archive/upstream/PROTOCOL.md).)
 
 ## 1. Host HTTP RPC (`POST /__dsh-voice-live/rpc/<method>`)
 
@@ -9,7 +9,7 @@ Security guards: loopback `remoteAddress`, loopback `Host`, `Content-Type: appli
 
 Key methods:
 - Session & state: `voice.handshake`, `voice.state.get`, `voice.session.bind`, `voice.error.clear`, `voice.diag.ping`
-- Live call: `voice.listen.start`, `voice.listen.stop`, `voice.listen.pause`, `voice.call.stop`
+- Live call: `voice.listen.start`, `voice.listen.stop`, `voice.listen.pause`, `voice.call.stop`, `voice.activity.touch` (`{ speaking?: boolean }` resets idle watchdog and extends the utterance pause buffer while mic energy is active)
 - Speech & agent control: `voice.tts.say`, `voice.tts.cancel`, `voice.agent.cancel`
 - Threads & history: `voice.threads.list`, `voice.thread.create`, `voice.thread.message`, `voice.thread.interrupt`, `voice.history.recent`
 - Config & catalogs: `voice.config.get`, `voice.config.set`, `voice.tts.voices`, `voice.stt.status`
@@ -20,7 +20,9 @@ Also exposed on dynamic Cordis runners via `harness.handle(name, ...)`.
 ## 2. Browser ↔ Helper WebSocket (`/__dsh-voice-live/ws?t=<one-time-token>`)
 
 - **C → S:** `hello`, `listen.start`, `listen.stop`, `tts.speak`, `tts.cancel`, `ping`, raw binary PCM16 (16 kHz mono s16le).
-- **S → C:** `ready`, `session.state`, `stt.partial`, `stt.committed`, `stt.backend`, `stt.fallback`, `stt.error`, `tts.start`, `tts.audio`, `tts.canceled`, `tts.error`, `call.ended`, `call.summary`, `pong`, `error`.
+- **S → C:** `ready`, `session.state`, `stt.partial`, `stt.committed`, `stt.backend`, `stt.fallback`, `stt.error`, `turn.sending`, `turn.merged`, `tts.start`, `tts.audio`, `tts.canceled`, `tts.error`, `call.idle.warning`, `call.ended`, `call.summary`, `pong`, `error`.
+
+Note: `turn.sending` fires only when the host finishes waiting the configured silence pause (`utterancePauseMs`) and actually routes the merged phrase to the model; `turn.merged` fires if the user continues speaking while `VoiceChat` is still thinking so the client restores the full merged sentence without flickering.
 
 Every `tts.speak` emits exactly one terminal event: `tts.audio{done:true}`, `tts.canceled`, or `tts.error`.
 

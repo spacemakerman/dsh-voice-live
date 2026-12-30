@@ -1,6 +1,7 @@
 'use strict';
 
-var { DEFAULT_GEMINI_STT_MODEL, isTinyAsrModel } = require('../../../shared/catalog.js');
+var { DEFAULT_GEMINI_STT_MODEL, isTinyAsrModel, normalizeVadSensitivity, normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
+var { rpc } = require('../transport/rpc.js');
 
 function renderSttSettingsSection(el, rt, s) {
   var currentStt = (s.models && s.models.stt) || DEFAULT_GEMINI_STT_MODEL;
@@ -67,6 +68,10 @@ function renderSttSettingsSection(el, rt, s) {
 
   var installCmd = (sttInfo && sttInfo.installCommand) || 'pip install faster-whisper';
   var vadEngine = s.vadEngine === 'silero' ? 'silero' : (s.vadEngine === 'off' ? 'off' : 'energy');
+  var vadSens = normalizeVadSensitivity(s.vadSensitivity);
+  var vadSensPct = Math.round(vadSens * 100);
+  var pauseMs = normalizeUtterancePauseMs(s.utterancePauseMs);
+  var pauseSecLabel = (pauseMs / 1000).toFixed(1).replace('.', ',') + ' с';
   var sileroVadReady = !(sttInfo && sttInfo.sileroVadInstalled === false);
   var sileroVadInstallCmd = (sttInfo && sttInfo.sileroVadInstallCommand) || 'pip install silero-vad onnxruntime';
 
@@ -125,6 +130,62 @@ function renderSttSettingsSection(el, rt, s) {
         el('option', { value: 'silero', disabled: statusKnown && !sileroVadReady }, sileroVadReady ? 'Silero VAD (ONNX, точнее в шуме)' : 'Silero VAD (ONNX) · не установлено'),
         el('option', { value: 'off' }, 'Отключено (без локального VAD)')
       )
+    ),
+    (vadEngine !== 'off') ? el('div', { className: 'dvl-model-row' },
+      el('span', { className: 'dvl-model-label dvl-label-with-help' },
+        'Порог',
+        el('span', { className: 'dvl-help-wrap', tabIndex: 0, 'aria-label': 'Что такое порог перебивания?' },
+          el('sup', { className: 'dvl-help-sup' }, '?'),
+          el('span', { className: 'dvl-help-tip', role: 'tooltip' },
+            'Чувствительность перебивания голосом (0–100%). Выше — легче перебить модель обычным или тихим голосом (по умолчанию 85%). Ниже — строже защита от эха колонок и фонового шума.'
+          )
+        )
+      ),
+      el('input', {
+        type: 'range',
+        className: 'dvl-sens-range',
+        min: 0,
+        max: 100,
+        step: 5,
+        value: vadSensPct,
+        'aria-label': 'Чувствительность перебивания голосом',
+        onChange: function (e) {
+          var raw = e && e.target ? Number(e.target.value) : vadSensPct;
+          if (!isFinite(raw)) return;
+          var nextVal = normalizeVadSensitivity(raw / 100);
+          rt.store.markLocal({ vadSensitivity: nextVal });
+          rpc('voice.config.set', { patch: { vadSensitivity: nextVal } });
+        },
+      }),
+      el('span', { className: 'dvl-sens-val' }, vadSensPct + '%')
+    ) : null,
+    el('div', { className: 'dvl-model-row' },
+      el('span', { className: 'dvl-model-label dvl-label-with-help' },
+        'Пауза',
+        el('span', { className: 'dvl-help-wrap', tabIndex: 0, 'aria-label': 'Что такое пауза перед отправкой?' },
+          el('sup', { className: 'dvl-help-sup' }, '?'),
+          el('span', { className: 'dvl-help-tip', role: 'tooltip' },
+            'Сколько секунд тишины ждать после вашей речи, прежде чем объединить все фрагменты и отправить запрос модели (1,0–5,0 с, по умолчанию 1,8 с). Больше — можно спокойно делать паузы, не боясь обрыва мысли.'
+          )
+        )
+      ),
+      el('input', {
+        type: 'range',
+        className: 'dvl-sens-range',
+        min: 1000,
+        max: 5000,
+        step: 200,
+        value: pauseMs,
+        'aria-label': 'Пауза тишины перед отправкой запроса',
+        onChange: function (e) {
+          var raw = e && e.target ? Number(e.target.value) : pauseMs;
+          if (!isFinite(raw)) return;
+          var nextMs = normalizeUtterancePauseMs(raw);
+          rt.store.markLocal({ utterancePauseMs: nextMs });
+          rpc('voice.config.set', { patch: { utterancePauseMs: nextMs } });
+        },
+      }),
+      el('span', { className: 'dvl-sens-val' }, pauseSecLabel)
     ),
     (selectedIsTinyAsr) ? el('div', { className: 'dvl-model-meta' },
       'Для tinyasr используется встроенный Silero VAD и определение конца фразы (выбор внешнего VAD ниже влияет только на перебивание и Faster-Whisper).'
