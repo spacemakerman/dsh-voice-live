@@ -4,7 +4,7 @@ var fs = require('node:fs');
 var os = require('node:os');
 var path = require('node:path');
 var cp = require('node:child_process');
-var { TIMING, WHISPER_MODEL_SIZES, ENV_KEYS } = require('../../../shared/defaults.js');
+var { TIMING, WHISPER_MODEL_SIZES, TINYASR_MODEL_SIZES, ENV_KEYS } = require('../../../shared/defaults.js');
 
 function findWhisperModelInCache(modelName) {
   try {
@@ -39,6 +39,58 @@ function findSileroModelInCache(modelId) {
   } catch (_) {
     return false;
   }
+}
+
+function findTinyAsrStatus(dirOverride) {
+  var dir = '';
+  try {
+    if (dirOverride && String(dirOverride).trim()) dir = String(dirOverride).trim();
+    else if (typeof process !== 'undefined' && process.env && process.env[ENV_KEYS.TINYASR_DIR]) {
+      dir = String(process.env[ENV_KEYS.TINYASR_DIR]).trim();
+    } else {
+      dir = path.join(os.homedir(), '.dsh', 'tinyasr');
+    }
+  } catch (_) { /* ignore */ }
+  var wasmVariant = '';
+  var vadInstalled = false;
+  var models = {};
+  var modelNames = Object.keys(TINYASR_MODEL_SIZES);
+  if (dir) {
+    try {
+      var relaxedPath = path.join(dir, 'tinyasr-relaxed.wasm');
+      var plainPath = path.join(dir, 'tinyasr.wasm');
+      if (fs.existsSync(relaxedPath)) {
+        if (typeof WebAssembly === 'object' && typeof WebAssembly.validate === 'function') {
+          if (WebAssembly.validate(fs.readFileSync(relaxedPath))) wasmVariant = 'relaxed';
+        } else {
+          wasmVariant = 'relaxed';
+        }
+      }
+      if (!wasmVariant && fs.existsSync(plainPath)) wasmVariant = 'plain';
+      vadInstalled = fs.existsSync(path.join(dir, 'silero_vad.onnx')) || fs.existsSync(path.join(dir, 'silero_vad.onnx.gz'));
+    } catch (_) { /* ignore */ }
+  }
+  var baseReady = !!(wasmVariant && vadInstalled);
+  for (var i = 0; i < modelNames.length; i++) {
+    var mName = modelNames[i];
+    var mFileOk = false;
+    if (dir) {
+      try {
+        mFileOk = fs.existsSync(path.join(dir, mName + '.tzf')) || fs.existsSync(path.join(dir, mName + '.tzf.gz'));
+      } catch (_) { /* ignore */ }
+    }
+    models[mName] = {
+      installed: baseReady && mFileOk,
+      approxSize: TINYASR_MODEL_SIZES[mName],
+    };
+  }
+  return {
+    installed: baseReady,
+    dir: dir,
+    wasmVariant: wasmVariant,
+    vadInstalled: vadInstalled,
+    models: models,
+  };
 }
 
 function candidatePythonExecutables() {
@@ -101,6 +153,7 @@ function detectLocalSttStatus(state, refresh, deps) {
     sileroVadInstalled: false,
     cudaAvailable: false,
     models: models,
+    tinyasr: findTinyAsrStatus(deps && deps.tinyAsrDir),
     installCommand: 'pip install faster-whisper',
     edgeInstallCommand: 'pip install "edge-tts>=7.3.0"',
     sileroInstallCommand: 'pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf',
@@ -159,6 +212,7 @@ function detectLocalSttStatus(state, refresh, deps) {
 module.exports = {
   findWhisperModelInCache: findWhisperModelInCache,
   findSileroModelInCache: findSileroModelInCache,
+  findTinyAsrStatus: findTinyAsrStatus,
   candidatePythonExecutables: candidatePythonExecutables,
   detectLocalSttStatus: detectLocalSttStatus,
 };

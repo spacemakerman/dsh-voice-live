@@ -11,6 +11,7 @@ Model lists, defaults, supported Gemini voices, voice genders, and retired-model
 | `gemini-transcribe-live-1` (default) | `gemini-live.js` (WebSocket `BidiGenerateContent`) | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 | `auto` | `auto-failover.js` (Gemini Live → Faster-Whisper) | Gemini key optional; falls back immediately if missing/failing |
 | `faster-whisper:large-v3` / `small` / `base` / `tiny` | `faster-whisper.js` + `whisper_stt.py` | Python with `faster-whisper` (`DSH_WHISPER_PYTHON`, `~/.dsh/whisper-venv`, or `PATH`) |
+| `tinyasr:en-ru-uk` | `tinyasr.js` + `tinyasr-worker.js` (Node `worker_threads` WASM) | `tinyasr-relaxed.wasm` (or `tinyasr.wasm`), `en-ru-uk.tzf.gz`, and `silero_vad.onnx.gz` in `~/.dsh/tinyasr/` (or `DSH_TINYASR_DIR`); no Python/Rust needed. Uses built-in Silero VAD + end-of-turn (`eou`); 1 language per session (`ru`, `en`, or `uk`). Apache 2.0 (`dkaraush/tinyasr`). |
 
 ## Active TTS providers (`voice-link/providers/tts/`)
 

@@ -675,9 +675,10 @@ function createCallSession(rt) {
       case 'stt.backend':
         rt.store.set({
           sttBackend: {
-            active: msg.backend === 'whisper' ? 'whisper' : 'gemini',
+            active: (msg.backend === 'whisper' || msg.backend === 'tinyasr') ? msg.backend : 'gemini',
             model: typeof msg.model === 'string' ? msg.model : '',
             fallback: msg.fallback === true,
+            language: typeof msg.language === 'string' ? msg.language : '',
           },
         });
         break;

@@ -171,9 +171,10 @@ function peekWsFrame(state, ctx, payload, logger) {
   }
   if (type === 'stt.backend') {
     state.sttBackend = {
-      active: obj.backend === 'whisper' ? 'whisper' : 'gemini',
+      active: (obj.backend === 'whisper' || obj.backend === 'tinyasr') ? obj.backend : 'gemini',
       model: typeof obj.model === 'string' ? obj.model : '',
       fallback: obj.fallback === true,
+      language: typeof obj.language === 'string' ? obj.language : '',
     };
     return;
   }
@@ -315,6 +316,9 @@ function startHelper(state, ctx, pkgDir, logger) {
     }
     if (isNonEmptyString(state.voice.sttModel) && state.voice.sttModel !== VOICE_DEFAULTS.sttModel) {
       helperEnv[ENV_KEYS.STT_MODEL] = state.voice.sttModel;
+    }
+    if (typeof process !== 'undefined' && process.env && isNonEmptyString(process.env[ENV_KEYS.TINYASR_DIR])) {
+      helperEnv[ENV_KEYS.TINYASR_DIR] = process.env[ENV_KEYS.TINYASR_DIR];
     }
     if (isNonEmptyString(state.voice.vadEngine) && state.voice.vadEngine !== VOICE_DEFAULTS.vadEngine) {
       helperEnv[ENV_KEYS.VAD_ENGINE] = state.voice.vadEngine;

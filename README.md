@@ -38,6 +38,7 @@ Talk naturally in a continuous live call while staying synced with your working 
 - **Multi-backend STT with automatic failover:**
   - **Gemini Live API** (`gemini-transcribe-live-1`, streaming WebSocket transcription).
   - **Local Faster-Whisper** (`large-v3`, `small`, `base`, `tiny`) via Python worker (CUDA or CPU).
+  - **Local `tinyasr` (`en-ru-uk`, WASM):** lightweight ~34 MiB INT4 Zipformer (`dkaraush/tinyasr`, Apache 2.0) running in Node `worker_threads` with built-in Silero VAD + end-of-turn detection — no Python, Rust, or CUDA needed (1 language per session).
   - **Auto mode:** starts on Gemini Live and fails over to Faster-Whisper on auth/protocol/startup timeout, overload (`1011`), or repeated network errors.
   - **Optional Silero VAD** (`silero-vad` + `onnxruntime`) for local speech detection alongside energy VAD / off.
 - **Responsive live UX:** composer dock, trailing call button, directional ambient glow + halftone overlay (4 modes + brightness slider), synced word-by-word caption, soft pause-and-verify barge-in, non-speech filtering, speech rate (`0.5x–2.5x`, pitch-preserving), speaker mute, neutral model-switch bar, and auto-reconnect.
@@ -99,6 +100,16 @@ refs:
 
 *(If you already have `GOOGLE_API_KEY` configured for DSH, it is reused automatically for Gemini.)*
 
+### Optional Local `tinyasr` (WASM, no Python/Rust needed)
+
+Download the prebuilt WASM binary and model files from [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) (Apache 2.0) into `~/.dsh/tinyasr/` (or set `DSH_TINYASR_DIR`):
+
+- `tinyasr-relaxed.wasm` (and/or fallback `tinyasr.wasm`) from `web/`
+- `en-ru-uk.tzf.gz` (~32 MiB) from `models/`
+- `silero_vad.onnx.gz` (~1.9 MiB) from `models/`
+
+Once placed, click refresh (`↻`) in the STT settings section and select **tinyasr EN/RU/UK (локально, WASM, ~34 МБ)**.
+
 ### Optional Python Backends
 
 Install only what you need (recommended in `~/.dsh/whisper-venv`, which is auto-detected on Windows, macOS, and Linux):
@@ -114,7 +125,7 @@ pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf # l
 
 ## Privacy, Legal & Safety Warnings
 
-- **Cloud data flow:** microphone audio is sent to **Google** when using Gemini Live STT; assistant reply text is sent to **Google** (Gemini TTS), **Cartesia** (Cartesia TTS), or **Microsoft** (Edge TTS). Only Faster-Whisper and Silero TTS process audio/text locally after model download.
+- **Cloud data flow:** microphone audio is sent to **Google** when using Gemini Live STT; assistant reply text is sent to **Google** (Gemini TTS), **Cartesia** (Cartesia TTS), or **Microsoft** (Edge TTS). Only Faster-Whisper, `tinyasr`, and Silero TTS process audio/text locally after model download.
 - **Plaintext call logs:** transcripts and summaries are saved unencrypted as Markdown in `~/.dsh/voice-calls/`. Avoid speaking secrets or credentials if your disk is unencrypted.
 - **Unofficial `edge-tts` endpoint:** `edge-tts` accesses Microsoft Edge's undocumented online Read Aloud service, not the official licensed Azure Speech API. Microsoft may rate-limit, change, or block it at any time; verify compliance before commercial use.
 - **Silero model license & pickle loading:** standard `v4_ru` / `v5_ru` models are **CC BY-NC 4.0** (non-commercial use only unless otherwise licensed). Models are fetched **only** from official `https://models.silero.ai/` URLs (optional SHA-256 check via `DSH_SILERO_SHA256_V4_RU` / `DSH_SILERO_SHA256_V5_RU`). If `models.silero.ai` is unreachable on your network, place the verified `.pt` file manually in `~/.dsh/silero-models/`. Note that `torch.package` executes pickle code, so never load untrusted `.pt` files.
@@ -131,13 +142,14 @@ Settings (without API keys) are saved atomically to `~/.dsh/voice-live-settings.
 | :--- | :--- | :--- | :--- |
 | `DSH_VOICE_LIVE_VOICE_NAME` | `GEMINI_VOICE_NAME` | `Aoede` | Default TTS voice |
 | `DSH_VOICE_LIVE_TTS_MODEL` | `GEMINI_TTS_MODEL` | `gemini-3.8-flash-lite-tts` | TTS model id (`cartesia:*`, `edge:default`, `silero:v4_ru`, or Gemini) |
-| `DSH_VOICE_LIVE_STT_MODEL` | `GEMINI_STT_MODEL` | `gemini-transcribe-live-1` | `gemini-transcribe-live-1`, `auto`, or `faster-whisper:<size>` |
+| `DSH_VOICE_LIVE_STT_MODEL` | `GEMINI_STT_MODEL` | `gemini-transcribe-live-1` | `gemini-transcribe-live-1`, `auto`, `faster-whisper:<size>`, or `tinyasr:en-ru-uk` |
 | `DSH_VOICE_LIVE_TTS_LANGUAGE` | `GEMINI_TTS_LANGUAGE` | `ru` | TTS language code (`ru`, `en`, ..., or `auto`) |
 | `DSH_VOICE_LIVE_TTS_GENDER_FILTER` | — | `all` | `all`, `female`, or `male` |
 | `DSH_VOICE_LIVE_TTS_FALLBACK` | — | `1` | Set `0`/`false` to disable TTS fallback chain |
 | `DSH_VOICE_LIVE_VAD_ENGINE` | — | `energy` | `off`, `energy`, or `silero` |
 | `DSH_WHISPER_MODEL` | — | `large-v3` | Default Faster-Whisper model size |
 | `DSH_WHISPER_PYTHON` | — | auto-detect | Explicit Python executable for local workers |
+| `DSH_TINYASR_DIR` | — | `~/.dsh/tinyasr` | Directory with `tinyasr` `.wasm` and `.tzf.gz` / `silero_vad.onnx.gz` files |
 | `DSH_SILERO_MODELS_DIR` | — | `~/.dsh/silero-models` | Directory for local Silero `.pt` models |
 | `DSH_SILERO_SHA256_V4_RU` | — | *(optional)* | Expected SHA-256 hex digest for `v4_ru.pt` verification |
 

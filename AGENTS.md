@@ -9,7 +9,7 @@ Four layers, each small and testable in isolation:
 1. **`packages/shared/`** — Single Source of Truth (defaults, model catalog, retired-ID migrations, protocol constants, pure text/persona helpers).
 2. **`packages/orchestrator/src/` → `plugin.cjs`** — Host Cordis plugin: HTTP RPC, WS upgrade tunnel, helper subprocess lifecycle, `Fsm`, `SpeakQueue`, `VoiceChat`, `IntentRouter`, `ThreadManager`, `call-store`, Cartesia catalog, async Whisper status.
 3. **`packages/client/src/` + `src/styles/*.css` → `lib/client.js`** — Browser UI registered into DSH slots: reactive store, RPC/WS reconnect, AudioWorklet mic/VAD/soft barge-in, HTMLAudio/WebAudio playback, ambient glow & halftone canvas, composer dock, chat cards, Right Sidebar summary tab.
-4. **`voice-link/`** — Dependency-free Node >= 22 subprocess helper: stdio NDJSON + magic byte tunnel, RFC 6455 WS server/client, pluggable STT (`gemini-live`, `faster-whisper`, `auto-failover`) and TTS (`gemini-rest`, `cartesia-rest`).
+4. **`voice-link/`** — Dependency-free Node >= 22 subprocess helper: stdio NDJSON + magic byte tunnel, RFC 6455 WS server/client, pluggable STT (`gemini-live`, `faster-whisper`, `tinyasr` WASM, `auto-failover`) and TTS (`gemini-rest`, `cartesia-rest`, `edge-tts`, `silero-tts`).
 
 ## 2. Task → Files routing table (read only what the task needs)
 
@@ -30,6 +30,7 @@ Four layers, each small and testable in isolation:
 | Writing tests / live desktop checks | [docs/testing.md](./docs/testing.md) |
 | Current release status & known limits | [docs/status.md](./docs/status.md) |
 
+Do **not** treat `docs/archive/upstream/` as current architecture — those files document the superseded upstream ElevenLabs baseline.
 
 ## 3. Commands
 
