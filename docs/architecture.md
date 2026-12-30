@@ -29,8 +29,8 @@ flowchart LR
 
   subgraph Helper["voice-link (Node >= 22 subprocess)"]
     Bridge["entry, core/tunnel, core/wsio, core/bridge"]
-    STT["providers/stt (gemini-live, faster-whisper, auto-failover)"]
-    TTS["providers/tts (registry, gemini-rest, cartesia-rest)"]
+    STT["providers/stt (gemini-live, faster-whisper, tinyasr WASM, auto-failover)"]
+    TTS["providers/tts (registry, gemini-rest, cartesia-rest, edge-tts, silero-tts)"]
   end
 
   Shared -.-> Client
@@ -42,10 +42,10 @@ flowchart LR
 
 ## Runtime data flow
 
-1. **Audio uplink:** Browser `AudioWorklet` captures 16 kHz mono PCM16 → WebSocket binary frame → Host byte tunnel → `voice-link` `Bridge` → active STT provider (`gemini-live` or `faster-whisper` via `auto-failover`).
-2. **Turn routing:** Host peeks `stt.committed` frames on the tunnel. Non-speech markers are ignored (or greeted on sneeze), farewell phrases trigger clean hang-up, deterministic commands run directly, and continuous live turns go to `VoiceChat` (fast tool-free LLM call).
-3. **Delegation:** If `VoiceChat` returns `{"action":"delegate","ack":...,"task":...}`, `ack` is spoken immediately and `task` is sent to the bound working DSH session (`replyWatch`). When the agent finishes (`agent/status === 'idle'`), the host summarizes technical replies if needed and queues the result for TTS.
-4. **Audio downlink:** `SpeakQueue` sends `tts.speak` over the tunnel → `voice-link` TTS provider synthesizes RIFF/WAV (24 kHz mono) → emits `tts.start` + `tts.audio` (base64, `done:true`) → browser plays via `HTMLAudioElement` (pitch-preserving speed) with `WebAudio` fallback.
+1. **Audio uplink:** Browser `AudioWorklet` captures 16 kHz mono PCM16 → WebSocket binary frame → Host byte tunnel → `voice-link` `Bridge` → active STT provider (`gemini-live`, `faster-whisper`, [`tinyasr`](https://github.com/dkaraush/tinyasr/tree/main) WASM in Node `worker_threads`, or `auto-failover`). While listening, the mic also sends throttled `voice.activity.touch` (`{ speaking: true }`) signals so the host never cuts off an active utterance mid-sentence.
+2. **Turn buffering & routing:** Host buffers `stt.committed` fragments across short pauses (`utterancePauseMs`, default `1800 ms`, configurable `1.0–5.0 s`; `60 s` safety cap), emitting `turn.merged` if the user continues speaking during fast-chat thinking and `turn.sending` only when the full combined phrase is genuinely routed. Non-speech markers are ignored (or greeted on sneeze), farewell phrases trigger immediate clean hang-up, deterministic commands run directly, and continuous live turns go to `VoiceChat` (fast tool-free LLM call).
+3. **Delegation & recovery:** If `VoiceChat` returns `{"action":"delegate","ack":...,"task":...}`, `ack` is spoken immediately and `task` is sent to the bound working DSH session (`replyWatch`). If the working agent hits a rate limit, timeout, or unavailability, `PendingTurns` preserves `agentProgress` and `agentContext` (`sessionId`, `step`, `tool`, original request) and resumes the same thread from where it stopped when the model recovers or the user switches models. When the agent finishes (`agent/status === 'idle'`), the host summarizes technical replies if needed and queues the result for TTS.
+4. **Audio downlink:** `SpeakQueue` suppresses duplicate phrases within `3.5 s` and sends `tts.speak` over the tunnel → `voice-link` TTS provider synthesizes audio → emits `tts.start` + `tts.audio` (base64, `done:true`) → browser serializes playback via `play.queue` (`HTMLAudioElement` pitch-preserving speed with `WebAudio` fallback) and keeps the spoken caption visible until the user starts speaking again.
 5. **Call summaries:** On call end, `call-store` writes `~/.dsh/voice-calls/call-*.md`, appends native `command/run` + `command/done` (`name: 'voice-call'`) markers to the exact chat session, and pushes `call.summary` so the Right Sidebar tab can open it.
 
 ## Build model

@@ -1038,6 +1038,59 @@ test('IdleWatchdog uses VoiceChat.idleCheckIn when available and ignores non-spe
   peekWsFrame(state, neverTimeout, enc.encode(JSON.stringify({ type: 'stt.committed', text: 'Привет' })), silentLogger);
   assert.equal(touches, 2, 'real speech resets idle timer');
 
+  const routed = [];
+  const timers = [];
+  const fakeCtx = {
+    timeout(ms) {
+      return new Promise((resolve) => { timers.push({ ms, resolve }); });
+    },
+  };
+  const { cancelPendingUtterance, extendPendingUtterance } = require('../packages/orchestrator/src/transport/helper-process.js');
+  const bufState = Object.assign({}, state, {
+    pendingUtterance: null,
+    router: { route: (t) => { routed.push(t); return Promise.resolve({ ok: true }); } },
+  });
+  peekWsFrame(bufState, fakeCtx, enc.encode(JSON.stringify({ type: 'stt.committed', text: 'Первая часть' })), silentLogger);
+  assert.equal(routed.length, 0, 'first fragment waits for pause window');
+  assert.equal(bufState.lastPartial, 'Первая часть');
+  peekWsFrame(bufState, fakeCtx, enc.encode(JSON.stringify({ type: 'stt.partial', text: 'вторая' })), silentLogger);
+  assert.equal(bufState.lastPartial, 'Первая часть вторая');
+  peekWsFrame(bufState, fakeCtx, enc.encode(JSON.stringify({ type: 'stt.committed', text: 'вторая часть.' })), silentLogger);
+  assert.equal(routed.length, 0, 'second fragment resets pause window');
+  // Firing older timers must do nothing
+  timers[0].resolve();
+  timers[1].resolve();
+  await Promise.resolve();
+  assert.equal(routed.length, 0);
+  // Active mic voice prevents premature flush even if timer fires
+  extendPendingUtterance(bufState, fakeCtx, silentLogger);
+  timers[2].resolve();
+  await Promise.resolve();
+  assert.equal(routed.length, 0, 'timer extended when mic hears speech');
+  // Once silence has lasted past quiet window, latest timer flushes combined utterance once
+  bufState.pendingUtterance.lastSpeechAt = Date.now() - 4000;
+  timers[timers.length - 1].resolve();
+  await Promise.resolve();
+  assert.deepEqual(routed, ['Первая часть вторая часть.']);
+  // If user keeps speaking while fast-chat is still thinking, cancel premature turn and merge
+  let canceledReason = '';
+  bufState.voiceChat = Object.assign({}, bufState.voiceChat, {
+    pending: { text: 'Начало задачи' },
+    cancel(r) { canceledReason = r; this.pending = null; },
+  });
+  peekWsFrame(bufState, fakeCtx, enc.encode(JSON.stringify({ type: 'stt.committed', text: 'и её конец.' })), silentLogger);
+  assert.equal(canceledReason, 'user-continued');
+  bufState.pendingUtterance.lastSpeechAt = Date.now() - 4000;
+  timers[timers.length - 1].resolve();
+  await Promise.resolve();
+  assert.deepEqual(routed, ['Первая часть вторая часть.', 'Начало задачи и её конец.']);
+  // Cancel clears buffered fragments cleanly
+  peekWsFrame(bufState, fakeCtx, enc.encode(JSON.stringify({ type: 'stt.committed', text: 'Лишнее' })), silentLogger);
+  cancelPendingUtterance(bufState);
+  timers[timers.length - 1].resolve();
+  await Promise.resolve();
+  assert.deepEqual(routed, ['Первая часть вторая часть.', 'Начало задачи и её конец.']);
+
   let now = 500000;
   const wd = new IdleWatchdog(state, neverTimeout, silentLogger, {
     warnMs: 1000,
@@ -1050,9 +1103,55 @@ test('IdleWatchdog uses VoiceChat.idleCheckIn when available and ignores non-spe
   now += 1000;
   await wd._triggerWarning(now);
   assert.equal(checkIns, 1);
-  assert.equal(events[0].type, 'call.idle.warning');
-  assert.equal(events[0].text, 'Ты ещё тут? Через пару минут завершу звонок.');
+  const warnEv = events.find((e) => e.type === 'call.idle.warning');
+  assert.ok(warnEv, 'expected call.idle.warning event');
+  assert.equal(warnEv.text, 'Ты ещё тут? Через пару минут завершу звонок.');
+  assert.ok(events.some((e) => e.type === 'turn.sending' && e.text === 'Первая часть вторая часть.'), 'expected turn.sending event on flush');
   wd.stop();
+});
+
+test('PendingTurns preserves agent progress on rate limit and resumes same thread after model switch', async () => {
+  const { PendingTurns, buildAgentResumePrompt } = require('../packages/orchestrator/src/core/pending-turns.js');
+  const sent = [];
+  let activeModel = { provider: 'mock', model: 'model-a' };
+  const state = {
+    liveMode: true,
+    voice: { language: 'ru', ttsGenderFilter: 'female' },
+    svc: { agentDefaultModel: { currentSelection: () => activeModel } },
+    fsm: new Fsm(silentLogger),
+    captions: new Captions(),
+    queue: { push: () => true },
+    threads: {
+      message: (id, text) => { sent.push({ id, text }); return Promise.resolve({ ok: true, id }); },
+    },
+    agentProgress: { sessionId: 'sess-9', step: 7, tool: 'edit_file', text: 'Вызываю инструмент: edit_file', busy: true },
+  };
+  state.fsm.transition('ready', 'test');
+  state.fsm.transition('thinking', 'test');
+  const pt = new PendingTurns(state, { timeout: () => new Promise(() => {}) }, silentLogger);
+  state.pendingTurns = pt;
+
+  pt.schedulePause('Почини баг в модуле', { kind: 'quota_daily', detail: '429 daily limit' }, {
+    source: 'agent',
+    agentContext: { sessionId: 'sess-9', step: 7, tool: 'edit_file', progressText: 'Вызываю инструмент: edit_file', originalText: 'Почини баг в модуле' },
+  });
+  releaseThinking(state, 'sess-9', 'agent-error');
+  assert.ok(state.agentProgress, 'agentProgress must be preserved while paused');
+  assert.equal(state.agentProgress.paused, true);
+  assert.equal(state.agentProgress.step, 7);
+  assert.equal(state.agentProgress.tool, 'edit_file');
+
+  // Switch model at bottom of chat -> resumes exact same thread with continuation prompt
+  activeModel = { provider: 'mock', model: 'model-b' };
+  const switched = pt.checkModelSwitch();
+  assert.equal(switched, true);
+  await Promise.resolve();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, 'sess-9');
+  assert.match(sent[0].text, /шаг 7/);
+  assert.match(sent[0].text, /edit_file/);
+  assert.match(sent[0].text, /Почини баг в модуле/);
+  assert.match(buildAgentResumePrompt({ text: 'Fix', agentContext: { step: 2, tool: 'read' } }, 'en'), /step 2, tool read/);
 });
 
 test('VoiceChat action goodbye triggers beginGoodbye with spoken farewell', async () => {

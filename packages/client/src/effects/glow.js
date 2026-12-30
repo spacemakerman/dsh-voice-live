@@ -30,6 +30,32 @@ function readCornerRadius(elNode, fallback) {
   return fallback;
 }
 
+function computeGapMidY(panelRect, cardRect) {
+  if (!panelRect || !cardRect) return null;
+  if (!(panelRect.height > 10) || !(cardRect.height > 10)) return null;
+  if (!(cardRect.top > panelRect.bottom - 2)) return null;
+  return (panelRect.bottom + cardRect.top) / 2;
+}
+
+function computeGridOffset(anchorCoord, cell) {
+  var c = isFinite(cell) && cell > 0 ? cell : 10;
+  if (!isFinite(anchorCoord)) return 0;
+  return ((((anchorCoord - c * 0.5) % c) + c) % c);
+}
+
+var BEAM_BASE_RX = 460;
+var BEAM_BASE_RY = 240;
+var LAYOUT_CACHE_MS = 250;
+var DOT_FRAME_INTERVAL_MS = 50;
+var DOT_ALPHA_BUCKETS = 20;
+
+function setCssVar(node, cache, name, value) {
+  if (!node || !node.style) return;
+  if (cache[name] === value) return;
+  cache[name] = value;
+  node.style.setProperty(name, value);
+}
+
 function createGlowController(rt) {
   var refs = { glowTarget: null, ambient: null, dotsCanvas: null, dockDotsCanvas: null, card: null };
   var animRaf = 0;
@@ -40,6 +66,29 @@ function createGlowController(rt) {
   var lastAlignNode = null;
   var lastClipKey = '';
   var lastClipNode = null;
+  var dotsCleared = false;
+  var lastLayoutAt = 0;
+  var layoutDirty = true;
+  var cachedPanelRect = null;
+  var cachedCardRect = null;
+  var cachedPanelNode = null;
+  var cachedCardNode = null;
+  var lastScreenDotsKey = '';
+  var lastDockDotsKey = '';
+  var glowTargetVars = {};
+  var ambientVars = {};
+  var cardVars = {};
+  var resizeBound = false;
+
+  function markLayoutDirty() {
+    layoutDirty = true;
+  }
+
+  function ensureResizeListener() {
+    if (resizeBound || typeof globalThis.addEventListener !== 'function') return;
+    resizeBound = true;
+    globalThis.addEventListener('resize', markLayoutDirty, { passive: true });
+  }
   // Persistent animated flow state so transitions glide smoothly left <-> right
   var flowState = {
     initialized: false,
@@ -234,11 +283,14 @@ function createGlowController(rt) {
     var fy = (centerOverride && isFinite(centerOverride.y)) ? centerOverride.y : cy;
     // Smooth radial falloff centered strictly on (fx, fy) so dot halo always matches glow center
     var energyBoost = 0.52 + Math.min(1, Math.max(0, energy)) * 0.82;
-    var minY = Math.max(0, Math.floor((fy - ry - oy) / cell) * cell + oy);
+    var minY = Math.floor((Math.max(0, fy - ry) - oy) / cell) * cell + oy;
+    while (minY + cell * 0.5 < 0) minY += cell;
     var maxY = Math.min(h, Math.ceil((fy + ry - oy) / cell) * cell + oy);
-    var minX = Math.max(0, Math.floor((fx - rx - ox) / cell) * cell + ox);
+    var minX = Math.floor((Math.max(0, fx - rx) - ox) / cell) * cell + ox;
+    while (minX + cell * 0.5 < 0) minX += cell;
     var maxX = Math.min(w, Math.ceil((fx + rx - ox) / cell) * cell + ox);
-    c.fillStyle = 'rgb(' + rgb + ')';
+    var buckets = [];
+    for (var b = 0; b < DOT_ALPHA_BUCKETS; b++) buckets.push([]);
     for (var y = minY + cell * 0.5; y < maxY; y += cell) {
       var dy = (y - fy) / ry;
       var dy2 = dy * dy;
@@ -250,17 +302,66 @@ function createGlowController(rt) {
         var falloff = Math.max(0, 1 - Math.sqrt(dist2));
         var raw = falloff * falloff * energyBoost * 1.4;
         if (raw < 0.04) continue;
+        var alpha = Math.min(0.42, raw * alphaScale);
+        if (alpha < 0.01) continue;
         var radius = Math.min(cell * 0.34, 0.55 + raw * (cell * 0.24));
-        c.globalAlpha = Math.min(0.42, raw * alphaScale);
-        c.beginPath();
-        c.arc(x, y, radius, 0, Math.PI * 2);
-        c.fill();
+        var bi = Math.min(DOT_ALPHA_BUCKETS - 1, Math.floor((alpha / 0.42) * DOT_ALPHA_BUCKETS));
+        buckets[bi].push(x, y, radius);
       }
+    }
+    c.fillStyle = 'rgb(' + rgb + ')';
+    for (var bi2 = 0; bi2 < DOT_ALPHA_BUCKETS; bi2++) {
+      var pts = buckets[bi2];
+      if (!pts.length) continue;
+      c.globalAlpha = ((bi2 + 0.5) / DOT_ALPHA_BUCKETS) * 0.42;
+      c.beginPath();
+      for (var pi = 0; pi < pts.length; pi += 3) {
+        var px = pts[pi];
+        var py = pts[pi + 1];
+        var pr = pts[pi + 2];
+        c.moveTo(px + pr, py);
+        c.arc(px, py, pr, 0, Math.PI * 2);
+      }
+      c.fill();
     }
     c.globalAlpha = 1;
   }
 
+  function clearDotsCanvases() {
+    if (dotsCleared) return;
+    dotsCleared = true;
+    lastScreenDotsKey = '';
+    lastDockDotsKey = '';
+    if (refs.dotsCanvas) {
+      var dc = refs.dotsCanvas.getContext && refs.dotsCanvas.getContext('2d');
+      if (dc) dc.clearRect(0, 0, refs.dotsCanvas.width, refs.dotsCanvas.height);
+    }
+    if (refs.dockDotsCanvas) {
+      var ddc = refs.dockDotsCanvas.getContext && refs.dockDotsCanvas.getContext('2d');
+      if (ddc) ddc.clearRect(0, 0, refs.dockDotsCanvas.width, refs.dockDotsCanvas.height);
+    }
+  }
+
+  function refreshLayoutCache(ts, vw, vh) {
+    var panelEl = refs.glowTarget ? ((refs.glowTarget.querySelector && refs.glowTarget.querySelector('.dvl-dock-panel')) || refs.glowTarget) : null;
+    var cardEl = refs.card || null;
+    var nodeChanged = panelEl !== cachedPanelNode || cardEl !== cachedCardNode;
+    if (!layoutDirty && !nodeChanged && (ts - lastLayoutAt) < LAYOUT_CACHE_MS) {
+      return { panelRect: cachedPanelRect, cardRect: cachedCardRect };
+    }
+    layoutDirty = false;
+    lastLayoutAt = ts;
+    cachedPanelNode = panelEl;
+    cachedCardNode = cardEl;
+    cachedPanelRect = (panelEl && panelEl.getBoundingClientRect) ? panelEl.getBoundingClientRect() : null;
+    cachedCardRect = (cardEl && cardEl.getBoundingClientRect) ? cardEl.getBoundingClientRect() : null;
+    syncDockAlignment();
+    syncAmbientCutout(vw, vh);
+    return { panelRect: cachedPanelRect, cardRect: cachedCardRect };
+  }
+
   function ensureWaveformLoop() {
+    ensureResizeListener();
     if (animRaf || typeof requestAnimationFrame !== 'function') return;
     var lastWordTick = 0;
     var smoothEnergy = 0;
@@ -268,12 +369,40 @@ function createGlowController(rt) {
       var st = rt.store.get();
       var active = st.liveActive || st.phase === 'speaking' || st.phase === 'listening' || st.phase === 'connecting' || st.phase === 'thinking';
       if (!active) { animRaf = 0; lastFrameTs = 0; return; }
+      var glowMode = normalizeGlowStyle(st.glowStyle);
+      var glowBright = normalizeGlowBrightness(st.glowBrightness);
+      var hasGlow = (glowMode === 'aurora' || glowMode === 'hybrid') && glowBright > 0;
+      var hasGrid = (glowMode === 'grid' || glowMode === 'hybrid') && glowBright > 0;
+      var micState = rt.mic.state;
+      var playState = rt.playback.state;
+      var speakSync = rt.playback.speakSync;
+      var needSpeakSync = st.phase === 'speaking' && speakSync.active;
+
+      if (!hasGlow && !hasGrid) {
+        syncDockAlignment();
+        clearDotsCanvases();
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-glow-bright', '0');
+        if (needSpeakSync && ts - lastWordTick > 50) {
+          if (speakSync.audioEl && speakSync.audioEl.duration > 0 && isFinite(speakSync.audioEl.duration)) {
+            lastWordTick = ts;
+            var aProgOff = Math.min(1, Math.max(0, speakSync.audioEl.currentTime / speakSync.audioEl.duration));
+            if (Math.abs(aProgOff - st.speakProgress) > 0.01) rt.store.set({ speakProgress: aProgOff });
+          } else if (speakSync.duration > 0 && playState.ctxP) {
+            lastWordTick = ts;
+            var elapsedOff = Math.max(0, playState.ctxP.currentTime - speakSync.ctxStart);
+            var progOff = Math.min(1, elapsedOff / speakSync.duration);
+            if (Math.abs(progOff - st.speakProgress) > 0.01) rt.store.set({ speakProgress: progOff });
+          }
+        }
+        if (!needSpeakSync) { animRaf = 0; lastFrameTs = 0; return; }
+        animRaf = requestAnimationFrame(tick);
+        return;
+      }
+
       var dt = lastFrameTs > 0 ? Math.min(0.08, Math.max(0.004, (ts - lastFrameTs) / 1000)) : (1 / 60);
       lastFrameTs = ts;
       wavePhase += 0.008;
       var slowBreath = Math.sin(wavePhase) * 0.5 + 0.5;
-      var micState = rt.mic.state;
-      var playState = rt.playback.state;
       var useMic = st.phase === 'listening' && !st.userMuted && micState.analyser && micState.freqBuf;
       var usePlay = st.phase === 'speaking' && !st.speakerMuted && playState.analyser && playState.freqBuf;
       var bins = null;
@@ -300,24 +429,22 @@ function createGlowController(rt) {
         : (rawEnergy > smoothEnergy ? 0.08 : 0.06);
       smoothEnergy += (rawEnergy - smoothEnergy) * lerp;
       var baseGlow = (st.userMuted && st.phase !== 'speaking') ? 0.12 : (0.20 + 0.10 * slowBreath);
-      var glowMode = normalizeGlowStyle(st.glowStyle);
-      var glowBright = normalizeGlowBrightness(st.glowBrightness);
-      var hasGlow = (glowMode === 'aurora' || glowMode === 'hybrid') && glowBright > 0;
-      var hasGrid = (glowMode === 'grid' || glowMode === 'hybrid') && glowBright > 0;
       var glowVal = Math.min(1, baseGlow + smoothEnergy * 0.72);
-      var glowScale = (0.97 + slowBreath * 0.04 + smoothEnergy * 0.26).toFixed(3);
       var brightCss = hasGlow ? glowBright.toFixed(3) : '0';
-      if (refs.glowTarget && refs.glowTarget.style) {
-        refs.glowTarget.style.setProperty('--dvl-glow', glowVal.toFixed(3));
-        refs.glowTarget.style.setProperty('--dvl-glow-bright', brightCss);
-        refs.glowTarget.style.setProperty('--dvl-energy', smoothEnergy.toFixed(3));
-        refs.glowTarget.style.setProperty('--dvl-scale', glowScale);
-      }
       var vw = (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth > 0) ? globalThis.innerWidth : 1280;
       var vh = (typeof globalThis.innerHeight === 'number' && globalThis.innerHeight > 0) ? globalThis.innerHeight : 720;
-      var anchor = getGlowAnchor(vw, vh);
-      syncDockAlignment();
-      syncAmbientCutout(vw, vh);
+      var rects = refreshLayoutCache(ts, vw, vh);
+      var panelRect = rects.panelRect;
+      var cardRect = rects.cardRect;
+      var anchor = (panelRect && cardRect && panelRect.width > 20 && cardRect.width > 20)
+        ? {
+            left: Math.min(panelRect.left, cardRect.left),
+            top: Math.min(panelRect.top, cardRect.top),
+            width: Math.max(panelRect.right, cardRect.right) - Math.min(panelRect.left, cardRect.left),
+            height: Math.max(panelRect.bottom, cardRect.bottom) - Math.min(panelRect.top, cardRect.top),
+          }
+        : getGlowAnchor(vw, vh);
+      var gapMidY = computeGapMidY(panelRect, cardRect);
       // Shared flowing position & color state keep beams, dock aurora, card border, and dot grid gliding together
       var pk = phaseKeyOf(st);
       var isDark = !(typeof document !== 'undefined' && document.body && !document.body.hasAttribute('data-ds-dark-theme'));
@@ -342,75 +469,81 @@ function createGlowController(rt) {
       var driftY = reducedMotion ? 0 : Math.cos(wavePhase * 0.45) * Math.min(12, anchor.height * 0.03);
       var scaleNum = 0.97 + slowBreath * 0.04 + smoothEnergy * 0.22;
       var axFlow = Math.round(anchor.left + anchor.width * flowState.pos + driftX);
-      var ayShared = Math.round(anchor.top + anchor.height * 0.52 + driftY);
+      var ayBase = gapMidY !== null ? gapMidY : (anchor.top + anchor.height * 0.52);
+      var ayShared = Math.round(ayBase + driftY);
       // Single shared ellipse geometry for ambient beams, dock aurora, and halftone dot grid
       var rxShared = Math.round(Math.max(280, anchor.width * 0.56) * scaleNum);
       var ryShared = Math.round(Math.max(180, anchor.height * 0.88) * scaleNum);
+      var sxCss = (rxShared / BEAM_BASE_RX).toFixed(3);
+      var syCss = (ryShared / BEAM_BASE_RY).toFixed(3);
       var flowRgbStr = rgbCss(flowState.rgb);
       var flowRgb2Str = rgbCss(flowState.rgb2);
       var cardOx = Math.round((flowState.pos - 0.5) * 78) + 'px';
       var sharedCenter = { x: axFlow, y: ayShared };
       var sharedColor = { rgb: flowRgbStr, alpha: flowState.alpha };
       var sharedRadii = { rx: rxShared, ry: ryShared };
-      var panelEl = refs.glowTarget ? ((refs.glowTarget.querySelector && refs.glowTarget.querySelector('.dvl-dock-panel')) || refs.glowTarget) : null;
-      var panelRect = (panelEl && panelEl.getBoundingClientRect) ? panelEl.getBoundingClientRect() : null;
       var localCenter = panelRect
         ? { x: Math.round(axFlow - panelRect.left), y: Math.round(ayShared - panelRect.top) }
         : { x: Math.round(anchor.width * flowState.pos), y: Math.round(anchor.height * 0.52) };
-      if (refs.glowTarget && refs.glowTarget.style) {
-        refs.glowTarget.style.setProperty('--dvl-panel-ax', panelRect ? (localCenter.x + 'px') : (flowState.pos * 100).toFixed(2) + '%');
-        refs.glowTarget.style.setProperty('--dvl-panel-ay', panelRect ? (localCenter.y + 'px') : '92%');
-        refs.glowTarget.style.setProperty('--dvl-rx', rxShared + 'px');
-        refs.glowTarget.style.setProperty('--dvl-ry', ryShared + 'px');
-        refs.glowTarget.style.setProperty('--dvl-flow-rgb', flowRgbStr);
-        refs.glowTarget.style.setProperty('--dvl-flow-rgb2', flowRgb2Str);
+      if (hasGlow) {
+        var glowCss = glowVal.toFixed(2);
+        var panelAxCss = panelRect ? (localCenter.x + 'px') : (flowState.pos * 100).toFixed(1) + '%';
+        var panelAyCss = panelRect ? (localCenter.y + 'px') : '92%';
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-glow', glowCss);
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-glow-bright', brightCss);
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-panel-ax', panelAxCss);
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-panel-ay', panelAyCss);
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-sx', sxCss);
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-sy', syCss);
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-flow-rgb', flowRgbStr);
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-flow-rgb2', flowRgb2Str);
+        setCssVar(refs.ambient, ambientVars, '--dvl-glow', glowCss);
+        setCssVar(refs.ambient, ambientVars, '--dvl-glow-bright', brightCss);
+        setCssVar(refs.ambient, ambientVars, '--dvl-ax-flow', axFlow + 'px');
+        setCssVar(refs.ambient, ambientVars, '--dvl-ay', ayShared + 'px');
+        setCssVar(refs.ambient, ambientVars, '--dvl-sx', sxCss);
+        setCssVar(refs.ambient, ambientVars, '--dvl-sy', syCss);
+        setCssVar(refs.ambient, ambientVars, '--dvl-flow-rgb', flowRgbStr);
+        setCssVar(refs.ambient, ambientVars, '--dvl-flow-rgb2', flowRgb2Str);
+        setCssVar(refs.card, cardVars, '--dvl-glow', glowCss);
+        setCssVar(refs.card, cardVars, '--dvl-glow-bright', brightCss);
+        setCssVar(refs.card, cardVars, '--dvl-flow-rgb', flowRgbStr);
+        setCssVar(refs.card, cardVars, '--dvl-card-ox', cardOx);
+      } else {
+        setCssVar(refs.glowTarget, glowTargetVars, '--dvl-glow-bright', '0');
+        setCssVar(refs.ambient, ambientVars, '--dvl-glow-bright', '0');
+        setCssVar(refs.card, cardVars, '--dvl-glow-bright', '0');
       }
-      if (refs.ambient && refs.ambient.style) {
-        refs.ambient.style.setProperty('--dvl-glow', glowVal.toFixed(3));
-        refs.ambient.style.setProperty('--dvl-glow-bright', brightCss);
-        refs.ambient.style.setProperty('--dvl-energy', smoothEnergy.toFixed(3));
-        refs.ambient.style.setProperty('--dvl-scale', '1');
-        refs.ambient.style.setProperty('--dvl-ax', axFlow + 'px');
-        refs.ambient.style.setProperty('--dvl-ay', ayShared + 'px');
-        refs.ambient.style.setProperty('--dvl-ax-flow', axFlow + 'px');
-        refs.ambient.style.setProperty('--dvl-rx', rxShared + 'px');
-        refs.ambient.style.setProperty('--dvl-ry', ryShared + 'px');
-        refs.ambient.style.setProperty('--dvl-flow-rgb', flowRgbStr);
-        refs.ambient.style.setProperty('--dvl-flow-rgb2', flowRgb2Str);
-      }
-      if (refs.card && refs.card.style) {
-        refs.card.style.setProperty('--dvl-glow', glowVal.toFixed(3));
-        refs.card.style.setProperty('--dvl-glow-bright', brightCss);
-        refs.card.style.setProperty('--dvl-energy', smoothEnergy.toFixed(3));
-        refs.card.style.setProperty('--dvl-flow-rgb', flowRgbStr);
-        refs.card.style.setProperty('--dvl-card-ox', cardOx);
-      }
-      if ((refs.dotsCanvas || refs.dockDotsCanvas) && (ts - lastDotDraw >= 16)) {
+      if ((refs.dotsCanvas || refs.dockDotsCanvas) && (ts - lastDotDraw >= DOT_FRAME_INTERVAL_MS)) {
         lastDotDraw = ts;
         if (hasGrid) {
+          dotsCleared = false;
           var sharedCell = vw >= 600 ? 10 : 8;
+          var screenOy = gapMidY !== null ? computeGridOffset(gapMidY, sharedCell) : 0;
+          var qEnergy = Math.round(smoothEnergy * 40);
+          var qAlpha = Math.round(flowState.alpha * 100);
           if (refs.dotsCanvas) {
-            drawHalftoneDots(refs.dotsCanvas, pk, smoothEnergy, anchor, glowBright, sharedCenter, sharedColor, sharedRadii, { cell: sharedCell, ox: 0, oy: 0 });
+            var screenKey = axFlow + ':' + ayShared + ':' + rxShared + ':' + ryShared + ':' + flowRgbStr + ':' + qAlpha + ':' + qEnergy + ':' + glowBright + ':' + Math.round(screenOy) + ':' + sharedCell;
+            if (screenKey !== lastScreenDotsKey) {
+              lastScreenDotsKey = screenKey;
+              drawHalftoneDots(refs.dotsCanvas, pk, smoothEnergy, anchor, glowBright, sharedCenter, sharedColor, sharedRadii, { cell: sharedCell, ox: 0, oy: screenOy });
+            }
           }
           if (refs.dockDotsCanvas) {
-            var ox = panelRect ? -(panelRect.left % sharedCell) : 0;
-            var oy = panelRect ? -(panelRect.top % sharedCell) : 0;
-            drawHalftoneDots(refs.dockDotsCanvas, pk, smoothEnergy, anchor, glowBright, localCenter, sharedColor, sharedRadii, { cell: sharedCell, ox: ox, oy: oy });
+            var ox = panelRect ? -((panelRect.left % sharedCell) + sharedCell) % sharedCell : 0;
+            var oy = panelRect ? (((screenOy - panelRect.top) % sharedCell) + sharedCell) % sharedCell : screenOy;
+            var dockKey = localCenter.x + ':' + localCenter.y + ':' + rxShared + ':' + ryShared + ':' + flowRgbStr + ':' + qAlpha + ':' + qEnergy + ':' + glowBright + ':' + Math.round(ox) + ':' + Math.round(oy) + ':' + sharedCell;
+            if (dockKey !== lastDockDotsKey) {
+              lastDockDotsKey = dockKey;
+              drawHalftoneDots(refs.dockDotsCanvas, pk, smoothEnergy, anchor, glowBright, localCenter, sharedColor, sharedRadii, { cell: sharedCell, ox: ox, oy: oy });
+            }
           }
         } else {
-          if (refs.dotsCanvas) {
-            var dc = refs.dotsCanvas.getContext && refs.dotsCanvas.getContext('2d');
-            if (dc) dc.clearRect(0, 0, refs.dotsCanvas.width, refs.dotsCanvas.height);
-          }
-          if (refs.dockDotsCanvas) {
-            var ddc = refs.dockDotsCanvas.getContext && refs.dockDotsCanvas.getContext('2d');
-            if (ddc) ddc.clearRect(0, 0, refs.dockDotsCanvas.width, refs.dockDotsCanvas.height);
-          }
+          clearDotsCanvases();
         }
       }
 
-      var speakSync = rt.playback.speakSync;
-      if (st.phase === 'speaking' && speakSync.active && ts - lastWordTick > 50) {
+      if (needSpeakSync && ts - lastWordTick > 50) {
         if (speakSync.audioEl && speakSync.audioEl.duration > 0 && isFinite(speakSync.audioEl.duration)) {
           lastWordTick = ts;
           var aProg = Math.min(1, Math.max(0, speakSync.audioEl.currentTime / speakSync.audioEl.duration));
@@ -444,4 +577,8 @@ function createGlowController(rt) {
   };
 }
 
-module.exports = { createGlowController: createGlowController };
+module.exports = {
+  computeGapMidY: computeGapMidY,
+  computeGridOffset: computeGridOffset,
+  createGlowController: createGlowController,
+};

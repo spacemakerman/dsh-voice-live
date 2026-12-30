@@ -10,9 +10,32 @@ function b64ToBytes(b64) {
   return out;
 }
 
+var DUPLICATE_TTS_WINDOW_MS = 3500;
+
+function normalizeTtsText(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
 function createPlaybackEngine(rt) {
-  var play = { ctxP: null, analyser: null, gain: null, freqBuf: null, utts: {}, activeCount: 0 };
+  var play = { ctxP: null, analyser: null, gain: null, freqBuf: null, utts: {}, activeCount: 0, queue: [], playingId: null, texts: {}, recentTexts: [] };
   var speakSync = { active: false, ctxStart: 0, duration: 0, rawDuration: 0, rate: 1, audioEl: null, text: '' };
+
+  function setUtteranceText(id, text) {
+    if (!id || typeof text !== 'string') return;
+    play.texts[id] = text;
+  }
+
+  function isDuplicateRecentText(text) {
+    var key = normalizeTtsText(text);
+    if (!key) return false;
+    var now = Date.now();
+    play.recentTexts = play.recentTexts.filter(function (entry) { return (now - entry.ts) < DUPLICATE_TTS_WINDOW_MS; });
+    for (var i = 0; i < play.recentTexts.length; i++) {
+      if (play.recentTexts[i].key === key) return true;
+    }
+    play.recentTexts.push({ key: key, ts: now });
+    return false;
+  }
 
   function applySpeakerGain(muted) {
     var val = muted ? 0 : 1;
@@ -133,8 +156,22 @@ function createPlaybackEngine(rt) {
       u.audioUrl = null;
     }
     if (play.activeCount > 0) play.activeCount--;
+    var wasPlaying = play.playingId === id;
+    if (wasPlaying) play.playingId = null;
+    var qi = play.queue.indexOf(id);
+    if (qi >= 0) play.queue.splice(qi, 1);
     delete play.utts[id];
+    delete play.texts[id];
+    if (wasPlaying && play.queue.length > 0) {
+      var nextId = play.queue.shift();
+      var nextU = play.utts[nextId];
+      if (nextU && !nextU.canceled) {
+        startPlaybackNow(nextId, nextU);
+        return;
+      }
+    }
     if (play.activeCount <= 0) {
+      play.playingId = null;
       rt.mic.state.suppress = false;
       rt.session.resumeListeningAfterSpeech(true);
     }
@@ -152,8 +189,12 @@ function createPlaybackEngine(rt) {
 
   function resetPlayback() {
     rt.mic.clearBargePauseTimer();
+    play.queue.length = 0;
+    play.playingId = null;
     Object.keys(play.utts).forEach(function (id) { cancelPlayback(id); });
     play.activeCount = 0;
+    play.texts = {};
+    play.recentTexts = [];
     rt.mic.state.suppress = false;
     rt.mic.state.previewMute = false;
     rt.mic.state.ttsStartedAt = 0;
@@ -166,6 +207,8 @@ function createPlaybackEngine(rt) {
 
   function bargeIn() {
     rt.mic.clearBargePauseTimer();
+    play.queue.length = 0;
+    play.playingId = null;
     rt.ws.sendJson({ type: 'tts.cancel' });
     rpc('voice.tts.cancel');
     Object.keys(play.utts).forEach(function (id) { cancelPlayback(id); });
@@ -303,56 +346,14 @@ function createPlaybackEngine(rt) {
     });
   }
 
-  function playChunk(id, b64, done, mime, stream) {
-    if (!b64 && !done) return;
-    var u = play.utts[id];
-    if (!u) {
-      u = play.utts[id] = {
-        chunks: [],
-        sources: [],
-        nextAt: 0,
-        audio: null,
-        audioUrl: null,
-        mediaNode: null,
-        mime: mime || 'audio/wav',
-        streaming: stream === true,
-        streamDone: false,
-        streamStarted: false,
-        pendingDecode: 0,
-        pendingSources: 0,
-        decodeChain: null,
-        canceled: false,
-      };
-      play.activeCount++;
-      rt.mic.state.suppress = true;
-    } else {
-      if (mime) u.mime = mime;
-      if (stream === true) u.streaming = true;
-    }
-
-    if (u.streaming) {
-      if (b64) {
-        u.chunks.push(b64);
-        enqueueStreamChunk(id, u, b64);
-      }
-      if (done) {
-        u.streamDone = true;
-        if (!u.chunks.length) {
-          finishPlayback(id);
-          rt.store.set({ phase: rt.store.get().liveActive ? 'listening' : 'ready', speakingText: '', speakProgress: 0 });
-          return;
-        }
-        maybeFinishStream(id, u);
-      }
-      return;
-    }
-
-    if (b64) u.chunks.push(b64);
-    if (!done) return;
-    if (!u.chunks.length) {
-      finishPlayback(id);
-      rt.store.set({ phase: rt.store.get().liveActive ? 'listening' : 'ready', speakingText: '', speakProgress: 0 });
-      return;
+  function startPlaybackNow(id, u) {
+    if (play.utts[id] !== u || u.canceled || u.played) return;
+    u.played = true;
+    play.playingId = id;
+    var uText = u.text || play.texts[id] || '';
+    if (uText) {
+      speakSync.text = uText;
+      rt.store.set({ phase: 'speaking', speakingText: uText, speakProgress: 0 });
     }
     var canUseHtmlAudio = (
       u.chunks.length === 1 &&
@@ -394,9 +395,15 @@ function createPlaybackEngine(rt) {
         var started = audio.play();
         if (started && typeof started.catch === 'function') {
           started.catch(function () {
-            if (play.utts[id] !== u) return;
+            if (play.utts[id] !== u || u.canceled) return;
             if (u.audio === audio) {
-              try { audio.onended = null; audio.onerror = null; audio.pause(); } catch (_) {}
+              try {
+                audio.onended = null;
+                audio.onerror = null;
+                audio.muted = true;
+                audio.pause();
+                audio.src = '';
+              } catch (_) {}
               if (speakSync.audioEl === audio) speakSync.audioEl = null;
               u.audio = null;
             }
@@ -413,6 +420,77 @@ function createPlaybackEngine(rt) {
       }
     }
     playWithWebAudio(id, u);
+  }
+
+  function playChunk(id, b64, done, mime, stream) {
+    if (!b64 && !done) return;
+    var u = play.utts[id];
+    if (!u) {
+      u = play.utts[id] = {
+        chunks: [],
+        sources: [],
+        nextAt: 0,
+        audio: null,
+        audioUrl: null,
+        mediaNode: null,
+        mime: mime || 'audio/wav',
+        streaming: stream === true,
+        streamDone: false,
+        streamStarted: false,
+        pendingDecode: 0,
+        pendingSources: 0,
+        decodeChain: null,
+        canceled: false,
+        played: false,
+        text: play.texts[id] || '',
+      };
+      play.activeCount++;
+      rt.mic.state.suppress = true;
+    } else {
+      if (mime) u.mime = mime;
+      if (stream === true) u.streaming = true;
+      if (!u.text && play.texts[id]) u.text = play.texts[id];
+    }
+
+    if (u.streaming) {
+      if (b64) {
+        u.chunks.push(b64);
+        if (!play.playingId || play.playingId === id) {
+          play.playingId = id;
+          enqueueStreamChunk(id, u, b64);
+        }
+      }
+      if (done) {
+        u.streamDone = true;
+        if (!u.chunks.length) {
+          finishPlayback(id);
+          return;
+        }
+        if (play.playingId && play.playingId !== id) {
+          if (play.queue.indexOf(id) < 0) play.queue.push(id);
+          return;
+        }
+        maybeFinishStream(id, u);
+      }
+      return;
+    }
+
+    if (b64) u.chunks.push(b64);
+    if (!done) return;
+    if (u.played) return;
+    if (!u.chunks.length) {
+      finishPlayback(id);
+      return;
+    }
+    if (u.text && isDuplicateRecentText(u.text)) {
+      finishPlayback(id);
+      return;
+    }
+    if (play.playingId && play.playingId !== id) {
+      if (play.queue.indexOf(id) < 0) play.queue.push(id);
+      return;
+    }
+    startPlaybackNow(id, u);
   }
 
   function close() {
@@ -434,6 +512,7 @@ function createPlaybackEngine(rt) {
     bargeIn: bargeIn,
     pauseActive: pauseActive,
     resumePaused: resumePaused,
+    setUtteranceText: setUtteranceText,
     playChunk: playChunk,
     close: close,
   };

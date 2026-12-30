@@ -134,6 +134,40 @@ test('glow mode and brightness helpers support all four modes and clamp range', 
   assert.match(dockCss, /\.dvl-glow-group \.dvl-speed-track\s*\{[^}]*flex:\s*none[^}]*height:\s*6px/);
 });
 
+test('glow grid centers dot row in gap between dock and composer and stops rAF when off', () => {
+  const { computeGapMidY, computeGridOffset, createGlowController } = require('../packages/client/src/effects/glow.js');
+  const mid = computeGapMidY({ bottom: 682, height: 100 }, { top: 694, height: 120 });
+  assert.equal(mid, 688);
+  const oy = computeGridOffset(mid, 10);
+  assert.equal(oy, 3);
+  // Every row center k*10 + oy + 5 hits 688 exactly
+  assert.equal((mid - (oy + 5)) % 10, 0);
+  assert.equal(computeGapMidY({ bottom: 700, height: 100 }, { top: 690, height: 120 }), null);
+
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancel = globalThis.cancelAnimationFrame;
+  const scheduled = [];
+  globalThis.requestAnimationFrame = (cb) => { scheduled.push(cb); return scheduled.length; };
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    const store = createStore();
+    store.set({ liveActive: true, phase: 'listening', glowStyle: 'off', glowBrightness: 0.6 });
+    const glow = createGlowController({
+      store,
+      mic: { state: {} },
+      playback: { state: {}, speakSync: { active: false } },
+      ctx: { timeout() {} },
+    });
+    glow.ensureWaveformLoop();
+    assert.equal(scheduled.length, 1);
+    scheduled.shift()(16);
+    assert.equal(scheduled.length, 0, 'loop must stop immediately when glow is off and not speaking');
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancel;
+  }
+});
+
 test('dock stylesheet keeps neutral switch bar and red error bar strictly separated', () => {
   const dockCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/dock.css'), 'utf8');
   const switchRule = dockCss.match(/\.dvl-switch-bar\{[^}]*\}/);
@@ -468,6 +502,136 @@ test('VAD settings expose off option to disable local VAD and client barge-in', 
   assert.ok(vadSelect.children.some((o) => o && o.props && o.props.value === 'off'));
   assert.match(micSrc, /stNow\.vadEngine !== 'off'/);
   assert.match(whisperPy, /choices=\("off", "energy", "silero"\)/);
+});
+
+test('barge-in sensitivity slider defaults to 85%, hides when VAD is off, and scales threshold', () => {
+  const { normalizeVadSensitivity, computeBargeInThreshold } = require('../packages/shared/catalog.js');
+  const { renderSttSettingsSection } = require('../packages/client/src/ui/SttSettingsSection.js');
+  assert.equal(normalizeVadSensitivity(undefined), 0.85);
+  assert.equal(normalizeVadSensitivity(-0.2), 0);
+  assert.equal(normalizeVadSensitivity(1.4), 1);
+  assert.ok(computeBargeInThreshold(0.4, false, 0.85) < computeBargeInThreshold(0.4, false, 0.5));
+  assert.ok(computeBargeInThreshold(0.4, false, 0.5) < computeBargeInThreshold(0.4, false, 0));
+  assert.ok(computeBargeInThreshold(0.4, false, 0.85) < 0.045, 'default threshold should be easy to interrupt with normal voice');
+
+  const el = (type, props, ...children) => ({ type, props: props || {}, children });
+  function findNodes(node, pred, out = []) {
+    if (!node || typeof node !== 'object') return out;
+    if (pred(node)) out.push(node);
+    for (const c of (node.children || [])) findNodes(c, pred, out);
+    return out;
+  }
+  const rt = { store: createStore(), catalog: { switchVoiceConfig: () => {}, loadSttStatus: () => {} }, ctx: { timeout: () => () => {} } };
+  const onTree = renderSttSettingsSection(el, rt, Object.assign({}, rt.store.get(), { vadEngine: 'energy', vadSensitivity: 0.85, utterancePauseMs: 1800 }));
+  const rangeOn = findNodes(onTree, (n) => n.type === 'input' && n.props && n.props.type === 'range' && /Чувствительность/.test(n.props['aria-label'] || ''));
+  assert.equal(rangeOn.length, 1);
+  assert.equal(rangeOn[0].props.value, 85);
+  const pauseOn = findNodes(onTree, (n) => n.type === 'input' && n.props && n.props.type === 'range' && /Пауза/.test(n.props['aria-label'] || ''));
+  assert.equal(pauseOn.length, 1);
+  assert.equal(pauseOn[0].props.value, 1800);
+
+  const offTree = renderSttSettingsSection(el, rt, Object.assign({}, rt.store.get(), { vadEngine: 'off', vadSensitivity: 0.85, utterancePauseMs: 1800 }));
+  const rangeOff = findNodes(offTree, (n) => n.type === 'input' && n.props && n.props.type === 'range' && /Чувствительность/.test(n.props['aria-label'] || ''));
+  assert.equal(rangeOff.length, 0);
+
+  const glowCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/glow.css'), 'utf8');
+  assert.doesNotMatch(glowCss, /filter:\s*blur\(/i, 'glow must not use full-screen CSS blur filters');
+  assert.match(glowCss, /translate3d\(/, 'glow beams must move via GPU-composited translate3d');
+});
+
+test('playback serializes overlapping utterances, deduplicates repeated text, and keeps spoken text until user speaks', () => {
+  const { createPlaybackEngine } = require('../packages/client/src/audio/playback.js');
+  const { createCallSession } = require('../packages/client/src/call/session.js');
+  const origAudio = globalThis.Audio;
+  const origBlob = globalThis.Blob;
+  const origUrl = globalThis.URL;
+  const startedUrls = [];
+  const audios = [];
+  globalThis.Audio = function FakeAudio(url) {
+    this.url = url;
+    this.paused = false;
+    this.muted = false;
+    this.volume = 1;
+    this.playbackRate = 1;
+    this.play = () => { startedUrls.push(url); return Promise.resolve(); };
+    this.pause = () => { this.paused = true; };
+    audios.push(this);
+  };
+  globalThis.Blob = function FakeBlob(parts, opts) { this.parts = parts; this.type = opts && opts.type; };
+  function FakeUrl() {}
+  FakeUrl.createObjectURL = () => 'blob:fake-' + (audios.length + 1);
+  FakeUrl.revokeObjectURL = () => {};
+  globalThis.URL = FakeUrl;
+  try {
+    const store = createStore();
+    store.set({ liveActive: true, phase: 'listening', userMuted: false });
+    const rt = {
+      store,
+      mic: { state: { suppress: false, previewMute: false, ttsStartedAt: 0, vadVoiceMs: 0, vadPreRoll: [] }, clearBargePauseTimer() {}, startMic: () => Promise.resolve(true) },
+      glow: { ensureWaveformLoop() {} },
+      ws: { sendJson() {} },
+      ctx: { interval: () => () => {}, timeout: () => () => {} },
+      calls: { cacheCallSummary() {} },
+    };
+    const pb = createPlaybackEngine(rt);
+    rt.playback = pb;
+    const session = createCallSession(rt);
+    rt.session = session;
+
+    const wavB64 = Buffer.from('RIFFtest').toString('base64');
+    // q1 starts playing
+    pb.setUtteranceText('q1', 'Первый ответ');
+    pb.playChunk('q1', wavB64, true, 'audio/wav', false);
+    assert.equal(startedUrls.length, 1);
+    assert.equal(store.get().speakingText, 'Первый ответ');
+
+    // Duplicate text q1-dup within 3.5s is suppressed (no second Audio created)
+    pb.setUtteranceText('q1-dup', 'Первый ответ');
+    pb.playChunk('q1-dup', wavB64, true, 'audio/wav', false);
+    assert.equal(startedUrls.length, 1, 'duplicate utterance must not overlap');
+
+    // Distinct q2 queues behind q1 instead of playing simultaneously
+    pb.setUtteranceText('q2', 'Второй ответ');
+    pb.playChunk('q2', wavB64, true, 'audio/wav', false);
+    assert.equal(startedUrls.length, 1, 'q2 must wait for q1 to finish');
+
+    // q1 ends -> q2 starts automatically
+    audios[0].onended();
+    assert.equal(startedUrls.length, 2, 'q2 starts after q1 ends');
+    assert.equal(store.get().speakingText, 'Второй ответ');
+
+    // q2 ends -> text stays visible while listening
+    audios[1].onended();
+    assert.equal(store.get().phase, 'listening');
+    assert.equal(store.get().speakingText, 'Второй ответ', 'text must remain visible after model stops speaking');
+
+    // User starts speaking -> text clears immediately and stays in 'listening' while buffering commits
+    session.handleServer({ type: 'stt.partial', text: 'Привет' });
+    assert.equal(store.get().speakingText, '', 'text clears as soon as user speaks');
+    assert.equal(store.get().partial, 'Привет');
+    session.handleServer({ type: 'stt.committed', text: 'Привет,' });
+    assert.equal(store.get().phase, 'listening', 'must NOT show thinking before host flushes full turn');
+    assert.equal(store.get().partial, 'Привет,', 'buffered text remains visible while waiting for pause');
+    session.handleServer({ type: 'stt.partial', text: 'как дела?' });
+    assert.equal(store.get().partial, 'Привет, как дела?', 'next clause appends to buffered text');
+    session.handleServer({ type: 'stt.committed', text: 'как дела?' });
+    assert.equal(store.get().partial, 'Привет, как дела?');
+    assert.equal(store.get().phase, 'listening');
+    session.handleServer({ type: 'turn.sending', text: 'Привет, как дела?' });
+    assert.equal(store.get().phase, 'thinking', 'thinking starts only when host emits turn.sending');
+    assert.equal(store.get().lastCommitted, 'Привет, как дела?');
+    assert.equal(store.get().partial, '');
+    // Continuing speech during thinking receives turn.merged and keeps full sentence visible with no flicker
+    session.handleServer({ type: 'turn.merged', text: 'Привет, как дела?' });
+    assert.equal(store.get().phase, 'listening');
+    assert.equal(store.get().partial, 'Привет, как дела?');
+    session.handleServer({ type: 'stt.partial', text: 'Ещё вопрос.' });
+    assert.equal(store.get().partial, 'Привет, как дела? Ещё вопрос.');
+  } finally {
+    globalThis.Audio = origAudio;
+    globalThis.Blob = origBlob;
+    globalThis.URL = origUrl;
+  }
 });
 
 test('refreshState avoids redundant re-renders and skips voice.config.get when hotkey is included', async () => {

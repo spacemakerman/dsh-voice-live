@@ -1,6 +1,6 @@
 'use strict';
 
-var { normalizeSpeechRate, pickVoicePreviewPhrase } = require('../../../shared/catalog.js');
+var { normalizeSpeechRate, normalizeVadSensitivity, normalizeUtterancePauseMs, pickVoicePreviewPhrase } = require('../../../shared/catalog.js');
 var { isNonSpeechText, classifyNonSpeech } = require('../../../shared/text-utils.js');
 var { rpc } = require('../transport/rpc.js');
 var { STT_RECONNECT_NOTICE, isTransientSttResetMessage, formatVoiceError } = require('../utils/format.js');
@@ -13,6 +13,7 @@ function createCallSession(rt) {
   var idleNotice = '';
   var pendingGoodbyeEnd = false;
   var pendingGoodbyeTimer = null;
+  var bufferedUserText = '';
   var lastPreviewIdx = -1;
   var uiWorkspaceApi = null;
 
@@ -101,14 +102,14 @@ function createCallSession(rt) {
     rt.mic.state.vadPreRoll.length = 0;
     if (st.liveActive && st.pendingTurn) {
       rt.mic.stopMic();
-      rt.store.markLocal({ phase: 'ready', speakingText: '', speakProgress: 0, partial: '' });
+      rt.store.markLocal({ phase: 'ready', speakProgress: 0, partial: '' });
     } else if (st.liveActive && (!st.userMuted || restoreAfterPreview)) {
-      var patch = { phase: 'listening', speakingText: '', speakProgress: 0 };
+      var patch = { phase: 'listening', speakProgress: 0 };
       if (restoreAfterPreview) patch.userMuted = false;
       rt.store.markLocal(patch);
       if (ensureStt || restoreAfterPreview || !rt.mic.state.stream) ensureSttListening();
     } else if (st.liveActive && st.userMuted) {
-      rt.store.markLocal({ phase: 'ready', speakingText: '', speakProgress: 0 });
+      rt.store.markLocal({ phase: 'ready', speakProgress: 0 });
     } else {
       rt.store.markLocal({ phase: st.helperReady ? 'ready' : 'disconnected', speakingText: '', speakProgress: 0 });
     }
@@ -195,6 +196,12 @@ function createCallSession(rt) {
       if (!withinLocalGuard && typeof st.bargeInEnabled === 'boolean') {
         patch.bargeInEnabled = st.bargeInEnabled;
       }
+      if (!withinLocalGuard && typeof st.vadSensitivity === 'number' && isFinite(st.vadSensitivity)) {
+        patch.vadSensitivity = normalizeVadSensitivity(st.vadSensitivity);
+      }
+      if (!withinLocalGuard && typeof st.utterancePauseMs === 'number' && isFinite(st.utterancePauseMs)) {
+        patch.utterancePauseMs = normalizeUtterancePauseMs(st.utterancePauseMs);
+      }
       if (!withinLocalGuard && (st.vadEngine === 'silero' || st.vadEngine === 'energy' || st.vadEngine === 'off')) {
         patch.vadEngine = st.vadEngine;
       }
@@ -218,6 +225,7 @@ function createCallSession(rt) {
           patch.phase = 'speaking';
         } else if (cur.liveActive) {
           if (st.phase === 'thinking' || st.phase === 'speaking' || st.phase === 'listening') {
+            if (st.phase === 'thinking' || st.phase === 'speaking') bufferedUserText = '';
             patch.phase = cur.userMuted && st.phase === 'listening' ? 'ready' : st.phase;
           } else if (st.phase === 'ready' && cur.phase === 'thinking' && !st.agentProgress && !st.chatProgress) {
             patch.phase = cur.userMuted ? 'ready' : 'listening';
@@ -277,6 +285,7 @@ function createCallSession(rt) {
 
   function endLiveLocal() {
     clearPendingGoodbyeEnd();
+    bufferedUserText = '';
     rt.bumpLiveGen();
     rt.ws.resetReconnectFlags();
     stopCallTimer();
@@ -639,19 +648,22 @@ function createCallSession(rt) {
         } else if (rt.store.get().phase === 'speaking' && hasRealPartial) {
           rt.playback.bargeIn();
         }
-        rt.store.set({
-          partial: partialStr,
+        var displayPartial = bufferedUserText
+          ? (partialStr.trim() ? (bufferedUserText + ' ' + partialStr.trim()) : bufferedUserText)
+          : partialStr;
+        rt.store.set(Object.assign({
+          partial: displayPartial,
           errorText: '',
           switchStatus: rt.store.get().switchStatus === STT_RECONNECT_NOTICE ? '' : rt.store.get().switchStatus,
-        });
+        }, hasRealPartial ? { speakingText: '', speakProgress: 0 } : {}));
         break;
       }
       case 'stt.committed': {
-        var commitStr = typeof msg.text === 'string' ? msg.text : '';
-        if (commitStr.trim() && classifyNonSpeech(commitStr) === null) markActivity();
+        var commitStr = typeof msg.text === 'string' ? msg.text.trim() : '';
+        if (commitStr && classifyNonSpeech(commitStr) === null) markActivity();
         if (rt.mic.state.bargePaused && isNonSpeechText(commitStr)) {
           rt.mic.resumePlaybackAfterBargeNoise();
-          rt.store.set({ partial: '' });
+          rt.store.set({ partial: bufferedUserText });
           break;
         }
         if (rt.mic.state.bargePaused) {
@@ -659,15 +671,63 @@ function createCallSession(rt) {
           rt.playback.bargeIn();
         }
         if (isNonSpeechText(commitStr)) {
-          rt.store.set({ partial: '' });
+          rt.store.set({ partial: bufferedUserText });
           break;
         }
+        if (rt.store.get().liveActive) {
+          bufferedUserText = bufferedUserText ? (bufferedUserText + ' ' + commitStr) : commitStr;
+          rt.store.markLocal({
+            lastCommitted: bufferedUserText,
+            partial: bufferedUserText,
+            speakingText: '',
+            speakProgress: 0,
+            errorText: '',
+            switchStatus: rt.store.get().switchStatus === STT_RECONNECT_NOTICE ? '' : rt.store.get().switchStatus,
+            chatProgress: null,
+            phase: rt.store.get().userMuted ? 'ready' : 'listening',
+          });
+        } else {
+          bufferedUserText = '';
+          rt.store.markLocal({
+            lastCommitted: commitStr,
+            partial: '',
+            speakingText: '',
+            speakProgress: 0,
+            errorText: '',
+            switchStatus: rt.store.get().switchStatus === STT_RECONNECT_NOTICE ? '' : rt.store.get().switchStatus,
+            chatProgress: null,
+            phase: 'ready',
+          });
+        }
+        break;
+      }
+      case 'turn.merged': {
+        var mergedText = typeof msg.text === 'string' ? msg.text.trim() : '';
+        if (mergedText) {
+          bufferedUserText = mergedText;
+          rt.store.markLocal({
+            lastCommitted: mergedText,
+            partial: mergedText,
+            speakingText: '',
+            speakProgress: 0,
+            errorText: '',
+            chatProgress: null,
+            phase: rt.store.get().userMuted ? 'ready' : 'listening',
+          });
+        }
+        break;
+      }
+      case 'turn.sending': {
+        var sentText = (typeof msg.text === 'string' && msg.text.trim()) ? msg.text.trim() : bufferedUserText;
+        bufferedUserText = '';
         rt.store.markLocal({
-          lastCommitted: commitStr,
+          lastCommitted: sentText,
           partial: '',
+          speakingText: '',
+          speakProgress: 0,
           errorText: '',
           switchStatus: rt.store.get().switchStatus === STT_RECONNECT_NOTICE ? '' : rt.store.get().switchStatus,
-          chatProgress: null,
+          chatProgress: { text: 'Формулирую ответ…', startedAt: Date.now() },
           phase: rt.store.get().liveActive ? 'thinking' : 'ready',
         });
         break;
@@ -748,18 +808,26 @@ function createCallSession(rt) {
         }
         break;
       case 'tts.start':
+        bufferedUserText = '';
         rt.mic.state.suppress = true;
         rt.mic.state.ttsStartedAt = Date.now();
         rt.mic.state.vadVoiceMs = 0;
         rt.mic.state.vadPreRoll.length = 0;
         rt.playback.speakSync.active = true;
         rt.playback.speakSync.text = typeof msg.text === 'string' ? msg.text : '';
+        if (typeof msg.id === 'string' && typeof rt.playback.setUtteranceText === 'function') {
+          rt.playback.setUtteranceText(msg.id, rt.playback.speakSync.text);
+        }
         rt.playback.speakSync.ctxStart = 0;
         rt.playback.speakSync.duration = 0;
         rt.store.markLocal({
           phase: 'speaking',
-          speakingText: rt.playback.speakSync.text || rt.store.get().speakingText,
-          speakProgress: 0,
+          speakingText: (rt.playback.state.playingId && rt.playback.state.playingId !== msg.id)
+            ? rt.store.get().speakingText
+            : (rt.playback.speakSync.text || rt.store.get().speakingText),
+          speakProgress: (rt.playback.state.playingId && rt.playback.state.playingId !== msg.id)
+            ? rt.store.get().speakProgress
+            : 0,
           errorText: '',
         });
         break;

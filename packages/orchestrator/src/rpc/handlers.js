@@ -1,6 +1,7 @@
 'use strict';
 
 var { TIMING, VOICE_DEFAULTS } = require('../../../shared/defaults.js');
+var { normalizeVadSensitivity, normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
 var { hasOwn, isNonEmptyString, clampInt } = require('../../../shared/text-utils.js');
 var { readVoice, savePersistedVoiceSettings } = require('../config/settings.js');
 var { detectProviders } = require('../config/credentials.js');
@@ -15,7 +16,7 @@ var {
 var { fetchCartesiaVoices } = require('../catalog/cartesia-voices.js');
 var { detectLocalSttStatus } = require('../stt/local-status.js');
 var { mintToken } = require('../transport/ws-upgrade.js');
-var { closeConn, stopHelper, applyPowerState } = require('../transport/helper-process.js');
+var { closeConn, stopHelper, applyPowerState, cancelPendingUtterance, extendPendingUtterance } = require('../transport/helper-process.js');
 
 function snapshotState(state) {
   var v = state.voice || readVoice(state);
@@ -52,6 +53,8 @@ function snapshotState(state) {
     },
     speakerMuted: v.speakerMuted === true,
     bargeInEnabled: v.bargeInEnabled !== false,
+    vadSensitivity: normalizeVadSensitivity(v.vadSensitivity),
+    utterancePauseMs: normalizeUtterancePauseMs(v.utterancePauseMs),
     vadEngine: v.vadEngine === 'silero' ? 'silero' : (v.vadEngine === 'off' ? 'off' : 'energy'),
     lastCallSummary: state.lastCallSummary || null,
     speechRate: (typeof v.speechRate === 'number' && isFinite(v.speechRate)) ? Math.max(0.5, Math.min(2.5, v.speechRate)) : 1,
@@ -112,6 +115,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.liveMode = false;
       state.listening = false;
       state.lastPartial = '';
+      cancelPendingUtterance(state);
       if (state.idleWatchdog) state.idleWatchdog.stop();
       if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
       state.tunnel.sendJson({ type: 'listen.stop' });
@@ -121,18 +125,23 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
     'voice.listen.pause': function () {
       state.listening = false;
       state.lastPartial = '';
+      cancelPendingUtterance(state);
       if (!state.conn || state.conn.closed) return { ok: true };
       state.tunnel.sendJson({ type: 'listen.stop' });
       state.fsm.transition('ready', 'rpc-listen-pause');
       return { ok: true };
     },
-    'voice.activity.touch': function () {
+    'voice.activity.touch': function (args) {
       if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (state.liveMode && args && args.speaking === true) {
+        extendPendingUtterance(state, ctx, log);
+      }
       return { ok: true };
     },
     'voice.call.stop': function (args) {
       var reason = (args && args.reason === 'idle') ? 'idle' : 'stop';
       if (state.idleWatchdog) state.idleWatchdog.stop();
+      cancelPendingUtterance(state);
       if (state.voiceChat) state.voiceChat.cancel('call-stop');
       if (state.pendingTurns && typeof state.pendingTurns.clear === 'function') state.pendingTurns.clear('call-stop');
       state.pendingGoodbye = false;

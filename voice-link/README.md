@@ -13,6 +13,7 @@ Dependency-free Node.js >= 22 subprocess that owns outbound WebSocket/REST and l
 | `audio/wav.js` | PCM16 → RIFF/WAV framing, inline audio extraction, sentence chunker |
 | `providers/stt/gemini-live.js` | Gemini Live WebSocket transcription (`gemini-transcribe-live-1`) |
 | `providers/stt/faster-whisper.js` | Local Faster-Whisper session wrapper + `whisper_stt.py` worker |
+| `providers/stt/tinyasr.js` | Local [`tinyasr`](https://github.com/dkaraush/tinyasr/tree/main) INT4 Zipformer WASM session wrapper + `tinyasr-worker.js` (`worker_threads`, no Python/Rust) |
 | `providers/stt/auto-failover.js` | Gemini Live → Faster-Whisper automatic failover wrapper |
 | `providers/tts/registry.js` | TTS provider dispatcher & fallback chain (`Cartesia → Gemini → Edge TTS → Silero`) |
 | `providers/tts/gemini-rest.js` | Gemini REST TTS (`gemini-3.8-flash-lite-tts` default) |
