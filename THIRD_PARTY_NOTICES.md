@@ -40,6 +40,7 @@ This repository has **zero runtime dependencies** and does **not** bundle any Py
 | Package / Model | Upstream | License | Important Notes |
 | :--- | :--- | :--- | :--- |
 | `faster-whisper` + Whisper weights | `SYSTRAN/faster-whisper` | MIT | Local STT failover; weights downloaded separately on first use |
+| `tinyasr` (WASM + INT4 models) | `dkaraush/tinyasr` | Apache-2.0 (models trained mainly on YODAS v3 CC BY 3.0; bundled VAD is Silero VAD MIT) | Optional local WASM STT; `.wasm` and `.tzf.gz`/`.onnx.gz` placed separately in `~/.dsh/tinyasr/` |
 | `edge-tts` | `rany2/edge-tts` | LGPL-3.0-only AND MIT | Uses an **unofficial** Microsoft Edge Read Aloud endpoint (not official Azure Speech API) |
 | `silero-models` (`v4_ru`, `v5_ru`) | `snakers4/silero-models` | **CC BY-NC 4.0** (most standard models; check upstream for MIT exceptions) | **Non-commercial license** for standard `v4_ru`/`v5_ru` models; loaded via `torch.package` (`load_pickle`) |
 | `silero-vad` | `snakers4/silero-vad` | MIT | Optional local ONNX voice activity detector |

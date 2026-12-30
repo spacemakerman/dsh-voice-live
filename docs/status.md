@@ -1,12 +1,15 @@
 # Project Status
 
 **Plugin:** `dsh-voice-live` (`1.0.0-alpha.1`, unreleased)
-**Runtime:** Node.js >= 22, zero runtime dependencies, verified on DSH Desktop 0.3.0-rc.5.
+**Runtime:** Node.js >= 22, zero runtime dependencies, verified on DSH Desktop 0.4.0-rc.1 (`std:timer`).
 
 ## Working
 
 - Fast `VoiceChat` live conversational lane + delegation to bound agent thread with unified persona.
-- Gemini Live STT + automatic failover to local Faster-Whisper (`auto`, `large-v3`/`small`/`base`/`tiny`) with optional local Silero VAD (`silero-vad` + `onnxruntime`).
+- Host-side `IdleWatchdog` (10 min warning + 2 min auto-disconnect = 12 min total, even when muted or if all models fail, posting a `voice-call` card in chat).
+- Expanded Russian/English goodbye recognition (`isGoodbyePhrase` + `action: "goodbye"`), waiting for active farewell audio playback to finish before tearing down the call.
+- Gemini Live STT + automatic failover to local Faster-Whisper (`auto`, `large-v3`/`small`/`base`/`tiny`) with optional local Silero VAD (`silero-vad` + `onnxruntime`) and hardened hallucination filtering.
+- Local **`tinyasr:en-ru-uk`** STT option (`dkaraush/tinyasr` INT4 Zipformer WASM in Node `worker_threads`, ~34 MiB with built-in Silero VAD + end-of-turn detection; no Python/Rust required; 1 language per session). Verified live on DSH Desktop.
 - Multi-provider TTS with automatic fallback (**`Cartesia → Gemini → Edge TTS → Silero`**): Gemini REST TTS (`gemini-3.8-flash-lite-tts` default, default voice `Aoede`), Cartesia Sonic (`sonic-3.6` default, paginated catalog + filters), optional free Edge TTS via warm Python daemon (unofficial Microsoft endpoint), and optional local offline Russian Silero TTS (`silero:v4_ru`, official `models.silero.ai` only, CC BY-NC 4.0).
 - Source-aware speech arbitration (`SpeakQueue` + `VoiceChat` + `ThreadManager`): task completions wait cleanly behind active dialog, never overwrite in-flight speech, deduplicate identical summaries, and add a brief transition lead-in (see [ADR 0004](./adr/0004-speech-arbitration-chat-vs-task.md)).
 - Atomic settings persistence (`~/.dsh/voice-live-settings.json`, silent fallback read from legacy `~/.dsh/voice-mode-settings.json`).
@@ -19,3 +22,4 @@
 - Cartesia `<select>` renders all ~1037 voices without search/virtualization.
 - Optional UX polish: mark `Edge TTS` as `(не установлен)` in the model selector when `edge_tts` is absent from Python.
 - Live DSH Desktop check needed for Edge TTS fallback and speech arbitration after restart.
+- Ambient glow (`aurora`/`hybrid`) uses full-viewport CSS `filter: blur(64px)` + 60 FPS radial-gradient updates and canvas dot grid, which can raise Electron GPU 3D usage (~14–15%) during active calls; candidate optimization: switch to GPU-composited `transform`/`opacity` without full-screen blur and throttle canvas redraws.

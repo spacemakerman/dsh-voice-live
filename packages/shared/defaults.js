@@ -51,6 +51,10 @@ var WHISPER_MODEL_SIZES = Object.freeze({
   tiny: '~75 МБ',
 });
 
+var TINYASR_MODEL_SIZES = Object.freeze({
+  'en-ru-uk': '~34 МБ',
+});
+
 var VOICE_DEFAULTS = Object.freeze({
   enabled: true,
   mode: 'ptt',
@@ -80,7 +84,7 @@ var VOICE_TYPES = Object.freeze({
   ttsGenderFilter: { type: 'string', description: 'Voice picker gender filter and grammatical gender: all, female or male' },
   speakerMuted: { type: 'boolean', description: 'Mute TTS speaker playback in client dock' },
   speechRate: { type: 'number', description: 'TTS playback speed multiplier (0.5..2.5, default 1)' },
-  sttModel: { type: 'string', description: 'STT model: gemini-transcribe-live-1, auto, or faster-whisper:<size>' },
+  sttModel: { type: 'string', description: 'STT model: gemini-transcribe-live-1, auto, faster-whisper:<size>, or tinyasr:<model>' },
   sttLanguage: { type: 'string', description: 'Optional STT language hint' },
   vadSensitivity: { type: 'number', description: 'Voice activity detection sensitivity 0..1' },
   vadEngine: { type: 'string', description: 'VAD engine for local STT and client barge-in: off, energy or silero' },
@@ -108,6 +112,7 @@ var ENV_KEYS = Object.freeze({
   TTS_FALLBACK: 'DSH_VOICE_LIVE_TTS_FALLBACK',
   WHISPER_MODEL: 'DSH_WHISPER_MODEL',
   WHISPER_PYTHON: 'DSH_WHISPER_PYTHON',
+  TINYASR_DIR: 'DSH_TINYASR_DIR',
   VAD_ENGINE: 'DSH_VOICE_LIVE_VAD_ENGINE',
 });
 
@@ -123,6 +128,7 @@ module.exports = {
   SPEECH_RATES: SPEECH_RATES,
   TIMING: TIMING,
   WHISPER_MODEL_SIZES: WHISPER_MODEL_SIZES,
+  TINYASR_MODEL_SIZES: TINYASR_MODEL_SIZES,
   VOICE_DEFAULTS: VOICE_DEFAULTS,
   VOICE_TYPES: VOICE_TYPES,
   ENV_KEYS: ENV_KEYS,

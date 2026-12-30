@@ -9,6 +9,7 @@ var DEFAULT_EDGE_VOICE = 'ru-RU-SvetlanaNeural';
 var DEFAULT_SILERO_TTS_MODEL = 'silero:v4_ru';
 var DEFAULT_SILERO_VOICE = 'xenia';
 var DEFAULT_WHISPER_MODEL = 'large-v3';
+var DEFAULT_TINYASR_MODEL = 'en-ru-uk';
 var CARTESIA_VOICES_VERSION = '2026-08-14';
 var CARTESIA_TTS_VERSION = '2024-06-10';
 var DEFAULT_SAMPLE_RATE = 24000;
@@ -224,6 +225,19 @@ function parseWhisperModel(modelId, fallback) {
   return s && s.toLowerCase() !== 'auto' ? s : fb;
 }
 
+function isTinyAsrModel(modelId) {
+  return typeof modelId === 'string' && modelId.trim().toLowerCase().indexOf('tinyasr:') === 0;
+}
+
+function parseTinyAsrModel(modelId, fallback) {
+  var fb = fallback || DEFAULT_TINYASR_MODEL;
+  var s = String(modelId || '').trim();
+  if (s.toLowerCase().indexOf('tinyasr:') === 0) {
+    return s.slice('tinyasr:'.length).trim() || fb;
+  }
+  return s && s.toLowerCase() !== 'auto' ? s : fb;
+}
+
 module.exports = {
   DEFAULT_GEMINI_TTS_MODEL: DEFAULT_GEMINI_TTS_MODEL,
   DEFAULT_GEMINI_STT_MODEL: DEFAULT_GEMINI_STT_MODEL,
@@ -234,6 +248,7 @@ module.exports = {
   DEFAULT_SILERO_TTS_MODEL: DEFAULT_SILERO_TTS_MODEL,
   DEFAULT_SILERO_VOICE: DEFAULT_SILERO_VOICE,
   DEFAULT_WHISPER_MODEL: DEFAULT_WHISPER_MODEL,
+  DEFAULT_TINYASR_MODEL: DEFAULT_TINYASR_MODEL,
   CARTESIA_VOICES_VERSION: CARTESIA_VOICES_VERSION,
   CARTESIA_TTS_VERSION: CARTESIA_TTS_VERSION,
   DEFAULT_SAMPLE_RATE: DEFAULT_SAMPLE_RATE,
@@ -261,4 +276,6 @@ module.exports = {
   normalizeTtsModel: normalizeTtsModel,
   normalizeSpeechRate: normalizeSpeechRate,
   parseWhisperModel: parseWhisperModel,
+  isTinyAsrModel: isTinyAsrModel,
+  parseTinyAsrModel: parseTinyAsrModel,
 };

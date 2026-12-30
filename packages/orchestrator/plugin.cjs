@@ -3560,7 +3560,7 @@ var fs = require('node:fs');
 var os = require('node:os');
 var path = require('node:path');
 var cp = require('node:child_process');
-var { TIMING, WHISPER_MODEL_SIZES, ENV_KEYS } = require('../../../shared/defaults.js');
+var { TIMING, WHISPER_MODEL_SIZES, TINYASR_MODEL_SIZES, ENV_KEYS } = require('../../../shared/defaults.js');
 
 function findWhisperModelInCache(modelName) {
   try {
@@ -3595,6 +3595,58 @@ function findSileroModelInCache(modelId) {
   } catch (_) {
     return false;
   }
+}
+
+function findTinyAsrStatus(dirOverride) {
+  var dir = '';
+  try {
+    if (dirOverride && String(dirOverride).trim()) dir = String(dirOverride).trim();
+    else if (typeof process !== 'undefined' && process.env && process.env[ENV_KEYS.TINYASR_DIR]) {
+      dir = String(process.env[ENV_KEYS.TINYASR_DIR]).trim();
+    } else {
+      dir = path.join(os.homedir(), '.dsh', 'tinyasr');
+    }
+  } catch (_) { /* ignore */ }
+  var wasmVariant = '';
+  var vadInstalled = false;
+  var models = {};
+  var modelNames = Object.keys(TINYASR_MODEL_SIZES);
+  if (dir) {
+    try {
+      var relaxedPath = path.join(dir, 'tinyasr-relaxed.wasm');
+      var plainPath = path.join(dir, 'tinyasr.wasm');
+      if (fs.existsSync(relaxedPath)) {
+        if (typeof WebAssembly === 'object' && typeof WebAssembly.validate === 'function') {
+          if (WebAssembly.validate(fs.readFileSync(relaxedPath))) wasmVariant = 'relaxed';
+        } else {
+          wasmVariant = 'relaxed';
+        }
+      }
+      if (!wasmVariant && fs.existsSync(plainPath)) wasmVariant = 'plain';
+      vadInstalled = fs.existsSync(path.join(dir, 'silero_vad.onnx')) || fs.existsSync(path.join(dir, 'silero_vad.onnx.gz'));
+    } catch (_) { /* ignore */ }
+  }
+  var baseReady = !!(wasmVariant && vadInstalled);
+  for (var i = 0; i < modelNames.length; i++) {
+    var mName = modelNames[i];
+    var mFileOk = false;
+    if (dir) {
+      try {
+        mFileOk = fs.existsSync(path.join(dir, mName + '.tzf')) || fs.existsSync(path.join(dir, mName + '.tzf.gz'));
+      } catch (_) { /* ignore */ }
+    }
+    models[mName] = {
+      installed: baseReady && mFileOk,
+      approxSize: TINYASR_MODEL_SIZES[mName],
+    };
+  }
+  return {
+    installed: baseReady,
+    dir: dir,
+    wasmVariant: wasmVariant,
+    vadInstalled: vadInstalled,
+    models: models,
+  };
 }
 
 function candidatePythonExecutables() {
@@ -3657,6 +3709,7 @@ function detectLocalSttStatus(state, refresh, deps) {
     sileroVadInstalled: false,
     cudaAvailable: false,
     models: models,
+    tinyasr: findTinyAsrStatus(deps && deps.tinyAsrDir),
     installCommand: 'pip install faster-whisper',
     edgeInstallCommand: 'pip install "edge-tts>=7.3.0"',
     sileroInstallCommand: 'pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf',
@@ -3715,6 +3768,7 @@ function detectLocalSttStatus(state, refresh, deps) {
 module.exports = {
   findWhisperModelInCache: findWhisperModelInCache,
   findSileroModelInCache: findSileroModelInCache,
+  findTinyAsrStatus: findTinyAsrStatus,
   candidatePythonExecutables: candidatePythonExecutables,
   detectLocalSttStatus: detectLocalSttStatus,
 };
@@ -4408,9 +4462,10 @@ function peekWsFrame(state, ctx, payload, logger) {
   }
   if (type === 'stt.backend') {
     state.sttBackend = {
-      active: obj.backend === 'whisper' ? 'whisper' : 'gemini',
+      active: (obj.backend === 'whisper' || obj.backend === 'tinyasr') ? obj.backend : 'gemini',
       model: typeof obj.model === 'string' ? obj.model : '',
       fallback: obj.fallback === true,
+      language: typeof obj.language === 'string' ? obj.language : '',
     };
     return;
   }
@@ -4552,6 +4607,9 @@ function startHelper(state, ctx, pkgDir, logger) {
     }
     if (isNonEmptyString(state.voice.sttModel) && state.voice.sttModel !== VOICE_DEFAULTS.sttModel) {
       helperEnv[ENV_KEYS.STT_MODEL] = state.voice.sttModel;
+    }
+    if (typeof process !== 'undefined' && process.env && isNonEmptyString(process.env[ENV_KEYS.TINYASR_DIR])) {
+      helperEnv[ENV_KEYS.TINYASR_DIR] = process.env[ENV_KEYS.TINYASR_DIR];
     }
     if (isNonEmptyString(state.voice.vadEngine) && state.voice.vadEngine !== VOICE_DEFAULTS.vadEngine) {
       helperEnv[ENV_KEYS.VAD_ENGINE] = state.voice.vadEngine;
@@ -5344,6 +5402,7 @@ var DEFAULT_EDGE_VOICE = 'ru-RU-SvetlanaNeural';
 var DEFAULT_SILERO_TTS_MODEL = 'silero:v4_ru';
 var DEFAULT_SILERO_VOICE = 'xenia';
 var DEFAULT_WHISPER_MODEL = 'large-v3';
+var DEFAULT_TINYASR_MODEL = 'en-ru-uk';
 var CARTESIA_VOICES_VERSION = '2026-08-14';
 var CARTESIA_TTS_VERSION = '2024-06-10';
 var DEFAULT_SAMPLE_RATE = 24000;
@@ -5559,6 +5618,19 @@ function parseWhisperModel(modelId, fallback) {
   return s && s.toLowerCase() !== 'auto' ? s : fb;
 }
 
+function isTinyAsrModel(modelId) {
+  return typeof modelId === 'string' && modelId.trim().toLowerCase().indexOf('tinyasr:') === 0;
+}
+
+function parseTinyAsrModel(modelId, fallback) {
+  var fb = fallback || DEFAULT_TINYASR_MODEL;
+  var s = String(modelId || '').trim();
+  if (s.toLowerCase().indexOf('tinyasr:') === 0) {
+    return s.slice('tinyasr:'.length).trim() || fb;
+  }
+  return s && s.toLowerCase() !== 'auto' ? s : fb;
+}
+
 module.exports = {
   DEFAULT_GEMINI_TTS_MODEL: DEFAULT_GEMINI_TTS_MODEL,
   DEFAULT_GEMINI_STT_MODEL: DEFAULT_GEMINI_STT_MODEL,
@@ -5569,6 +5641,7 @@ module.exports = {
   DEFAULT_SILERO_TTS_MODEL: DEFAULT_SILERO_TTS_MODEL,
   DEFAULT_SILERO_VOICE: DEFAULT_SILERO_VOICE,
   DEFAULT_WHISPER_MODEL: DEFAULT_WHISPER_MODEL,
+  DEFAULT_TINYASR_MODEL: DEFAULT_TINYASR_MODEL,
   CARTESIA_VOICES_VERSION: CARTESIA_VOICES_VERSION,
   CARTESIA_TTS_VERSION: CARTESIA_TTS_VERSION,
   DEFAULT_SAMPLE_RATE: DEFAULT_SAMPLE_RATE,
@@ -5596,6 +5669,8 @@ module.exports = {
   normalizeTtsModel: normalizeTtsModel,
   normalizeSpeechRate: normalizeSpeechRate,
   parseWhisperModel: parseWhisperModel,
+  isTinyAsrModel: isTinyAsrModel,
+  parseTinyAsrModel: parseTinyAsrModel,
 };
     }
   },
@@ -5655,6 +5730,10 @@ var WHISPER_MODEL_SIZES = Object.freeze({
   tiny: '~75 МБ',
 });
 
+var TINYASR_MODEL_SIZES = Object.freeze({
+  'en-ru-uk': '~34 МБ',
+});
+
 var VOICE_DEFAULTS = Object.freeze({
   enabled: true,
   mode: 'ptt',
@@ -5684,7 +5763,7 @@ var VOICE_TYPES = Object.freeze({
   ttsGenderFilter: { type: 'string', description: 'Voice picker gender filter and grammatical gender: all, female or male' },
   speakerMuted: { type: 'boolean', description: 'Mute TTS speaker playback in client dock' },
   speechRate: { type: 'number', description: 'TTS playback speed multiplier (0.5..2.5, default 1)' },
-  sttModel: { type: 'string', description: 'STT model: gemini-transcribe-live-1, auto, or faster-whisper:<size>' },
+  sttModel: { type: 'string', description: 'STT model: gemini-transcribe-live-1, auto, faster-whisper:<size>, or tinyasr:<model>' },
   sttLanguage: { type: 'string', description: 'Optional STT language hint' },
   vadSensitivity: { type: 'number', description: 'Voice activity detection sensitivity 0..1' },
   vadEngine: { type: 'string', description: 'VAD engine for local STT and client barge-in: off, energy or silero' },
@@ -5712,6 +5791,7 @@ var ENV_KEYS = Object.freeze({
   TTS_FALLBACK: 'DSH_VOICE_LIVE_TTS_FALLBACK',
   WHISPER_MODEL: 'DSH_WHISPER_MODEL',
   WHISPER_PYTHON: 'DSH_WHISPER_PYTHON',
+  TINYASR_DIR: 'DSH_TINYASR_DIR',
   VAD_ENGINE: 'DSH_VOICE_LIVE_VAD_ENGINE',
 });
 
@@ -5727,6 +5807,7 @@ module.exports = {
   SPEECH_RATES: SPEECH_RATES,
   TIMING: TIMING,
   WHISPER_MODEL_SIZES: WHISPER_MODEL_SIZES,
+  TINYASR_MODEL_SIZES: TINYASR_MODEL_SIZES,
   VOICE_DEFAULTS: VOICE_DEFAULTS,
   VOICE_TYPES: VOICE_TYPES,
   ENV_KEYS: ENV_KEYS,

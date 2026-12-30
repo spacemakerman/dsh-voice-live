@@ -58,6 +58,7 @@ function defaultEnv(env) {
     ttsFallback: env[ENV_KEYS.TTS_FALLBACK] !== '0' && env[ENV_KEYS.TTS_FALLBACK] !== 'false',
     whisperModel: env[ENV_KEYS.WHISPER_MODEL] || undefined,
     whisperPython: env[ENV_KEYS.WHISPER_PYTHON] || undefined,
+    tinyAsrDir: env[ENV_KEYS.TINYASR_DIR] || undefined,
     vadEngine: env[ENV_KEYS.VAD_ENGINE] === 'silero' ? 'silero' : (env[ENV_KEYS.VAD_ENGINE] === 'off' ? 'off' : 'energy'),
   };
 }
@@ -132,6 +133,7 @@ async function run({
       ttsFallback: cfg.ttsFallback,
       whisperModel: cfg.whisperModel,
       whisperPython: cfg.whisperPython,
+      tinyAsrDir: cfg.tinyAsrDir,
       vadEngine: cfg.vadEngine,
     },
     connectStt,

@@ -77,6 +77,7 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Aoede', () =
     ttsFallback: true,
     whisperModel: undefined,
     whisperPython: undefined,
+    tinyAsrDir: undefined,
     vadEngine: 'energy',
   });
   assert.deepEqual(defaultEnv({
@@ -88,6 +89,7 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Aoede', () =
     GEMINI_TTS_LANGUAGE: 'en',
     DSH_WHISPER_MODEL: 'small',
     DSH_WHISPER_PYTHON: 'python',
+    DSH_TINYASR_DIR: 'C:/tinyasr',
     DSH_VOICE_LIVE_VAD_ENGINE: 'silero',
   }), {
     apiKey: 'k',
@@ -100,6 +102,7 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Aoede', () =
     ttsFallback: true,
     whisperModel: 'small',
     whisperPython: 'python',
+    tinyAsrDir: 'C:/tinyasr',
     vadEngine: 'silero',
   });
   assert.equal(defaultEnv({ DSH_VOICE_LIVE_VAD_ENGINE: 'off' }).vadEngine, 'off');
