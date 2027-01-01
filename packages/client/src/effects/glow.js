@@ -71,6 +71,7 @@ function createGlowController(rt) {
   var layoutDirty = true;
   var cachedPanelRect = null;
   var cachedCardRect = null;
+  var cachedAmbientNode = null;
   var cachedPanelNode = null;
   var cachedCardNode = null;
   var lastScreenDotsKey = '';
@@ -178,25 +179,6 @@ function createGlowController(rt) {
     globalThis.__dvlToggleGlowStyle = toggleGlowStyle;
   } catch (_) {}
 
-  function getGlowAnchor(w, h) {
-    var r1 = null;
-    var r2 = null;
-    try { if (refs.glowTarget && refs.glowTarget.getBoundingClientRect) r1 = refs.glowTarget.getBoundingClientRect(); } catch (_) {}
-    try { if (refs.card && refs.card.getBoundingClientRect) r2 = refs.card.getBoundingClientRect(); } catch (_) {}
-    if (r1 && (r1.width < 20 || r1.height < 10)) r1 = null;
-    if (r2 && (r2.width < 20 || r2.height < 10)) r2 = null;
-    if (r1 && r2) {
-      var left = Math.min(r1.left, r2.left);
-      var right = Math.max(r1.right, r2.right);
-      var top = Math.min(r1.top, r2.top);
-      var bottom = Math.max(r1.bottom, r2.bottom);
-      return { left: left, top: top, width: right - left, height: bottom - top };
-    }
-    var solo = r2 || r1;
-    if (solo) return { left: solo.left, top: solo.top, width: solo.width, height: solo.height };
-    return { left: w * 0.2, top: h * 0.58, width: w * 0.6, height: h * 0.34 };
-  }
-
   function syncAmbientCutout(vw, vh) {
     if (!refs.ambient || !refs.ambient.style) return;
     try {
@@ -267,7 +249,7 @@ function createGlowController(rt) {
     var bright = normalizeGlowBrightness(brightness);
     if (bright <= 0) return;
     var isDark = !(typeof document !== 'undefined' && document.body && !document.body.hasAttribute('data-ds-dark-theme'));
-    var box = anchor || getGlowAnchor(w, h);
+    var box = anchor;
     var rx = (radiiOverride && isFinite(radiiOverride.rx)) ? radiiOverride.rx : Math.max(280, box.width * 0.56);
     var ry = (radiiOverride && isFinite(radiiOverride.ry)) ? radiiOverride.ry : Math.max(180, box.height * 0.88);
     var fallbackTgt = glowTargetForPhase(phaseKey, isDark);
@@ -345,6 +327,17 @@ function createGlowController(rt) {
   function refreshLayoutCache(ts, vw, vh) {
     var panelEl = refs.glowTarget ? ((refs.glowTarget.querySelector && refs.glowTarget.querySelector('.dvl-dock-panel')) || refs.glowTarget) : null;
     var cardEl = refs.card || null;
+    if (refs.ambient !== cachedAmbientNode) {
+      cachedAmbientNode = refs.ambient;
+      ambientVars = {};
+      lastScreenDotsKey = '';
+      layoutDirty = true;
+    }
+    if (panelEl !== cachedPanelNode) {
+      glowTargetVars = {};
+      lastDockDotsKey = '';
+    }
+    if (cardEl !== cachedCardNode) cardVars = {};
     var nodeChanged = panelEl !== cachedPanelNode || cardEl !== cachedCardNode;
     if (!layoutDirty && !nodeChanged && (ts - lastLayoutAt) < LAYOUT_CACHE_MS) {
       return { panelRect: cachedPanelRect, cardRect: cachedCardRect };
@@ -370,7 +363,7 @@ function createGlowController(rt) {
       var active = st.liveActive || st.phase === 'speaking' || st.phase === 'listening' || st.phase === 'connecting' || st.phase === 'thinking';
       if (!active) { animRaf = 0; lastFrameTs = 0; return; }
       var glowMode = normalizeGlowStyle(st.glowStyle);
-      var glowBright = normalizeGlowBrightness(st.glowBrightness);
+      var glowBright = st.glowSuspended ? 0 : normalizeGlowBrightness(st.glowBrightness);
       var hasGlow = (glowMode === 'aurora' || glowMode === 'hybrid') && glowBright > 0;
       var hasGrid = (glowMode === 'grid' || glowMode === 'hybrid') && glowBright > 0;
       var micState = rt.mic.state;
@@ -378,10 +371,21 @@ function createGlowController(rt) {
       var speakSync = rt.playback.speakSync;
       var needSpeakSync = st.phase === 'speaking' && speakSync.active;
 
-      if (!hasGlow && !hasGrid) {
+      var vw = (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth > 0) ? globalThis.innerWidth : 1280;
+      var vh = (typeof globalThis.innerHeight === 'number' && globalThis.innerHeight > 0) ? globalThis.innerHeight : 720;
+      // The shell may outlive the conversation. Never anchor to the viewport or composer alone.
+      var mounted = st.dockCount > 0 && refs.glowTarget && refs.glowTarget.isConnected !== false;
+      var rects = mounted && (hasGlow || hasGrid) ? refreshLayoutCache(ts, vw, vh) : {};
+      var panelRect = rects.panelRect;
+      var cardRect = rects.cardRect;
+      // A zero-size dock resumes via ResizeObserver, without idle animation frames.
+      var measured = panelRect && panelRect.width > 20 && panelRect.height > 10;
+      if (!measured) {
+        setCssVar(refs.ambient, ambientVars, '--dvl-ambient-visibility', 'hidden');
         syncDockAlignment();
         clearDotsCanvases();
         setCssVar(refs.glowTarget, glowTargetVars, '--dvl-glow-bright', '0');
+        setCssVar(refs.card, cardVars, '--dvl-glow-bright', '0');
         if (needSpeakSync && ts - lastWordTick > 50) {
           if (speakSync.audioEl && speakSync.audioEl.duration > 0 && isFinite(speakSync.audioEl.duration)) {
             lastWordTick = ts;
@@ -431,19 +435,14 @@ function createGlowController(rt) {
       var baseGlow = (st.userMuted && st.phase !== 'speaking') ? 0.12 : (0.20 + 0.10 * slowBreath);
       var glowVal = Math.min(1, baseGlow + smoothEnergy * 0.72);
       var brightCss = hasGlow ? glowBright.toFixed(3) : '0';
-      var vw = (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth > 0) ? globalThis.innerWidth : 1280;
-      var vh = (typeof globalThis.innerHeight === 'number' && globalThis.innerHeight > 0) ? globalThis.innerHeight : 720;
-      var rects = refreshLayoutCache(ts, vw, vh);
-      var panelRect = rects.panelRect;
-      var cardRect = rects.cardRect;
-      var anchor = (panelRect && cardRect && panelRect.width > 20 && cardRect.width > 20)
+      var anchor = (cardRect && cardRect.width > 20 && cardRect.height > 10)
         ? {
             left: Math.min(panelRect.left, cardRect.left),
             top: Math.min(panelRect.top, cardRect.top),
             width: Math.max(panelRect.right, cardRect.right) - Math.min(panelRect.left, cardRect.left),
             height: Math.max(panelRect.bottom, cardRect.bottom) - Math.min(panelRect.top, cardRect.top),
           }
-        : getGlowAnchor(vw, vh);
+        : panelRect;
       var gapMidY = computeGapMidY(panelRect, cardRect);
       // Shared flowing position & color state keep beams, dock aurora, card border, and dot grid gliding together
       var pk = phaseKeyOf(st);
@@ -482,13 +481,11 @@ function createGlowController(rt) {
       var sharedCenter = { x: axFlow, y: ayShared };
       var sharedColor = { rgb: flowRgbStr, alpha: flowState.alpha };
       var sharedRadii = { rx: rxShared, ry: ryShared };
-      var localCenter = panelRect
-        ? { x: Math.round(axFlow - panelRect.left), y: Math.round(ayShared - panelRect.top) }
-        : { x: Math.round(anchor.width * flowState.pos), y: Math.round(anchor.height * 0.52) };
+      var localCenter = { x: Math.round(axFlow - panelRect.left), y: Math.round(ayShared - panelRect.top) };
       if (hasGlow) {
         var glowCss = glowVal.toFixed(2);
-        var panelAxCss = panelRect ? (localCenter.x + 'px') : (flowState.pos * 100).toFixed(1) + '%';
-        var panelAyCss = panelRect ? (localCenter.y + 'px') : '92%';
+        var panelAxCss = localCenter.x + 'px';
+        var panelAyCss = localCenter.y + 'px';
         setCssVar(refs.glowTarget, glowTargetVars, '--dvl-glow', glowCss);
         setCssVar(refs.glowTarget, glowTargetVars, '--dvl-glow-bright', brightCss);
         setCssVar(refs.glowTarget, glowTargetVars, '--dvl-panel-ax', panelAxCss);
@@ -530,8 +527,8 @@ function createGlowController(rt) {
             }
           }
           if (refs.dockDotsCanvas) {
-            var ox = panelRect ? -((panelRect.left % sharedCell) + sharedCell) % sharedCell : 0;
-            var oy = panelRect ? (((screenOy - panelRect.top) % sharedCell) + sharedCell) % sharedCell : screenOy;
+            var ox = -((panelRect.left % sharedCell) + sharedCell) % sharedCell;
+            var oy = (((screenOy - panelRect.top) % sharedCell) + sharedCell) % sharedCell;
             var dockKey = localCenter.x + ':' + localCenter.y + ':' + rxShared + ':' + ryShared + ':' + flowRgbStr + ':' + qAlpha + ':' + qEnergy + ':' + glowBright + ':' + Math.round(ox) + ':' + Math.round(oy) + ':' + sharedCell;
             if (dockKey !== lastDockDotsKey) {
               lastDockDotsKey = dockKey;
@@ -543,6 +540,7 @@ function createGlowController(rt) {
         }
       }
 
+      setCssVar(refs.ambient, ambientVars, '--dvl-ambient-visibility', 'visible');
       if (needSpeakSync && ts - lastWordTick > 50) {
         if (speakSync.audioEl && speakSync.audioEl.duration > 0 && isFinite(speakSync.audioEl.duration)) {
           lastWordTick = ts;
@@ -573,6 +571,11 @@ function createGlowController(rt) {
     setGlowBrightness: setGlowBrightness,
     toggleGlowStyle: toggleGlowStyle,
     ensureWaveformLoop: ensureWaveformLoop,
+    refreshGlow: function () {
+      markLayoutDirty();
+      lastDotDraw = -Infinity;
+      ensureWaveformLoop();
+    },
     stop: stop,
   };
 }

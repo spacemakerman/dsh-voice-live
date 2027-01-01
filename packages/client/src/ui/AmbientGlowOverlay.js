@@ -8,7 +8,7 @@ function createOverlayComponents(el, icons, rt) {
     var s = rt.useStore();
     var isOrigin = !s.liveActive || !s.callSessionId || !s.activeSessionId || s.activeSessionId === s.callSessionId;
     var active = isOrigin && (s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.phase === 'thinking');
-    if (!active) return null;
+    if (!active || !s.dockCount) return null;
     var glowMode = normalizeGlowStyle(s.glowStyle);
     if (glowMode === 'off') return null;
     var showGrid = glowMode === 'grid' || glowMode === 'hybrid';
@@ -16,6 +16,7 @@ function createOverlayComponents(el, icons, rt) {
     var pk = s.errorText ? 'error' : (s.userMuted && s.phase !== 'speaking' ? 'muted' : phaseKeyOf(s));
     return el('div', {
       className: 'dvl-global-ambient',
+      style: { visibility: s.glowSuspended ? 'hidden' : 'var(--dvl-ambient-visibility, hidden)' },
       ref: function (n) { rt.glow.refs.ambient = n; },
       'data-dvl-phase': pk,
       'data-dvl-glow-mode': glowMode,

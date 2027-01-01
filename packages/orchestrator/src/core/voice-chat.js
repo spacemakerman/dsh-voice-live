@@ -9,6 +9,7 @@ var {
   needsSpeechSummary,
   compactSpeechFallback,
   goodbyeReplyText,
+  pickGoodbyeWithActiveTaskText,
   buildVoicePersonaInstruction,
   parseVoiceChatReply,
 } = require('../../../shared/text-utils.js');
@@ -16,6 +17,8 @@ var { currentModel, collectStream, foldSessionContextLines, resolveContextSessio
 var { releaseThinking } = require('./fsm.js');
 var { classifyModelPause } = require('./pending-turns.js');
 var { recordCallEntry } = require('../calls/call-store.js');
+
+var GOODBYE_CONFIRM_REASK_RE = /(?:останов(?:и|ить|ила|ил)|прерв(?:ать|ала|ал)|остав(?:ить|ила|ил)|в\s+фоне|продолжит\s+(?:идти|работать)|расходимс|заверш(?:им|ить|аем)\s+(?:звонок|разговор)|stop\s+(?:it|the\s+task)|leave\s+it|keep\s+it\s+running|in\s+the\s+background|wrap\s+up|end\s+(?:the\s+)?call)/i;
 
 var VOICE_CHAT_SYSTEM = [
   'Ты — единый голосовой ассистент DeepSeek Harness в режиме живого разговора.',
@@ -48,6 +51,13 @@ var VOICE_SUMMARY_SYSTEM = [
   'Говори от первого лица, как единый исполнитель (никогда не говори «агент сделал» или «я передала»).',
   'Верни только готовый текст для озвучивания, без JSON, без кавычек и без пояснений.',
 ].join(' ');
+
+function isEnState(state) {
+  var lang = state && state.voice && typeof state.voice.language === 'string'
+    ? state.voice.language.trim().toLowerCase()
+    : 'ru';
+  return lang.indexOf('en') === 0;
+}
 
 function VoiceChat(state, ctx, logger) {
   this.state = state;
@@ -146,9 +156,42 @@ VoiceChat.prototype.buildSystem = function (includeSessionContext) {
   } else {
     statusLines.push('Сейчас никакая задача не выполняется — режим ожидания.');
   }
+  if (this.state && this.state.taskTracker && typeof this.state.taskTracker.snapshot === 'function') {
+    var tracked = this.state.taskTracker.snapshot({ sessionId: sid || undefined });
+    var nowMs = Date.now();
+    var statusMap = {
+      sending: 'передаётся',
+      queued: 'в очереди',
+      running: 'выполняется',
+      stopping: 'останавливается',
+      stopped: 'остановлена пользователем (подтверждено DSH)',
+      already_completed: 'уже успела завершиться сама до остановки',
+      completed: 'успешно завершена',
+      error: 'завершилась с ошибкой',
+      unverified: 'остановка запрошена, но пока не подтверждена',
+      aborted_before_send: 'отменена до отправки',
+    };
+    var recentTracked = tracked.filter(function (t) {
+      if (!t) return false;
+      return t.active || ((t.endedAt || t.updatedAt) && (nowMs - (t.endedAt || t.updatedAt)) < 5 * 60 * 1000);
+    }).slice(0, 3);
+    if (recentTracked.length) {
+      statusLines.push('Недавние и активные голосовые поручения (строгие факты — опирайся на них, если спросят о статусе или остановке):');
+      for (var ti = 0; ti < recentTracked.length; ti++) {
+        var rt = recentTracked[ti];
+        var label = statusMap[rt.status] || rt.status;
+        var extra = (rt.active && rt.progressText) ? (' · ' + rt.progressText) : '';
+        statusLines.push('- «' + rt.title + '»: ' + label + extra + '.');
+      }
+    }
+  }
   base += '\n\nТекущее состояние выполнения задачи:\n' + statusLines.join('\n');
   if (includeSessionContext && this.sessionContext && this.sessionContext.text && (!sid || this.sessionContext.sessionId === sid)) {
     base += '\n\nПредыдущая переписка и задачи в текущем чате (история текстового рабочего чата — используй только для вопросов о прошлых задачах и продолжении работы):\n' + this.sessionContext.text;
+  }
+  var gbConfirmActive = !!(this.state && this.state.goodbyeConfirmPending && (!this.state.goodbyeConfirmAt || (Date.now() - this.state.goodbyeConfirmAt) <= 45000));
+  if (gbConfirmActive) {
+    base += '\n\nСейчас открыто подтверждение прощания: пользователь уже попрощался при активной задаче, и ты только что спросил, остановить задачу или оставить её в фоне и завершить звонок. Если пользователь подтверждает расставание любыми словами (например «да», «расходимся», «аривидерчи», «чао», «пусть доделает», «я пошёл») — верни {"action":"goodbye","text":"..."} с короткой тёплой фразой. Если просит остановить, прервать или завершить задачу (например «вырубай задачу», «не оставляй», «останови и пока») — верни {"action":"interrupt","ack":"..."}. Если передумал прощаться и задаёт обычный вопрос — отвечай через {"action":"answer","text":"..."}.';
   }
   return base;
 };
@@ -162,12 +205,13 @@ VoiceChat.prototype.respond = function (transcript, opts) {
   if (text.length > TIMING.VOICE_CHAT_MAX_INPUT_CHARS) text = text.slice(0, TIMING.VOICE_CHAT_MAX_INPUT_CHARS);
   this.seq += 1;
   var gen = this.seq;
+  var callGenAtStart = (typeof st.callGen === 'number') ? st.callGen : 0;
   var startedAt = Date.now();
   var model = currentModel(st.svc);
   var llm = st.svc.llm;
   if (!silent) {
     this.pending = { gen: gen, startedAt: startedAt, text: text.slice(0, 280) };
-    st.chatProgress = { text: 'Формулирую ответ…', startedAt: startedAt };
+    st.chatProgress = { text: isEnState(st) ? 'Composing a reply…' : 'Формулирую ответ…', startedAt: startedAt };
   }
 
   if (!llm || !model.provider || typeof llm.stream !== 'function') {
@@ -182,7 +226,13 @@ VoiceChat.prototype.respond = function (transcript, opts) {
       if (!silent) releaseThinking(st, null, 'voice-chat-unavailable');
       return Promise.resolve({ ok: false, code: 'model_unavailable', paused: true, pauseKind: 'model_unavailable' });
     }
-    var failed = st.queue.push('Рабочая модель сейчас недоступна. Сообщение сохранено — выберите модель в настройках и повторите попытку.', 0, { source: 'chat' });
+    var failed = st.queue.push(
+      isEnState(st)
+        ? 'The active model is currently unavailable. Your message is saved — select a model in settings and try again.'
+        : 'Рабочая модель сейчас недоступна. Сообщение сохранено — выберите модель в настройках и повторите попытку.',
+      0,
+      { source: 'chat' }
+    );
     if (!failed && !silent) releaseThinking(st, null, 'voice-chat-unavailable');
     return Promise.resolve({ ok: false, code: 'model_unavailable' });
   }
@@ -215,7 +265,13 @@ VoiceChat.prototype.respond = function (transcript, opts) {
       if (!silent) releaseThinking(st, null, 'voice-chat-paused-' + savedPause.kind);
       return { ok: false, code: reason, paused: true, pauseKind: savedPause.kind };
     }
-    var queued = st.queue.push('Текущая модель не смогла ответить. Повторите попытку или выберите другую модель в настройках.', 0, { source: 'chat' });
+    var queued = st.queue.push(
+      isEnState(st)
+        ? 'The current model could not respond. Please try again or pick another model in settings.'
+        : 'Текущая модель не смогла ответить. Повторите попытку или выберите другую модель в настройках.',
+      0,
+      { source: 'chat' }
+    );
     if (!queued && !silent) releaseThinking(st, null, 'voice-chat-failed');
     return { ok: false, code: reason };
   }
@@ -243,6 +299,7 @@ VoiceChat.prototype.respond = function (transcript, opts) {
 
     return Promise.race([call, deadline]).then(function (res) {
       if (gen !== self.seq) return { ok: false, stale: true };
+      if (callGenAtStart !== ((typeof st.callGen === 'number') ? st.callGen : 0)) return { ok: false, stale: true };
       if (res.kind === 'timeout') return fail('timeout');
       if (res.kind !== 'ok') return fail('model_error', res.error);
       var parsed = parseVoiceChatReply(res.raw);
@@ -255,6 +312,31 @@ VoiceChat.prototype.respond = function (transcript, opts) {
         if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
         self.pending = null;
         st.chatProgress = null;
+        var hasActiveTask = !!(
+          (st.taskTracker && typeof st.taskTracker.activeTasks === 'function' && st.taskTracker.activeTasks().length > 0) ||
+          (st.agentProgress && st.agentProgress.busy === true)
+        );
+        var confirmActive = !!(st.goodbyeConfirmPending && (!st.goodbyeConfirmAt || (Date.now() - st.goodbyeConfirmAt) <= 45000));
+        if (hasActiveTask && !confirmActive) {
+          var pickedGb = pickGoodbyeWithActiveTaskText(gbLang, st.lastGoodbyeWarnIdx);
+          st.lastGoodbyeWarnIdx = pickedGb.index;
+          st.goodbyeConfirmPending = true;
+          st.goodbyeConfirmAt = Date.now();
+          self.remember('user', text);
+          self.remember('assistant', pickedGb.text);
+          recordCallEntry(st, 'assistant', pickedGb.text, 'voice');
+          st.chatDiag = {
+            ts: Date.now(), kind: 'goodbye_warn', latencyMs: latencyMs,
+            provider: model.provider, model: model.model || null, chars: pickedGb.text.length,
+          };
+          st.captions.push('status', 'voice-chat: goodbye deferred (active task)');
+          if (!st.queue.push(pickedGb.text, 0, { source: 'chat' })) {
+            releaseThinking(st, null, 'voice-chat-goodbye-warn-unspoken');
+          }
+          return { ok: true, action: 'goodbye_warn', latencyMs: latencyMs };
+        }
+        st.goodbyeConfirmPending = false;
+        st.goodbyeConfirmAt = 0;
         self.remember('user', text);
         self.remember('assistant', speech);
         st.chatDiag = {
@@ -272,28 +354,66 @@ VoiceChat.prototype.respond = function (transcript, opts) {
         return { ok: true, action: 'goodbye', latencyMs: latencyMs };
       }
       if (parsed.action === 'interrupt') {
-        speech = sanitizeSpeech(parsed.ack) || 'Хорошо, останавливаю текущую задачу.';
+        var wasGoodbyeConfirm = !!(st.goodbyeConfirmPending && (!st.goodbyeConfirmAt || (Date.now() - st.goodbyeConfirmAt) <= 45000));
+        st.goodbyeConfirmPending = false;
+        st.goodbyeConfirmAt = 0;
         if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
         self.pending = null;
         st.chatProgress = null;
+        var intTarget = (st.agentProgress && st.agentProgress.sessionId) || st.boundSessionId || st.conversationId;
+        var intLang = st.voice && typeof st.voice.language === 'string' ? st.voice.language : 'ru';
+        var isEnInt = String(intLang).trim().toLowerCase().indexOf('en') === 0;
+        st.chatDiag = {
+          ts: Date.now(), kind: 'interrupt', latencyMs: latencyMs,
+          provider: model.provider, model: model.model || null, chars: 0,
+        };
+        st.captions.push('status', 'voice-chat: interrupt in ' + latencyMs + 'ms');
+        if (st.taskTracker && typeof st.taskTracker.cancelByHint === 'function') {
+          Promise.resolve().then(function () {
+            return st.taskTracker.cancelByHint({ sessionId: intTarget || '' });
+          }).then(function (r) {
+            if (callGenAtStart !== ((typeof st.callGen === 'number') ? st.callGen : 0)) return;
+            if (wasGoodbyeConfirm && typeof st.beginGoodbye === 'function') {
+              var gbMsg = (r && r.ok)
+                ? (isEnInt ? 'Stopping the task and ending the call. Bye!' : 'Останавливаю задачу и завершаю звонок. До связи!')
+                : (isEnInt ? 'Could not confirm which task to stop. Ending the call — you can stop it in the chat. Bye!' : 'Не удалось точно подтвердить задачу для остановки, завершаю звонок — остановить можно в чате. До связи!');
+              self.remember('user', text);
+              self.remember('assistant', gbMsg);
+              st.beginGoodbye(gbMsg);
+              return;
+            }
+            var msgText = (r && r.ok)
+              ? (sanitizeSpeech(parsed.ack) || (isEnInt ? 'Stopping the current task.' : 'Хорошо, останавливаю текущую задачу.'))
+              : ((r && r.message) ? sanitizeSpeech(r.message) : (isEnInt ? 'Could not confirm which task is running.' : 'Не удалось подтвердить, какая задача выполняется.'));
+            self.remember('user', text);
+            self.remember('assistant', msgText);
+            recordCallEntry(st, 'assistant', msgText, 'ack');
+            if (!st.queue.push(msgText, 0, { source: 'ack' })) releaseThinking(st, null, 'voice-chat-interrupt-unspoken');
+          }).catch(function (err) {
+            self.logger.error('[dsh-voice-live:chat] interrupt failed: ' + String(err && err.message || err));
+            if (callGenAtStart === ((typeof st.callGen === 'number') ? st.callGen : 0)) {
+              releaseThinking(st, null, 'voice-chat-interrupt-error');
+            }
+          });
+          return { ok: true, action: 'interrupt', latencyMs: latencyMs };
+        }
+        speech = sanitizeSpeech(parsed.ack) || (isEnInt ? 'Stopping the current task.' : 'Хорошо, останавливаю текущую задачу.');
         self.remember('user', text);
         self.remember('assistant', speech);
         recordCallEntry(st, 'assistant', speech, 'ack');
-        st.chatDiag = {
-          ts: Date.now(), kind: 'interrupt', latencyMs: latencyMs,
-          provider: model.provider, model: model.model || null, chars: speech.length,
-        };
-        var intTarget = (st.agentProgress && st.agentProgress.sessionId) || st.boundSessionId || st.conversationId;
+        st.chatDiag.chars = speech.length;
         if (intTarget && st.threads && typeof st.threads.interrupt === 'function') {
           Promise.resolve().then(function () {
             return st.threads.interrupt(intTarget, { silent: true, keepInbox: false });
           }).catch(function (err) {
             self.logger.error('[dsh-voice-live:chat] interrupt failed: ' + String(err && err.message || err));
+            if (callGenAtStart === ((typeof st.callGen === 'number') ? st.callGen : 0)) {
+              releaseThinking(st, null, 'voice-chat-interrupt-error');
+            }
           });
         } else {
           releaseThinking(st, null, 'voice-chat-interrupt');
         }
-        st.captions.push('status', 'voice-chat: interrupt in ' + latencyMs + 'ms');
         var intQueued = st.queue.push(speech, 0, { source: 'ack' });
         if (!intQueued) releaseThinking(st, null, 'voice-chat-interrupt-unspoken');
         return { ok: true, action: 'interrupt', latencyMs: latencyMs };
@@ -315,11 +435,21 @@ VoiceChat.prototype.respond = function (transcript, opts) {
         var ackQueued = st.queue.push(speech, 0, { source: 'ack' });
         if (!ackQueued) releaseThinking(st, null, 'voice-chat-ack-unspoken');
         var task = parsed.task;
+        var originSid = st.boundSessionId || st.conversationId || '';
+        var trackedTask = (st.taskTracker && typeof st.taskTracker.createTask === 'function')
+          ? st.taskTracker.createTask({ originSessionId: originSid, text: task })
+          : null;
         Promise.resolve().then(function () {
-          return st.router.execute(task, { verb: 'route_current', text: task });
+          var curGen = (typeof st.callGen === 'number') ? st.callGen : 0;
+          if (curGen !== callGenAtStart) {
+            if (trackedTask && st.taskTracker) st.taskTracker.markAbortedBeforeSend(trackedTask.taskId, '');
+            return { ok: false, aborted: true, code: 'aborted_before_send' };
+          }
+          return st.router.execute(task, { verb: 'route_current', text: task, task: trackedTask });
         }).then(function (r) {
           st.captions.push('status', 'voice-chat: task ' + (r && r.ok ? 'queued for agent' : 'delivery failed'));
         }, function (err) {
+          if (trackedTask && st.taskTracker) st.taskTracker.markSendFailed(trackedTask.taskId, String(err && err.message || err));
           st.captions.push('error', 'voice-chat: task delivery failed');
           self.logger.error('[dsh-voice-live:chat] delegate failed: ' + String(err && err.message || err));
         });
@@ -328,6 +458,19 @@ VoiceChat.prototype.respond = function (transcript, opts) {
       speech = sanitizeSpeech(parsed.text);
       if (!speech) return fail('empty_reply');
       if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
+      // Keep goodbye confirmation open when the assistant itself re-asked about stopping/leaving during an active task.
+      if (st.goodbyeConfirmPending) {
+        var hasActiveTaskNow = !!(
+          (st.taskTracker && typeof st.taskTracker.activeTasks === 'function' && st.taskTracker.activeTasks().length > 0) ||
+          (st.agentProgress && st.agentProgress.busy === true)
+        );
+        if (hasActiveTaskNow && GOODBYE_CONFIRM_REASK_RE.test(speech)) {
+          st.goodbyeConfirmAt = Date.now();
+        } else {
+          st.goodbyeConfirmPending = false;
+          st.goodbyeConfirmAt = 0;
+        }
+      }
       self.pending = null;
       st.chatProgress = null;
       self.remember('user', text);

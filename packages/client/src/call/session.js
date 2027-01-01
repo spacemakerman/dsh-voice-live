@@ -163,6 +163,7 @@ function createCallSession(rt) {
       var nextAgentProgress = (st.agentProgress && typeof st.agentProgress === 'object') ? st.agentProgress : null;
       var nextChatProgress = (st.chatProgress && typeof st.chatProgress === 'object') ? st.chatProgress : null;
       var nextPendingTurn = (st.pendingTurn && typeof st.pendingTurn === 'object') ? st.pendingTurn : null;
+      var nextTasks = Array.isArray(st.tasks) ? st.tasks : cur.tasks;
       var patch = {
         powered: st.enabled === true,
         helperReady: !!(st.helper && st.helper.running && st.helper.ready),
@@ -175,6 +176,7 @@ function createCallSession(rt) {
         agentProgress: sameJson(cur.agentProgress, nextAgentProgress) ? cur.agentProgress : nextAgentProgress,
         chatProgress: sameJson(cur.chatProgress, nextChatProgress) ? cur.chatProgress : nextChatProgress,
         pendingTurn: sameJson(cur.pendingTurn, nextPendingTurn) ? cur.pendingTurn : nextPendingTurn,
+        tasks: sameJson(cur.tasks, nextTasks) ? cur.tasks : nextTasks,
       };
       if (typeof st.hotkey === 'string') patch.hotkey = st.hotkey;
       if (st.lastCallSummary && typeof st.lastCallSummary === 'object' && st.lastCallSummary.id) {
@@ -297,6 +299,8 @@ function createCallSession(rt) {
       liveActive: false,
       callSessionId: '',
       userMuted: false,
+      drawerOpen: false,
+      glowPopOpen: false,
       speedOpen: false,
       quickComposeOpen: false,
       quickComposeText: '',
@@ -370,9 +374,78 @@ function createCallSession(rt) {
     });
   }
 
-  function stopLive() {
+  function stopLive(opts) {
+    var stopTaskId = (opts && typeof opts.stopTaskId === 'string' && opts.stopTaskId) ? opts.stopTaskId : '';
     endLiveLocal();
-    rpc('voice.call.stop');
+    return rpc('voice.call.stop', stopTaskId ? { stopTaskId: stopTaskId } : undefined).then(function (res) {
+      if (stopTaskId) refreshState();
+      return res;
+    }, function () {
+      if (stopTaskId) refreshState();
+      return { ok: false };
+    });
+  }
+
+  function stopLiveAndTask(taskId) {
+    var targetId = (typeof taskId === 'string' && taskId) ? taskId : '';
+    return stopLive(targetId ? { stopTaskId: targetId } : undefined);
+  }
+
+  function setTaskBusy(taskId, busy) {
+    if (!taskId) return;
+    var cur = rt.store.get().taskActionBusy || {};
+    var next = Object.assign({}, cur);
+    if (busy) next[taskId] = true;
+    else delete next[taskId];
+    rt.store.set({ taskActionBusy: next });
+  }
+
+  function cancelTask(taskId) {
+    var id = (typeof taskId === 'string' && taskId) ? taskId : '';
+    if (!id) return Promise.resolve({ ok: false });
+    if (rt.store.get().taskActionBusy && rt.store.get().taskActionBusy[id]) {
+      return Promise.resolve({ ok: true, pending: true });
+    }
+    setTaskBusy(id, true);
+    return rpc('voice.task.cancel', { taskId: id }).then(function (res) {
+      setTaskBusy(id, false);
+      if (res && res.task && res.task.taskId) {
+        var curTasks = Array.isArray(rt.store.get().tasks) ? rt.store.get().tasks.slice() : [];
+        var idx = curTasks.findIndex(function (t) { return t && t.taskId === res.task.taskId; });
+        if (idx >= 0) curTasks[idx] = res.task;
+        else curTasks.unshift(res.task);
+        rt.store.set({ tasks: curTasks });
+      } else {
+        refreshState();
+      }
+      return res;
+    }, function () {
+      setTaskBusy(id, false);
+      refreshState();
+      return { ok: false };
+    });
+  }
+
+  function dismissTask(taskId) {
+    var id = (typeof taskId === 'string' && taskId) ? taskId : '';
+    if (!id) return Promise.resolve({ ok: false });
+    var curTasks = Array.isArray(rt.store.get().tasks) ? rt.store.get().tasks : [];
+    rt.store.set({ tasks: curTasks.filter(function (t) { return t && t.taskId !== id; }) });
+    return rpc('voice.task.dismiss', { taskId: id });
+  }
+
+  function openTaskSession(sessionId) {
+    var target = (typeof sessionId === 'string' && sessionId) ? sessionId : '';
+    if (!target) return false;
+    if (uiWorkspaceApi && typeof uiWorkspaceApi.openSession === 'function') {
+      try {
+        uiWorkspaceApi.openSession(target);
+        return true;
+      } catch (err) {
+        console.warn('[dvl] failed to open task session:', err && err.message || err);
+      }
+    }
+    return false;
   }
 
   function toggleLive(sessionId) {
@@ -807,6 +880,11 @@ function createCallSession(rt) {
           rt.calls.cacheCallSummary(msg.summary);
         }
         break;
+      case 'tasks.updated':
+        if (Array.isArray(msg.tasks)) {
+          rt.store.set({ tasks: msg.tasks });
+        }
+        break;
       case 'tts.start':
         bufferedUserText = '';
         rt.mic.state.suppress = true;
@@ -889,6 +967,10 @@ function createCallSession(rt) {
     powerOn: powerOn,
     startLive: startLive,
     stopLive: stopLive,
+    stopLiveAndTask: stopLiveAndTask,
+    cancelTask: cancelTask,
+    dismissTask: dismissTask,
+    openTaskSession: openTaskSession,
     endLiveLocal: endLiveLocal,
     toggleLive: toggleLive,
     toggleUserMute: toggleUserMute,

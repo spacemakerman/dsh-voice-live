@@ -1160,6 +1160,7 @@ IdleWatchdog.prototype._triggerDrop = function () {
   if (!st || !st.liveMode) return '';
   var dropText = defaultIdleDropText(st);
   this.logger.log('[dsh-voice-live:idle] disconnecting call due to inactivity');
+  st.callGen = (st.callGen || 0) + 1;
   if (st.voiceChat && typeof st.voiceChat.cancel === 'function') st.voiceChat.cancel('idle-timeout');
   if (st.pendingTurns && typeof st.pendingTurns.clear === 'function') st.pendingTurns.clear('idle-timeout');
   st.pendingGoodbye = false;
@@ -1213,7 +1214,7 @@ module.exports = {
     }
   },
   "packages/orchestrator/src/core/intent-router.js": {
-    deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../../../shared/protocol.js":"packages/shared/protocol.js","../../../shared/text-utils.js":"packages/shared/text-utils.js","../utils.js":"packages/orchestrator/src/utils.js"},
+    deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../../../shared/protocol.js":"packages/shared/protocol.js","../../../shared/text-utils.js":"packages/shared/text-utils.js","../utils.js":"packages/orchestrator/src/utils.js","./fsm.js":"packages/orchestrator/src/core/fsm.js","../calls/call-store.js":"packages/orchestrator/src/calls/call-store.js"},
     fn: function (module, exports, require, __dirname) {
 'use strict';
 
@@ -1221,6 +1222,8 @@ var { TIMING } = require('../../../shared/defaults.js');
 var { ROUTER_REASONING_EFFORT } = require('../../../shared/protocol.js');
 var { isNonEmptyString, deterministicRoute, parseRouterJson } = require('../../../shared/text-utils.js');
 var { currentModel, collectStream, resolveTarget } = require('../utils.js');
+var { releaseThinking } = require('./fsm.js');
+var { recordCallEntry } = require('../calls/call-store.js');
 
 var ROUTER_SYSTEM =
   'You route a spoken request spoken to a coding-assistant harness into one verb. ' +
@@ -1314,19 +1317,28 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
   var tm = st.threads;
   var verb = parsed.verb;
   var text = parsed.text || rawTranscript;
+  var task = parsed.task || null;
   if (verb === 'create_thread') {
-    return tm.create(parsed.threadTitle, text).then(function (r) {
-      return { verb: verb, ok: r.ok, id: r.id, title: r.title };
+    var createdTask = task || (st.taskTracker && typeof st.taskTracker.createTask === 'function'
+      ? st.taskTracker.createTask({ originSessionId: st.boundSessionId || st.conversationId || '', title: parsed.threadTitle, text: text })
+      : null);
+    return tm.create(parsed.threadTitle, text, createdTask ? { task: createdTask } : undefined).then(function (r) {
+      return { verb: verb, ok: r.ok, id: r.id, title: r.title, wakeId: r.wakeId || '', taskId: r.taskId || '' };
     });
   }
   if (verb === 'message_thread') {
     var target = resolveTarget(tm, parsed.threadTitle);
+    var msgTask = task || (st.taskTracker && typeof st.taskTracker.createTask === 'function'
+      ? st.taskTracker.createTask({ originSessionId: st.boundSessionId || st.conversationId || '', targetSessionId: target ? target.id : '', text: text })
+      : null);
     if (!target) {
-      return tm.create(null, text).then(function (r) {
-        return { verb: 'create_thread', ok: r.ok, id: r.id, title: r.title };
+      return tm.create(null, text, msgTask ? { task: msgTask } : undefined).then(function (r) {
+        return { verb: 'create_thread', ok: r.ok, id: r.id, title: r.title, wakeId: r.wakeId || '', taskId: r.taskId || '' };
       });
     }
-    return tm.message(target.id, text).then(function (r) { return { verb: verb, ok: r.ok, id: target.id }; });
+    return tm.message(target.id, text, msgTask ? { task: msgTask } : undefined).then(function (r) {
+      return { verb: verb, ok: r.ok, id: target.id, wakeId: r.wakeId || '', taskId: r.taskId || '' };
+    });
   }
   if (verb === 'status') {
     return tm.refresh().then(function () {
@@ -1336,7 +1348,84 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
     });
   }
   if (verb === 'interrupt') {
+    var hasActiveSpeech = !!(st.queue && st.queue.active);
+    // Explicit silence phrases ("замолчи", "тихо") or bare "стоп"/"хватит" while TTS is speaking
+    // only silence speech and never cancel a running agent task.
+    if (parsed.speechOnly === true || (!parsed.explicit && !isNonEmptyString(parsed.threadTitle) && hasActiveSpeech)) {
+      if (st.voiceChat) st.voiceChat.cancel('speech-stop');
+      if (st.conn && !st.conn.closed && st.queue && typeof st.queue.cancelAll === 'function') {
+        st.queue.cancelAll();
+      } else if (st.queue) {
+        if (Array.isArray(st.queue.pending)) st.queue.pending.length = 0;
+        st.queue.active = null;
+      }
+      if (st.fsm && st.fsm.phase === 'speaking') {
+        st.fsm.transition(st.liveMode ? 'listening' : 'ready', 'speech-stop');
+      }
+      return Promise.resolve({ verb: verb, ok: true, speechOnly: true });
+    }
+    var wasGoodbyeConfirm = !!(st.goodbyeConfirmPending && (!st.goodbyeConfirmAt || (Date.now() - st.goodbyeConfirmAt) <= 45000));
+    st.goodbyeConfirmPending = false;
+    st.goodbyeConfirmAt = 0;
     var preferredInterruptId = (st.agentProgress && st.agentProgress.sessionId) || st.boundSessionId || st.conversationId;
+    if (st.taskTracker && typeof st.taskTracker.cancelByHint === 'function') {
+      var callGenBefore = (typeof st.callGen === 'number') ? st.callGen : 0;
+      var hintSessionId = !isNonEmptyString(parsed.threadTitle) ? (preferredInterruptId || '') : (resolveTarget(tm, parsed.threadTitle) || {}).id || '';
+      var routerSelf = this;
+      return st.taskTracker.cancelByHint({ sessionId: hintSessionId }).then(function (r) {
+        if (((typeof st.callGen === 'number') ? st.callGen : 0) !== callGenBefore) {
+          return { verb: verb, ok: r.ok, code: r.code, message: r.message, status: r.status, task: r.task };
+        }
+        if (st.voiceChat && typeof st.voiceChat.cancel === 'function') st.voiceChat.cancel('user-interrupt');
+        st.chatProgress = null;
+        var isEnRouter = String(st.voice && st.voice.language || 'ru').trim().toLowerCase().indexOf('en') === 0;
+        if (wasGoodbyeConfirm && typeof st.beginGoodbye === 'function') {
+          var gbMsg = (r && r.ok)
+            ? (isEnRouter ? 'Stopping the task and ending the call. Bye!' : 'Останавливаю задачу и завершаю звонок. До связи!')
+            : (isEnRouter ? 'Could not confirm which task to stop. Ending the call — you can stop it in the chat. Bye!' : 'Не удалось точно подтвердить задачу для остановки, завершаю звонок — остановить можно в чате. До связи!');
+          var gbStarted = st.beginGoodbye(gbMsg);
+          if (gbStarted === false) {
+            recordCallEntry(st, 'assistant', gbMsg, 'ack');
+            if (!st.queue || typeof st.queue.push !== 'function' || !st.queue.push(gbMsg, 0, { source: 'ack' })) {
+              releaseThinking(st, null, 'user-interrupt');
+            }
+          }
+          return { verb: verb, ok: r.ok, code: r.code, message: r.message, status: r.status, task: r.task };
+        }
+        var replyMsg = (r && r.ok)
+          ? (r.status === 'stopped'
+            ? (isEnRouter ? 'Task stopped.' : 'Задача остановлена.')
+            : (isEnRouter ? 'Stopping the current task.' : 'Хорошо, останавливаю текущую задачу.'))
+          : ((r && isNonEmptyString(r.message))
+            ? r.message
+            : (isEnRouter ? 'Could not confirm which task is running.' : 'Не удалось подтвердить, какая задача выполняется.'));
+        recordCallEntry(st, 'assistant', replyMsg, 'ack');
+        var intQueued = (st.queue && typeof st.queue.push === 'function')
+          ? st.queue.push(replyMsg, 0, { source: 'ack' })
+          : false;
+        if (!intQueued) releaseThinking(st, null, 'user-interrupt');
+        return { verb: verb, ok: r.ok, code: r.code, message: r.message, status: r.status, task: r.task };
+      }).catch(function (err) {
+        if (routerSelf.logger) {
+          routerSelf.logger.error('[dsh-voice-live:router] interrupt failed: ' + String(err && err.message || err));
+        }
+        if (((typeof st.callGen === 'number') ? st.callGen : 0) === callGenBefore) {
+          var isEnErr = String(st.voice && st.voice.language || 'ru').trim().toLowerCase().indexOf('en') === 0;
+          var errMsg = isEnErr ? 'Could not stop the task. Please check the chat.' : 'Не удалось подтвердить остановку задачи — проверь её в чате.';
+          if (wasGoodbyeConfirm && typeof st.beginGoodbye === 'function') {
+            if (st.beginGoodbye(errMsg + (isEnErr ? ' Bye!' : ' До связи!')) === false) {
+              releaseThinking(st, null, 'user-interrupt-error');
+            }
+          } else {
+            recordCallEntry(st, 'assistant', errMsg, 'ack');
+            if (!st.queue || typeof st.queue.push !== 'function' || !st.queue.push(errMsg, 0, { source: 'ack' })) {
+              releaseThinking(st, null, 'user-interrupt-error');
+            }
+          }
+        }
+        return { verb: verb, ok: false, code: 'interrupt_failed' };
+      });
+    }
     if (st.voiceChat) st.voiceChat.cancel('user-interrupt');
     if (st.pendingTurns && typeof st.pendingTurns.clear === 'function') st.pendingTurns.clear('user-interrupt');
     st.chatProgress = null;
@@ -1352,7 +1441,7 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
     }
     if (!t2) t2 = resolveTarget(tm, parsed.threadTitle);
     if (!t2) return Promise.resolve({ verb: verb, ok: false, code: 'no_such_thread' });
-    return tm.interrupt(t2.id, { keepInbox: false }).then(function (r) { return { verb: verb, ok: r.ok, id: t2.id }; });
+    return tm.interrupt(t2.id, { keepInbox: true }).then(function (r) { return { verb: verb, ok: r.ok, id: t2.id }; });
   }
   if (verb === 'summarize') {
     var t3 = resolveTarget(tm, parsed.threadTitle);
@@ -1370,11 +1459,13 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
   var now = bound || tm.current();
   if (now) {
     st.conversationId = now.id;
-    return tm.message(now.id, text).then(function (r) { return { verb: verb, ok: r.ok, id: now.id, fallback: false }; });
+    return tm.message(now.id, text, task ? { task: task } : undefined).then(function (r) {
+      return { verb: verb, ok: r.ok, id: now.id, wakeId: r.wakeId || '', taskId: r.taskId || '', fallback: false };
+    });
   }
-  return tm.create(null, text).then(function (r) {
+  return tm.create(null, text, task ? { task: task } : undefined).then(function (r) {
     if (r.ok) st.conversationId = r.id;
-    return { verb: verb, ok: r.ok, id: r.id, fallback: true };
+    return { verb: verb, ok: r.ok, id: r.id, wakeId: r.wakeId || '', taskId: r.taskId || '', fallback: true };
   });
 };
 
@@ -1732,6 +1823,7 @@ PendingTurns.prototype.schedulePause = function (text, info, opts) {
   if (!this.items.length && clean) {
     this.items.push({
       id: 'pt-' + (++this.seq),
+      taskId: (opts && typeof opts.taskId === 'string') ? opts.taskId : ((opts && opts.agentContext && typeof opts.agentContext.taskId === 'string') ? opts.agentContext.taskId : ''),
       text: clean,
       source: source,
       agentContext: (opts && opts.agentContext && typeof opts.agentContext === 'object') ? Object.assign({}, opts.agentContext) : null,
@@ -1752,8 +1844,10 @@ PendingTurns.prototype.schedulePause = function (text, info, opts) {
 
   var head = this.items[0];
   if (opts && opts.source === 'agent') head.source = 'agent';
+  if (opts && typeof opts.taskId === 'string' && opts.taskId) head.taskId = opts.taskId;
   if (opts && opts.agentContext && typeof opts.agentContext === 'object') {
     head.agentContext = Object.assign({}, head.agentContext || {}, opts.agentContext);
+    if (opts.agentContext.taskId) head.taskId = opts.agentContext.taskId;
   }
   if (!head.modelKey) head.modelKey = this._currentModelKey();
   var escalatingFromGrace = head.status === 'reconnecting';
@@ -1891,10 +1985,34 @@ PendingTurns.prototype.schedulePause = function (text, info, opts) {
   return this.snapshot();
 };
 
+PendingTurns.prototype._findTrackedTask = function (item) {
+  var st = this.state;
+  if (!item || !st || !st.taskTracker || !st.taskTracker.tasks) return null;
+  var taskId = item.taskId || (item.agentContext && item.agentContext.taskId) || '';
+  if (taskId) return st.taskTracker.tasks.get(taskId) || null;
+  return null;
+};
+
+PendingTurns.prototype._isTaskCanceled = function (task) {
+  if (!task) return false;
+  return !!(
+    task.stopRequested ||
+    task.status === 'stopped' ||
+    task.status === 'aborted_before_send' ||
+    task.status === 'already_completed'
+  );
+};
+
 PendingTurns.prototype.resumeAgentTask = function () {
   var st = this.state;
   if (!this.items.length) return Promise.resolve({ ok: false, code: 'no_pending' });
   var head = this.items[0];
+  var tracked = this._findTrackedTask(head);
+  if (this._isTaskCanceled(tracked)) {
+    this.items.shift();
+    if (!this.items.length) this._clearTimer();
+    return Promise.resolve({ ok: false, code: 'task_canceled' });
+  }
   var ac = head.agentContext;
   if (!ac || !isNonEmptyString(ac.sessionId) || !st.threads || typeof st.threads.message !== 'function') {
     return Promise.resolve({ ok: false, code: 'no_agent_context' });
@@ -1914,7 +2032,7 @@ PendingTurns.prototype.resumeAgentTask = function () {
   st.captions.push('status', 'resuming paused agent task on ' + ac.sessionId);
   this.logger.log('[dsh-voice-live:pending] resuming agent task ' + ac.sessionId + ' (step=' + (ac.step || 0) + ', tool=' + (ac.tool || '') + ')');
   return Promise.resolve().then(function () {
-    return st.threads.message(ac.sessionId, resumePrompt);
+    return st.threads.message(ac.sessionId, resumePrompt, tracked ? { task: tracked } : undefined);
   }).catch(function () {
     return { ok: false, code: 'resume_error' };
   });
@@ -1947,6 +2065,12 @@ PendingTurns.prototype.retryNow = function () {
   if (!this.items.length) return Promise.resolve({ ok: false, code: 'no_pending' });
   var head = this.items[0];
   if (head.source === 'agent' && head.agentContext && isNonEmptyString(head.agentContext.sessionId) && st.threads && typeof st.threads.message === 'function') {
+    var tracked = this._findTrackedTask(head);
+    if (this._isTaskCanceled(tracked)) {
+      this.items.shift();
+      if (!this.items.length) this._clearTimer();
+      return Promise.resolve({ ok: false, code: 'task_canceled' });
+    }
     this._clearTimer();
     for (var ri = 0; ri < this.items.length; ri++) {
       this.items[ri].status = 'retrying';
@@ -2310,6 +2434,816 @@ SpeakQueue.prototype.cancelAll = function () {
 module.exports = { SpeakQueue: SpeakQueue };
     }
   },
+  "packages/orchestrator/src/core/task-tracker.js": {
+    deps: {"../../../shared/text-utils.js":"packages/shared/text-utils.js","../utils.js":"packages/orchestrator/src/utils.js","../tunnel/framing.js":"packages/orchestrator/src/tunnel/framing.js"},
+    fn: function (module, exports, require, __dirname) {
+'use strict';
+
+var { isNonEmptyString } = require('../../../shared/text-utils.js');
+var { liveAgent } = require('../utils.js');
+var { sendBrowserEvent } = require('../tunnel/framing.js');
+
+var STOP_CONFIRM_TIMEOUT_MS = 8000;
+var SETTLED_RETENTION_MS = 30 * 60 * 1000;
+var MAX_TRACKED_TASKS = 30;
+
+var ACTIVE_STATUSES = {
+  sending: true,
+  queued: true,
+  running: true,
+  stopping: true,
+};
+
+var SETTLED_STATUSES = {
+  stopped: true,
+  already_completed: true,
+  completed: true,
+  error: true,
+  aborted_before_send: true,
+};
+
+function isEn(state) {
+  var lang = state && state.voice && typeof state.voice.language === 'string'
+    ? state.voice.language.trim().toLowerCase()
+    : 'ru';
+  return lang.indexOf('en') === 0;
+}
+
+function tr(state, ru, en) {
+  return isEn(state) ? en : ru;
+}
+
+function shortTitle(text, state) {
+  var s = isNonEmptyString(text) ? String(text).replace(/\s+/g, ' ').trim() : '';
+  if (!s) return tr(state, 'Поручение', 'Task');
+  if (s.length <= 64) return s;
+  var cut = s.slice(0, 64);
+  var sp = cut.lastIndexOf(' ');
+  return (sp > 24 ? cut.slice(0, sp) : cut).trim() + '…';
+}
+
+var SYNTHETIC_SOURCE_KINDS = {
+  'runtime-context': true,
+  'ptc-mode': true,
+  'skill-catalog': true,
+  'time-context': true,
+  'agent-instructions': true,
+  'model-selection': true,
+  'system': true,
+};
+
+var SYNTHETIC_SOURCE_FORMS = {
+  snapshot: true,
+  catalog: true,
+  instructions: true,
+  notice: true,
+};
+
+function isSyntheticSystemMessage(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  var src = msg.source;
+  if (!src || typeof src !== 'object') return false;
+  if (SYNTHETIC_SOURCE_KINDS[src.kind]) return true;
+  if (SYNTHETIC_SOURCE_FORMS[src.form]) return true;
+  if (src.kind === 'plugin' && src.plugin === '@deepseek-ai/dsh-system-prompt') return true;
+  return false;
+}
+
+function extractMessageFromEvent(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  var d = ev.data;
+  if (!d || typeof d !== 'object') return null;
+  if (d.message && typeof d.message === 'object') return d.message;
+  return d;
+}
+
+function findInInbox(agent, wakeId) {
+  if (!agent || !agent.inbox || !isNonEmptyString(wakeId)) return null;
+  var inbox = agent.inbox;
+  if (Array.isArray(inbox.nextTurn)) {
+    for (var i = 0; i < inbox.nextTurn.length; i++) {
+      if (inbox.nextTurn[i] && inbox.nextTurn[i].id === wakeId) return 'next-turn';
+    }
+  }
+  if (Array.isArray(inbox.nextStep)) {
+    for (var j = 0; j < inbox.nextStep.length; j++) {
+      if (inbox.nextStep[j] && inbox.nextStep[j].id === wakeId) return 'next-step';
+    }
+  }
+  return null;
+}
+
+function TaskTracker(state, ctx, logger, opts) {
+  var o = opts || {};
+  this.state = state;
+  this.ctx = ctx;
+  this.logger = logger || console;
+  this.stopTimeoutMs = (typeof o.stopTimeoutMs === 'number' && o.stopTimeoutMs > 0)
+    ? o.stopTimeoutMs
+    : STOP_CONFIRM_TIMEOUT_MS;
+  this.retentionMs = (typeof o.retentionMs === 'number' && o.retentionMs > 0)
+    ? o.retentionMs
+    : SETTLED_RETENTION_MS;
+  this.tasks = new Map();
+  this.seq = 0;
+  this.currentTurnBySession = new Map();
+  this.turnUsersBySession = new Map();
+  this.dismissedIds = new Set();
+}
+
+TaskTracker.prototype._turnKey = function (sessionId, turn) {
+  return String(sessionId) + ':' + String(turn);
+};
+
+TaskTracker.prototype._recordTurnUser = function (sessionId, turn, msgId) {
+  if (!isNonEmptyString(sessionId) || typeof turn !== 'number' || turn <= 0 || !isNonEmptyString(msgId)) return;
+  var key = this._turnKey(sessionId, turn);
+  var set = this.turnUsersBySession.get(key);
+  if (!set) {
+    set = new Set();
+    this.turnUsersBySession.set(key, set);
+  }
+  set.add(msgId);
+  if (set.size > 1) {
+    for (var entry of this.tasks) {
+      var t = entry[1];
+      if (t.targetSessionId === sessionId && t.turn === turn && !SETTLED_STATUSES[t.status]) {
+        t.mixedWithForeign = true;
+        t.cancelReason = tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.');
+        t.updatedAt = Date.now();
+      }
+    }
+  }
+};
+
+TaskTracker.prototype._clearStopTimer = function (task) {
+  if (!task || !task.stopTimer) return;
+  try { clearTimeout(task.stopTimer); } catch (_) { /* ignore */ }
+  task.stopTimer = null;
+};
+
+TaskTracker.prototype._startStopTimer = function (task) {
+  this._clearStopTimer(task);
+  var self = this;
+  var taskId = task.taskId;
+  var reqAt = task.abortRequestedAt;
+  task.stopTimer = setTimeout(function () {
+    var cur = self.tasks.get(taskId);
+    if (!cur || cur.status !== 'stopping' || cur.abortRequestedAt !== reqAt) return;
+    cur.stopTimer = null;
+    cur.status = 'unverified';
+    cur.cancelState = 'timeout';
+    cur.cancelReason = tr(self.state, 'Остановка не подтверждена вовремя — можно повторить проверку.', 'Stop was not confirmed in time — you can retry the check.');
+    cur.updatedAt = Date.now();
+    self.emitUpdate();
+  }, this.stopTimeoutMs);
+  if (task.stopTimer && typeof task.stopTimer.unref === 'function') task.stopTimer.unref();
+};
+
+TaskTracker.prototype._prune = function () {
+  if (this.tasks.size <= MAX_TRACKED_TASKS) return;
+  var now = Date.now();
+  for (var entry of this.tasks) {
+    var id = entry[0];
+    var t = entry[1];
+    if (SETTLED_STATUSES[t.status] && t.endedAt && (now - t.endedAt) > this.retentionMs) {
+      this._clearStopTimer(t);
+      this.tasks.delete(id);
+      this.dismissedIds.delete(id);
+    }
+  }
+  if (this.tasks.size <= MAX_TRACKED_TASKS) return;
+  var settled = [];
+  for (var e2 of this.tasks) {
+    if (SETTLED_STATUSES[e2[1].status]) settled.push(e2[1]);
+  }
+  settled.sort(function (a, b) { return (a.endedAt || a.updatedAt) - (b.endedAt || b.updatedAt); });
+  while (this.tasks.size > MAX_TRACKED_TASKS && settled.length) {
+    var oldest = settled.shift();
+    this._clearStopTimer(oldest);
+    this.tasks.delete(oldest.taskId);
+    this.dismissedIds.delete(oldest.taskId);
+  }
+};
+
+TaskTracker.prototype.dispose = function () {
+  for (var entry of this.tasks) {
+    this._clearStopTimer(entry[1]);
+  }
+};
+
+TaskTracker.prototype.createTask = function (opts) {
+  var o = opts || {};
+  var st = this.state;
+  this.seq += 1;
+  var now = Date.now();
+  var taskId = 'vtask-' + now.toString(36) + '-' + this.seq;
+  var originSid = isNonEmptyString(o.originSessionId)
+    ? String(o.originSessionId)
+    : ((st && (st.boundSessionId || st.conversationId)) || '');
+  var targetSid = isNonEmptyString(o.targetSessionId) ? String(o.targetSessionId) : '';
+  var task = {
+    taskId: taskId,
+    callId: (st && st.callSession && st.callSession.id) ? st.callSession.id : (o.callId || null),
+    callGen: (st && typeof st.callGen === 'number') ? st.callGen : 0,
+    originSessionId: originSid,
+    targetSessionId: targetSid,
+    wakeId: isNonEmptyString(o.wakeId) ? String(o.wakeId) : '',
+    turn: null,
+    title: shortTitle(o.title || o.text, st),
+    text: isNonEmptyString(o.text) ? String(o.text) : '',
+    status: 'sending',
+    cancelState: 'none',
+    cancelReason: '',
+    mixedWithForeign: false,
+    stopRequested: false,
+    deliveryOutcome: 'pending',
+    step: 0,
+    tool: '',
+    progressText: '',
+    createdAt: now,
+    updatedAt: now,
+    endedAt: 0,
+    abortRequestedAt: 0,
+    stopTimer: null,
+  };
+  this.tasks.set(taskId, task);
+  this._prune();
+  this.emitUpdate();
+  return task;
+};
+
+TaskTracker.prototype.prepareSend = function (taskId, targetSessionId, wakeId) {
+  var t = this.tasks.get(taskId);
+  if (!t) return null;
+  if (isNonEmptyString(targetSessionId)) t.targetSessionId = String(targetSessionId);
+  if (isNonEmptyString(wakeId)) t.wakeId = String(wakeId);
+  t.updatedAt = Date.now();
+  return t;
+};
+
+TaskTracker.prototype.markSent = function (taskId, targetSessionId, wakeId, deliveryTarget) {
+  var t = this.tasks.get(taskId);
+  if (!t) return null;
+  var now = Date.now();
+  if (isNonEmptyString(targetSessionId)) t.targetSessionId = String(targetSessionId);
+  if (isNonEmptyString(wakeId)) t.wakeId = String(wakeId);
+  t.deliveryOutcome = 'sent';
+  if (deliveryTarget === 'next-step') {
+    var curAgent = t.targetSessionId ? liveAgent(this.state, t.targetSessionId) : null;
+    if (curAgent && curAgent.status === 'running') {
+      t.mixedWithForeign = true;
+      t.cancelReason = 'Не удалось подтвердить, какая задача выполняется.';
+    }
+  }
+  if (t.status === 'sending') {
+    t.status = 'queued';
+  }
+  t.updatedAt = now;
+  this.emitUpdate();
+  return t;
+};
+
+TaskTracker.prototype.markAbortedBeforeSend = function (taskId, targetSessionId) {
+  var t = this.tasks.get(taskId);
+  if (!t) return null;
+  this._clearStopTimer(t);
+  if (isNonEmptyString(targetSessionId)) t.targetSessionId = String(targetSessionId);
+  t.deliveryOutcome = 'aborted_before_send';
+  t.status = 'aborted_before_send';
+  t.cancelState = 'confirmed';
+  t.cancelReason = '';
+  t.updatedAt = Date.now();
+  t.endedAt = t.updatedAt;
+  this.emitUpdate();
+  return t;
+};
+
+TaskTracker.prototype.markSendFailed = function (taskId, message) {
+  var t = this.tasks.get(taskId);
+  if (!t) return null;
+  this._clearStopTimer(t);
+  t.deliveryOutcome = 'failed';
+  t.status = 'error';
+  t.cancelReason = isNonEmptyString(message) ? String(message) : tr(this.state, 'Не удалось передать поручение.', 'Failed to send task.');
+  t.updatedAt = Date.now();
+  t.endedAt = t.updatedAt;
+  this.emitUpdate();
+  return t;
+};
+
+TaskTracker.prototype._findByWake = function (sessionId, msgId) {
+  if (!isNonEmptyString(msgId)) return null;
+  for (var entry of this.tasks) {
+    var t = entry[1];
+    if (t.wakeId === msgId && (!sessionId || !t.targetSessionId || t.targetSessionId === sessionId)) {
+      return t;
+    }
+  }
+  return null;
+};
+
+TaskTracker.prototype.onInboxInserted = function (sessionId, message) {
+  var msgId = message && typeof message.id === 'string' ? message.id : '';
+  var t = this._findByWake(sessionId, msgId);
+  if (!t) return;
+  if (sessionId && !t.targetSessionId) t.targetSessionId = sessionId;
+  if (t.status === 'sending') {
+    t.status = 'queued';
+    t.deliveryOutcome = 'sent';
+    t.updatedAt = Date.now();
+    this.emitUpdate();
+  }
+};
+
+TaskTracker.prototype.onInboxClaimed = function (sessionId, message, turn) {
+  var msgId = message && typeof message.id === 'string' ? message.id : '';
+  var turnNum = typeof turn === 'number' && turn > 0 ? turn : 0;
+  if (sessionId && turnNum > 0 && msgId && !isSyntheticSystemMessage(message)) {
+    this._recordTurnUser(sessionId, turnNum, msgId);
+  }
+  var t = this._findByWake(sessionId, msgId);
+  if (!t) return;
+  if (sessionId && !t.targetSessionId) t.targetSessionId = sessionId;
+  if (turnNum > 0) {
+    t.turn = turnNum;
+    this.currentTurnBySession.set(sessionId, turnNum);
+    var key = this._turnKey(sessionId, turnNum);
+    var users = this.turnUsersBySession.get(key);
+    if (users && users.size > 1) {
+      t.mixedWithForeign = true;
+      t.cancelReason = tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.');
+    }
+  } else {
+    t.mixedWithForeign = true;
+    t.cancelReason = tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.');
+  }
+  if (t.status === 'sending' || t.status === 'queued') {
+    t.status = 'running';
+    t.deliveryOutcome = 'sent';
+  }
+  t.updatedAt = Date.now();
+  this.emitUpdate();
+};
+
+TaskTracker.prototype.onInboxDiscarded = function (sessionId, message) {
+  var msgId = message && typeof message.id === 'string' ? message.id : '';
+  var t = this._findByWake(sessionId, msgId);
+  if (!t) return;
+  if (t.status === 'queued' || (t.status === 'stopping' && t.turn === null)) {
+    this._clearStopTimer(t);
+    t.status = 'stopped';
+    t.cancelState = 'confirmed';
+    t.cancelReason = '';
+    t.updatedAt = Date.now();
+    t.endedAt = t.updatedAt;
+    this.emitUpdate();
+  }
+};
+
+TaskTracker.prototype.onSessionEvent = function (sessionId, event) {
+  if (!isNonEmptyString(sessionId) || !event || typeof event.type !== 'string') return;
+  var data = event.data || {};
+  var changed = false;
+
+  if (event.type === 'turn/start') {
+    var stTurn = typeof data.turn === 'number' ? data.turn : 0;
+    if (stTurn > 0) this.currentTurnBySession.set(sessionId, stTurn);
+    return;
+  }
+
+  if (event.type === 'user/message') {
+    var umsg = extractMessageFromEvent(event);
+    var umid = umsg && typeof umsg.id === 'string' ? umsg.id : '';
+    var uturn = (typeof data.turn === 'number' && data.turn > 0)
+      ? data.turn
+      : (this.currentTurnBySession.get(sessionId) || 0);
+    if (umid && uturn > 0 && !isSyntheticSystemMessage(umsg)) {
+      // Fallback: if agent/inbox/claimed fired without turn or before wakeId binding,
+      // match our exact wakeId from the durable user/message inside this turn.
+      var matched = this._findByWake(sessionId, umid);
+      if (matched) {
+        if (!matched.targetSessionId) matched.targetSessionId = sessionId;
+        if (!matched.turn) {
+          matched.turn = uturn;
+          matched.deliveryOutcome = 'sent';
+          if (matched.status === 'sending' || matched.status === 'queued') {
+            matched.status = 'running';
+          }
+          matched.updatedAt = Date.now();
+          changed = true;
+        }
+      }
+      this._recordTurnUser(sessionId, uturn, umid);
+      if (changed) this.emitUpdate();
+    }
+    return;
+  }
+
+  if (event.type === 'step/start') {
+    var sTurn = (typeof data.turn === 'number' && data.turn > 0) ? data.turn : (this.currentTurnBySession.get(sessionId) || 0);
+    var sStep = typeof data.step === 'number' ? data.step : 0;
+    for (var se of this.tasks) {
+      var stask = se[1];
+      if (stask.targetSessionId === sessionId && stask.turn === sTurn && !SETTLED_STATUSES[stask.status]) {
+        stask.step = sStep;
+        stask.tool = '';
+        stask.progressText = sStep > 0
+          ? (isEn(this.state) ? ('Running step ' + sStep + '…') : ('Выполняю шаг ' + sStep + '…'))
+          : tr(this.state, 'Выполняется…', 'Running…');
+        stask.updatedAt = Date.now();
+        changed = true;
+      }
+    }
+    if (changed) this.emitUpdate();
+    return;
+  }
+
+  if (event.type === 'tool/call') {
+    var cTurn = (typeof data.turn === 'number' && data.turn > 0) ? data.turn : (this.currentTurnBySession.get(sessionId) || 0);
+    var cName = typeof data.name === 'string' ? data.name : '';
+    var cStep = typeof data.step === 'number' ? data.step : 0;
+    for (var ce of this.tasks) {
+      var ctask = ce[1];
+      if (ctask.targetSessionId === sessionId && ctask.turn === cTurn && !SETTLED_STATUSES[ctask.status]) {
+        if (cStep > 0) ctask.step = cStep;
+        ctask.tool = cName;
+        ctask.progressText = cName
+          ? (isEn(this.state) ? ('Tool: ' + cName) : ('Инструмент: ' + cName))
+          : tr(this.state, 'Выполняю инструмент…', 'Running tool…');
+        ctask.updatedAt = Date.now();
+        changed = true;
+      }
+    }
+    if (changed) this.emitUpdate();
+    return;
+  }
+
+  if (event.type === 'turn/end') {
+    var eTurn = typeof data.turn === 'number' ? data.turn : 0;
+    if (eTurn > 0 && this.currentTurnBySession.get(sessionId) === eTurn) {
+      this.currentTurnBySession.delete(sessionId);
+    }
+    if (eTurn > 0) this.turnUsersBySession.delete(this._turnKey(sessionId, eTurn));
+    var reasonKind = data.reason && typeof data.reason.kind === 'string' ? data.reason.kind : '';
+    var now = Date.now();
+    for (var ee of this.tasks) {
+      var etask = ee[1];
+      if (etask.targetSessionId !== sessionId || etask.turn !== eTurn || SETTLED_STATUSES[etask.status]) continue;
+      this._clearStopTimer(etask);
+      if (reasonKind === 'aborted') {
+        etask.status = 'stopped';
+        etask.cancelState = 'confirmed';
+        etask.cancelReason = '';
+      } else if (reasonKind === 'completed' || reasonKind === 'max-tokens' || reasonKind === 'blocked') {
+        etask.status = (etask.stopRequested || etask.status === 'stopping') ? 'already_completed' : 'completed';
+        etask.cancelReason = '';
+      } else if (reasonKind === 'error') {
+        etask.status = 'error';
+        etask.cancelReason = (data.reason && data.reason.error && data.reason.error.message)
+          ? String(data.reason.error.message).slice(0, 180)
+          : tr(this.state, 'Задача завершилась с ошибкой.', 'Task failed.');
+      } else if (etask.status === 'stopping' || etask.status === 'unverified') {
+        etask.status = 'unverified';
+        etask.cancelReason = tr(this.state, 'Остановка не подтверждена: DSH не сообщил причину завершения.', 'Stop unconfirmed: DSH did not report a completion reason.');
+      } else {
+        etask.status = 'completed';
+      }
+      etask.updatedAt = now;
+      etask.endedAt = now;
+      if (this.state && this.state.agentProgress && this.state.agentProgress.sessionId === sessionId) {
+        this.state.agentProgress = null;
+      }
+      changed = true;
+    }
+    if (changed) this.emitUpdate();
+  }
+};
+
+TaskTracker.prototype.assessCancel = function (task) {
+  if (!task) return { ok: false, reason: tr(this.state, 'Поручение не найдено.', 'Task not found.') };
+  if (SETTLED_STATUSES[task.status]) return { ok: false, reason: tr(this.state, 'Поручение уже завершено.', 'Task has already finished.') };
+  if (task.status === 'stopping') return { ok: false, reason: tr(this.state, 'Остановка уже выполняется…', 'Stop is already in progress…') };
+  if (task.status === 'sending') {
+    return { ok: true, mode: 'before_send' };
+  }
+  var agent = task.targetSessionId ? liveAgent(this.state, task.targetSessionId) : null;
+  if (task.status === 'queued') {
+    var where = findInInbox(agent, task.wakeId);
+    if (where && agent && agent.inbox && typeof agent.inbox.remove === 'function') {
+      return { ok: true, mode: 'inbox_remove', agent: agent };
+    }
+    return { ok: false, reason: tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.') };
+  }
+  // running or unverified retry
+  if (task.mixedWithForeign) {
+    return { ok: false, reason: tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.') };
+  }
+  if (!agent) {
+    return { ok: false, reason: tr(this.state, 'Целевой чат сейчас не активен.', 'Target chat is not active right now.') };
+  }
+  if (agent.status !== 'running') {
+    return { ok: false, reason: tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.') };
+  }
+  if (typeof task.turn !== 'number' || task.turn <= 0) {
+    return { ok: false, reason: tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.') };
+  }
+  var activeTurn = this.currentTurnBySession.get(task.targetSessionId);
+  if (typeof activeTurn === 'number' && activeTurn > 0 && activeTurn !== task.turn) {
+    return { ok: false, reason: tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.') };
+  }
+  var users = this.turnUsersBySession.get(this._turnKey(task.targetSessionId, task.turn));
+  if (users && users.size > 1) {
+    return { ok: false, reason: tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.') };
+  }
+  if (typeof agent.cancel !== 'function') {
+    return { ok: false, reason: tr(this.state, 'Безопасная остановка недоступна в этой версии DSH.', 'Safe stop is not available in this DSH version.') };
+  }
+  return { ok: true, mode: 'agent_cancel', agent: agent };
+};
+
+TaskTracker.prototype._cancelPendingRetryForTask = function (task) {
+  var st = this.state;
+  if (!st || !st.pendingTurns || !Array.isArray(st.pendingTurns.items)) return;
+  var pt = st.pendingTurns;
+  var matchIdx = -1;
+  var sameSessionAgentIdxs = [];
+  for (var i = 0; i < pt.items.length; i++) {
+    var it = pt.items[i];
+    if (!it) continue;
+    var itemTaskId = it.taskId || (it.agentContext && it.agentContext.taskId) || '';
+    if (itemTaskId && itemTaskId === task.taskId) { matchIdx = i; break; }
+    if (
+      !itemTaskId &&
+      task.targetSessionId &&
+      it.source === 'agent' &&
+      it.agentContext &&
+      it.agentContext.sessionId === task.targetSessionId
+    ) {
+      if (!task.text || it.agentContext.originalText === task.text || it.text === task.text) {
+        matchIdx = i;
+        break;
+      }
+      sameSessionAgentIdxs.push(i);
+    }
+  }
+  if (matchIdx < 0 && sameSessionAgentIdxs.length === 1 && this.activeTasks(task.originSessionId).length <= 1) {
+    matchIdx = sameSessionAgentIdxs[0];
+  }
+  if (matchIdx < 0) return;
+  pt.items.splice(matchIdx, 1);
+  if (!pt.items.length) {
+    if (typeof pt._clearTimer === 'function') pt._clearTimer();
+    pt.announcedCycle = false;
+    pt.announcedPassive = false;
+    pt.activeRetry = false;
+  }
+};
+
+TaskTracker.prototype.cancelTask = function (taskId) {
+  var task = this.tasks.get(taskId);
+  if (!task) {
+    return Promise.resolve({
+      ok: false,
+      code: 'not_found',
+      message: tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.'),
+    });
+  }
+  if (SETTLED_STATUSES[task.status]) {
+    return Promise.resolve({
+      ok: true,
+      status: task.status,
+      task: this.serialize(task),
+    });
+  }
+  if (task.status === 'stopping') {
+    return Promise.resolve({
+      ok: true,
+      pending: true,
+      status: 'stopping',
+      task: this.serialize(task),
+    });
+  }
+
+  task.stopRequested = true;
+  this._cancelPendingRetryForTask(task);
+
+  var check = this.assessCancel(task);
+  if (!check.ok) {
+    task.status = 'unverified';
+    task.cancelState = 'ambiguous';
+    task.cancelReason = check.reason;
+    task.updatedAt = Date.now();
+    this.emitUpdate();
+    return Promise.resolve({
+      ok: false,
+      code: 'cannot_verify_target',
+      message: check.reason,
+      task: this.serialize(task),
+    });
+  }
+
+  if (check.mode === 'before_send') {
+    task.status = 'stopping';
+    task.cancelState = 'requested';
+    task.abortRequestedAt = Date.now();
+    task.updatedAt = task.abortRequestedAt;
+    this.emitUpdate();
+    return Promise.resolve({
+      ok: true,
+      pending: true,
+      status: 'stopping',
+      task: this.serialize(task),
+    });
+  }
+
+  if (check.mode === 'inbox_remove') {
+    var removed = false;
+    try {
+      removed = check.agent.inbox.remove(task.wakeId) === true;
+    } catch (err) {
+      task.status = 'unverified';
+      task.cancelState = 'failed';
+      task.cancelReason = tr(this.state, 'Не удалось снять сообщение из очереди.', 'Failed to remove message from the queue.');
+      task.updatedAt = Date.now();
+      this.emitUpdate();
+      return Promise.resolve({
+        ok: false,
+        code: 'interrupt_failed',
+        message: task.cancelReason,
+        task: this.serialize(task),
+      });
+    }
+    if (removed) {
+      this._clearStopTimer(task);
+      task.status = 'stopped';
+      task.cancelState = 'confirmed';
+      task.cancelReason = '';
+      task.updatedAt = Date.now();
+      task.endedAt = task.updatedAt;
+      this.emitUpdate();
+      return Promise.resolve({
+        ok: true,
+        status: 'stopped',
+        task: this.serialize(task),
+      });
+    }
+    // Race: message was claimed between check and remove; re-evaluate strictly as active turn.
+    var recheck = this.assessCancel(task);
+    if (!recheck.ok || recheck.mode !== 'agent_cancel') {
+      task.status = 'unverified';
+      task.cancelState = 'ambiguous';
+      task.cancelReason = tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.');
+      task.updatedAt = Date.now();
+      this.emitUpdate();
+      return Promise.resolve({
+        ok: false,
+        code: 'cannot_verify_target',
+        message: task.cancelReason,
+        task: this.serialize(task),
+      });
+    }
+    check = recheck;
+  }
+
+  // check.mode === 'agent_cancel' — always keepInbox: true!
+  task.status = 'stopping';
+  task.cancelState = 'requested';
+  task.abortRequestedAt = Date.now();
+  task.updatedAt = task.abortRequestedAt;
+  this._startStopTimer(task);
+  this.emitUpdate();
+  try {
+    check.agent.cancel({ kind: 'user' }, { keepInbox: true });
+  } catch (err) {
+    this._clearStopTimer(task);
+    task.status = 'unverified';
+    task.cancelState = 'failed';
+    task.cancelReason = tr(this.state, 'Ошибка запроса остановки: ', 'Failed to request stop: ') + String(err && err.message || err).slice(0, 120);
+    task.updatedAt = Date.now();
+    this.emitUpdate();
+    return Promise.resolve({
+      ok: false,
+      code: 'interrupt_failed',
+      message: task.cancelReason,
+      task: this.serialize(task),
+    });
+  }
+  return Promise.resolve({
+    ok: true,
+    pending: true,
+    status: 'stopping',
+    task: this.serialize(task),
+  });
+};
+
+TaskTracker.prototype.activeTasks = function (originSessionId) {
+  var out = [];
+  for (var entry of this.tasks) {
+    var t = entry[1];
+    if (!ACTIVE_STATUSES[t.status]) continue;
+    if (originSessionId && t.originSessionId && t.originSessionId !== originSessionId) continue;
+    out.push(t);
+  }
+  return out;
+};
+
+TaskTracker.prototype.resolveCancelTarget = function (hint) {
+  var h = hint || {};
+  if (isNonEmptyString(h.taskId)) {
+    var byId = this.tasks.get(h.taskId);
+    if (!byId) return { ok: false, code: 'not_found', message: tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.') };
+    return { ok: true, task: byId };
+  }
+  var candidates = [];
+  var filterSid = isNonEmptyString(h.sessionId) ? String(h.sessionId) : '';
+  for (var entry of this.tasks) {
+    var t = entry[1];
+    if (!ACTIVE_STATUSES[t.status] && t.status !== 'unverified') continue;
+    if (filterSid && t.targetSessionId !== filterSid && t.originSessionId !== filterSid) continue;
+    candidates.push(t);
+  }
+  if (candidates.length === 1) return { ok: true, task: candidates[0] };
+  return { ok: false, code: 'ambiguous_task', message: tr(this.state, 'Не удалось подтвердить, какая задача выполняется.', 'Could not confirm which task is running.') };
+};
+
+TaskTracker.prototype.cancelByHint = function (hint) {
+  var resolved = this.resolveCancelTarget(hint);
+  if (!resolved.ok) {
+    return Promise.resolve({ ok: false, code: resolved.code, message: resolved.message });
+  }
+  return this.cancelTask(resolved.task.taskId);
+};
+
+TaskTracker.prototype.dismiss = function (taskId) {
+  var t = this.tasks.get(taskId);
+  if (!t || ACTIVE_STATUSES[t.status]) return false;
+  this.dismissedIds.add(taskId);
+  this.emitUpdate();
+  return true;
+};
+
+TaskTracker.prototype.serialize = function (t) {
+  var check = this.assessCancel(t);
+  var isActive = !!ACTIVE_STATUSES[t.status];
+  var canRetry = t.status === 'unverified' && check.ok;
+  return {
+    taskId: t.taskId,
+    callId: t.callId,
+    originSessionId: t.originSessionId || '',
+    targetSessionId: t.targetSessionId || '',
+    wakeId: t.wakeId || '',
+    turn: t.turn,
+    title: t.title,
+    status: t.status,
+    active: isActive,
+    cancelState: t.cancelState,
+    cancelable: isActive ? check.ok : canRetry,
+    cancelReason: t.cancelReason || (check.ok ? '' : check.reason),
+    mixedWithForeign: t.mixedWithForeign === true,
+    step: t.step || 0,
+    tool: t.tool || '',
+    progressText: t.progressText || '',
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    endedAt: t.endedAt || 0,
+  };
+};
+
+TaskTracker.prototype.snapshot = function (opts) {
+  var o = opts || {};
+  var filterOrigin = isNonEmptyString(o.sessionId) ? String(o.sessionId) : '';
+  var now = Date.now();
+  var out = [];
+  for (var entry of this.tasks) {
+    var t = entry[1];
+    if (this.dismissedIds.has(t.taskId)) continue;
+    if (SETTLED_STATUSES[t.status] && t.endedAt && (now - t.endedAt) > this.retentionMs) continue;
+    if (filterOrigin && t.originSessionId !== filterOrigin && t.targetSessionId !== filterOrigin) continue;
+    out.push(this.serialize(t));
+  }
+  out.sort(function (a, b) {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+  });
+  return out;
+};
+
+TaskTracker.prototype.emitUpdate = function () {
+  var st = this.state;
+  if (!st || !st.conn || st.conn.closed) return;
+  try {
+    sendBrowserEvent(st, { type: 'tasks.updated', tasks: this.snapshot() });
+  } catch (_) { /* ignore */ }
+};
+
+module.exports = {
+  TaskTracker: TaskTracker,
+  shortTitle: shortTitle,
+  findInInbox: findInInbox,
+};
+    }
+  },
   "packages/orchestrator/src/core/voice-chat.js": {
     deps: {"../../../shared/defaults.js":"packages/shared/defaults.js","../../../shared/protocol.js":"packages/shared/protocol.js","../../../shared/text-utils.js":"packages/shared/text-utils.js","../utils.js":"packages/orchestrator/src/utils.js","./fsm.js":"packages/orchestrator/src/core/fsm.js","./pending-turns.js":"packages/orchestrator/src/core/pending-turns.js","../calls/call-store.js":"packages/orchestrator/src/calls/call-store.js"},
     fn: function (module, exports, require, __dirname) {
@@ -2324,6 +3258,7 @@ var {
   needsSpeechSummary,
   compactSpeechFallback,
   goodbyeReplyText,
+  pickGoodbyeWithActiveTaskText,
   buildVoicePersonaInstruction,
   parseVoiceChatReply,
 } = require('../../../shared/text-utils.js');
@@ -2331,6 +3266,8 @@ var { currentModel, collectStream, foldSessionContextLines, resolveContextSessio
 var { releaseThinking } = require('./fsm.js');
 var { classifyModelPause } = require('./pending-turns.js');
 var { recordCallEntry } = require('../calls/call-store.js');
+
+var GOODBYE_CONFIRM_REASK_RE = /(?:останов(?:и|ить|ила|ил)|прерв(?:ать|ала|ал)|остав(?:ить|ила|ил)|в\s+фоне|продолжит\s+(?:идти|работать)|расходимс|заверш(?:им|ить|аем)\s+(?:звонок|разговор)|stop\s+(?:it|the\s+task)|leave\s+it|keep\s+it\s+running|in\s+the\s+background|wrap\s+up|end\s+(?:the\s+)?call)/i;
 
 var VOICE_CHAT_SYSTEM = [
   'Ты — единый голосовой ассистент DeepSeek Harness в режиме живого разговора.',
@@ -2363,6 +3300,13 @@ var VOICE_SUMMARY_SYSTEM = [
   'Говори от первого лица, как единый исполнитель (никогда не говори «агент сделал» или «я передала»).',
   'Верни только готовый текст для озвучивания, без JSON, без кавычек и без пояснений.',
 ].join(' ');
+
+function isEnState(state) {
+  var lang = state && state.voice && typeof state.voice.language === 'string'
+    ? state.voice.language.trim().toLowerCase()
+    : 'ru';
+  return lang.indexOf('en') === 0;
+}
 
 function VoiceChat(state, ctx, logger) {
   this.state = state;
@@ -2461,9 +3405,42 @@ VoiceChat.prototype.buildSystem = function (includeSessionContext) {
   } else {
     statusLines.push('Сейчас никакая задача не выполняется — режим ожидания.');
   }
+  if (this.state && this.state.taskTracker && typeof this.state.taskTracker.snapshot === 'function') {
+    var tracked = this.state.taskTracker.snapshot({ sessionId: sid || undefined });
+    var nowMs = Date.now();
+    var statusMap = {
+      sending: 'передаётся',
+      queued: 'в очереди',
+      running: 'выполняется',
+      stopping: 'останавливается',
+      stopped: 'остановлена пользователем (подтверждено DSH)',
+      already_completed: 'уже успела завершиться сама до остановки',
+      completed: 'успешно завершена',
+      error: 'завершилась с ошибкой',
+      unverified: 'остановка запрошена, но пока не подтверждена',
+      aborted_before_send: 'отменена до отправки',
+    };
+    var recentTracked = tracked.filter(function (t) {
+      if (!t) return false;
+      return t.active || ((t.endedAt || t.updatedAt) && (nowMs - (t.endedAt || t.updatedAt)) < 5 * 60 * 1000);
+    }).slice(0, 3);
+    if (recentTracked.length) {
+      statusLines.push('Недавние и активные голосовые поручения (строгие факты — опирайся на них, если спросят о статусе или остановке):');
+      for (var ti = 0; ti < recentTracked.length; ti++) {
+        var rt = recentTracked[ti];
+        var label = statusMap[rt.status] || rt.status;
+        var extra = (rt.active && rt.progressText) ? (' · ' + rt.progressText) : '';
+        statusLines.push('- «' + rt.title + '»: ' + label + extra + '.');
+      }
+    }
+  }
   base += '\n\nТекущее состояние выполнения задачи:\n' + statusLines.join('\n');
   if (includeSessionContext && this.sessionContext && this.sessionContext.text && (!sid || this.sessionContext.sessionId === sid)) {
     base += '\n\nПредыдущая переписка и задачи в текущем чате (история текстового рабочего чата — используй только для вопросов о прошлых задачах и продолжении работы):\n' + this.sessionContext.text;
+  }
+  var gbConfirmActive = !!(this.state && this.state.goodbyeConfirmPending && (!this.state.goodbyeConfirmAt || (Date.now() - this.state.goodbyeConfirmAt) <= 45000));
+  if (gbConfirmActive) {
+    base += '\n\nСейчас открыто подтверждение прощания: пользователь уже попрощался при активной задаче, и ты только что спросил, остановить задачу или оставить её в фоне и завершить звонок. Если пользователь подтверждает расставание любыми словами (например «да», «расходимся», «аривидерчи», «чао», «пусть доделает», «я пошёл») — верни {"action":"goodbye","text":"..."} с короткой тёплой фразой. Если просит остановить, прервать или завершить задачу (например «вырубай задачу», «не оставляй», «останови и пока») — верни {"action":"interrupt","ack":"..."}. Если передумал прощаться и задаёт обычный вопрос — отвечай через {"action":"answer","text":"..."}.';
   }
   return base;
 };
@@ -2477,12 +3454,13 @@ VoiceChat.prototype.respond = function (transcript, opts) {
   if (text.length > TIMING.VOICE_CHAT_MAX_INPUT_CHARS) text = text.slice(0, TIMING.VOICE_CHAT_MAX_INPUT_CHARS);
   this.seq += 1;
   var gen = this.seq;
+  var callGenAtStart = (typeof st.callGen === 'number') ? st.callGen : 0;
   var startedAt = Date.now();
   var model = currentModel(st.svc);
   var llm = st.svc.llm;
   if (!silent) {
     this.pending = { gen: gen, startedAt: startedAt, text: text.slice(0, 280) };
-    st.chatProgress = { text: 'Формулирую ответ…', startedAt: startedAt };
+    st.chatProgress = { text: isEnState(st) ? 'Composing a reply…' : 'Формулирую ответ…', startedAt: startedAt };
   }
 
   if (!llm || !model.provider || typeof llm.stream !== 'function') {
@@ -2497,7 +3475,13 @@ VoiceChat.prototype.respond = function (transcript, opts) {
       if (!silent) releaseThinking(st, null, 'voice-chat-unavailable');
       return Promise.resolve({ ok: false, code: 'model_unavailable', paused: true, pauseKind: 'model_unavailable' });
     }
-    var failed = st.queue.push('Рабочая модель сейчас недоступна. Сообщение сохранено — выберите модель в настройках и повторите попытку.', 0, { source: 'chat' });
+    var failed = st.queue.push(
+      isEnState(st)
+        ? 'The active model is currently unavailable. Your message is saved — select a model in settings and try again.'
+        : 'Рабочая модель сейчас недоступна. Сообщение сохранено — выберите модель в настройках и повторите попытку.',
+      0,
+      { source: 'chat' }
+    );
     if (!failed && !silent) releaseThinking(st, null, 'voice-chat-unavailable');
     return Promise.resolve({ ok: false, code: 'model_unavailable' });
   }
@@ -2530,7 +3514,13 @@ VoiceChat.prototype.respond = function (transcript, opts) {
       if (!silent) releaseThinking(st, null, 'voice-chat-paused-' + savedPause.kind);
       return { ok: false, code: reason, paused: true, pauseKind: savedPause.kind };
     }
-    var queued = st.queue.push('Текущая модель не смогла ответить. Повторите попытку или выберите другую модель в настройках.', 0, { source: 'chat' });
+    var queued = st.queue.push(
+      isEnState(st)
+        ? 'The current model could not respond. Please try again or pick another model in settings.'
+        : 'Текущая модель не смогла ответить. Повторите попытку или выберите другую модель в настройках.',
+      0,
+      { source: 'chat' }
+    );
     if (!queued && !silent) releaseThinking(st, null, 'voice-chat-failed');
     return { ok: false, code: reason };
   }
@@ -2558,6 +3548,7 @@ VoiceChat.prototype.respond = function (transcript, opts) {
 
     return Promise.race([call, deadline]).then(function (res) {
       if (gen !== self.seq) return { ok: false, stale: true };
+      if (callGenAtStart !== ((typeof st.callGen === 'number') ? st.callGen : 0)) return { ok: false, stale: true };
       if (res.kind === 'timeout') return fail('timeout');
       if (res.kind !== 'ok') return fail('model_error', res.error);
       var parsed = parseVoiceChatReply(res.raw);
@@ -2570,6 +3561,31 @@ VoiceChat.prototype.respond = function (transcript, opts) {
         if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
         self.pending = null;
         st.chatProgress = null;
+        var hasActiveTask = !!(
+          (st.taskTracker && typeof st.taskTracker.activeTasks === 'function' && st.taskTracker.activeTasks().length > 0) ||
+          (st.agentProgress && st.agentProgress.busy === true)
+        );
+        var confirmActive = !!(st.goodbyeConfirmPending && (!st.goodbyeConfirmAt || (Date.now() - st.goodbyeConfirmAt) <= 45000));
+        if (hasActiveTask && !confirmActive) {
+          var pickedGb = pickGoodbyeWithActiveTaskText(gbLang, st.lastGoodbyeWarnIdx);
+          st.lastGoodbyeWarnIdx = pickedGb.index;
+          st.goodbyeConfirmPending = true;
+          st.goodbyeConfirmAt = Date.now();
+          self.remember('user', text);
+          self.remember('assistant', pickedGb.text);
+          recordCallEntry(st, 'assistant', pickedGb.text, 'voice');
+          st.chatDiag = {
+            ts: Date.now(), kind: 'goodbye_warn', latencyMs: latencyMs,
+            provider: model.provider, model: model.model || null, chars: pickedGb.text.length,
+          };
+          st.captions.push('status', 'voice-chat: goodbye deferred (active task)');
+          if (!st.queue.push(pickedGb.text, 0, { source: 'chat' })) {
+            releaseThinking(st, null, 'voice-chat-goodbye-warn-unspoken');
+          }
+          return { ok: true, action: 'goodbye_warn', latencyMs: latencyMs };
+        }
+        st.goodbyeConfirmPending = false;
+        st.goodbyeConfirmAt = 0;
         self.remember('user', text);
         self.remember('assistant', speech);
         st.chatDiag = {
@@ -2587,28 +3603,66 @@ VoiceChat.prototype.respond = function (transcript, opts) {
         return { ok: true, action: 'goodbye', latencyMs: latencyMs };
       }
       if (parsed.action === 'interrupt') {
-        speech = sanitizeSpeech(parsed.ack) || 'Хорошо, останавливаю текущую задачу.';
+        var wasGoodbyeConfirm = !!(st.goodbyeConfirmPending && (!st.goodbyeConfirmAt || (Date.now() - st.goodbyeConfirmAt) <= 45000));
+        st.goodbyeConfirmPending = false;
+        st.goodbyeConfirmAt = 0;
         if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
         self.pending = null;
         st.chatProgress = null;
+        var intTarget = (st.agentProgress && st.agentProgress.sessionId) || st.boundSessionId || st.conversationId;
+        var intLang = st.voice && typeof st.voice.language === 'string' ? st.voice.language : 'ru';
+        var isEnInt = String(intLang).trim().toLowerCase().indexOf('en') === 0;
+        st.chatDiag = {
+          ts: Date.now(), kind: 'interrupt', latencyMs: latencyMs,
+          provider: model.provider, model: model.model || null, chars: 0,
+        };
+        st.captions.push('status', 'voice-chat: interrupt in ' + latencyMs + 'ms');
+        if (st.taskTracker && typeof st.taskTracker.cancelByHint === 'function') {
+          Promise.resolve().then(function () {
+            return st.taskTracker.cancelByHint({ sessionId: intTarget || '' });
+          }).then(function (r) {
+            if (callGenAtStart !== ((typeof st.callGen === 'number') ? st.callGen : 0)) return;
+            if (wasGoodbyeConfirm && typeof st.beginGoodbye === 'function') {
+              var gbMsg = (r && r.ok)
+                ? (isEnInt ? 'Stopping the task and ending the call. Bye!' : 'Останавливаю задачу и завершаю звонок. До связи!')
+                : (isEnInt ? 'Could not confirm which task to stop. Ending the call — you can stop it in the chat. Bye!' : 'Не удалось точно подтвердить задачу для остановки, завершаю звонок — остановить можно в чате. До связи!');
+              self.remember('user', text);
+              self.remember('assistant', gbMsg);
+              st.beginGoodbye(gbMsg);
+              return;
+            }
+            var msgText = (r && r.ok)
+              ? (sanitizeSpeech(parsed.ack) || (isEnInt ? 'Stopping the current task.' : 'Хорошо, останавливаю текущую задачу.'))
+              : ((r && r.message) ? sanitizeSpeech(r.message) : (isEnInt ? 'Could not confirm which task is running.' : 'Не удалось подтвердить, какая задача выполняется.'));
+            self.remember('user', text);
+            self.remember('assistant', msgText);
+            recordCallEntry(st, 'assistant', msgText, 'ack');
+            if (!st.queue.push(msgText, 0, { source: 'ack' })) releaseThinking(st, null, 'voice-chat-interrupt-unspoken');
+          }).catch(function (err) {
+            self.logger.error('[dsh-voice-live:chat] interrupt failed: ' + String(err && err.message || err));
+            if (callGenAtStart === ((typeof st.callGen === 'number') ? st.callGen : 0)) {
+              releaseThinking(st, null, 'voice-chat-interrupt-error');
+            }
+          });
+          return { ok: true, action: 'interrupt', latencyMs: latencyMs };
+        }
+        speech = sanitizeSpeech(parsed.ack) || (isEnInt ? 'Stopping the current task.' : 'Хорошо, останавливаю текущую задачу.');
         self.remember('user', text);
         self.remember('assistant', speech);
         recordCallEntry(st, 'assistant', speech, 'ack');
-        st.chatDiag = {
-          ts: Date.now(), kind: 'interrupt', latencyMs: latencyMs,
-          provider: model.provider, model: model.model || null, chars: speech.length,
-        };
-        var intTarget = (st.agentProgress && st.agentProgress.sessionId) || st.boundSessionId || st.conversationId;
+        st.chatDiag.chars = speech.length;
         if (intTarget && st.threads && typeof st.threads.interrupt === 'function') {
           Promise.resolve().then(function () {
             return st.threads.interrupt(intTarget, { silent: true, keepInbox: false });
           }).catch(function (err) {
             self.logger.error('[dsh-voice-live:chat] interrupt failed: ' + String(err && err.message || err));
+            if (callGenAtStart === ((typeof st.callGen === 'number') ? st.callGen : 0)) {
+              releaseThinking(st, null, 'voice-chat-interrupt-error');
+            }
           });
         } else {
           releaseThinking(st, null, 'voice-chat-interrupt');
         }
-        st.captions.push('status', 'voice-chat: interrupt in ' + latencyMs + 'ms');
         var intQueued = st.queue.push(speech, 0, { source: 'ack' });
         if (!intQueued) releaseThinking(st, null, 'voice-chat-interrupt-unspoken');
         return { ok: true, action: 'interrupt', latencyMs: latencyMs };
@@ -2630,11 +3684,21 @@ VoiceChat.prototype.respond = function (transcript, opts) {
         var ackQueued = st.queue.push(speech, 0, { source: 'ack' });
         if (!ackQueued) releaseThinking(st, null, 'voice-chat-ack-unspoken');
         var task = parsed.task;
+        var originSid = st.boundSessionId || st.conversationId || '';
+        var trackedTask = (st.taskTracker && typeof st.taskTracker.createTask === 'function')
+          ? st.taskTracker.createTask({ originSessionId: originSid, text: task })
+          : null;
         Promise.resolve().then(function () {
-          return st.router.execute(task, { verb: 'route_current', text: task });
+          var curGen = (typeof st.callGen === 'number') ? st.callGen : 0;
+          if (curGen !== callGenAtStart) {
+            if (trackedTask && st.taskTracker) st.taskTracker.markAbortedBeforeSend(trackedTask.taskId, '');
+            return { ok: false, aborted: true, code: 'aborted_before_send' };
+          }
+          return st.router.execute(task, { verb: 'route_current', text: task, task: trackedTask });
         }).then(function (r) {
           st.captions.push('status', 'voice-chat: task ' + (r && r.ok ? 'queued for agent' : 'delivery failed'));
         }, function (err) {
+          if (trackedTask && st.taskTracker) st.taskTracker.markSendFailed(trackedTask.taskId, String(err && err.message || err));
           st.captions.push('error', 'voice-chat: task delivery failed');
           self.logger.error('[dsh-voice-live:chat] delegate failed: ' + String(err && err.message || err));
         });
@@ -2643,6 +3707,19 @@ VoiceChat.prototype.respond = function (transcript, opts) {
       speech = sanitizeSpeech(parsed.text);
       if (!speech) return fail('empty_reply');
       if (st.pendingTurns && typeof st.pendingTurns.markDelivered === 'function') st.pendingTurns.markDelivered();
+      // Keep goodbye confirmation open when the assistant itself re-asked about stopping/leaving during an active task.
+      if (st.goodbyeConfirmPending) {
+        var hasActiveTaskNow = !!(
+          (st.taskTracker && typeof st.taskTracker.activeTasks === 'function' && st.taskTracker.activeTasks().length > 0) ||
+          (st.agentProgress && st.agentProgress.busy === true)
+        );
+        if (hasActiveTaskNow && GOODBYE_CONFIRM_REASK_RE.test(speech)) {
+          st.goodbyeConfirmAt = Date.now();
+        } else {
+          st.goodbyeConfirmPending = false;
+          st.goodbyeConfirmAt = 0;
+        }
+      }
       self.pending = null;
       st.chatProgress = null;
       self.remember('user', text);
@@ -2837,8 +3914,10 @@ function registerEvents(state, ctx, logger) {
           }
         }
         if (!savedText && prevProg && prevProg.text) savedText = prevProg.text;
+        var prevWatch = state.replyWatch.get(id);
         var agentContext = {
           sessionId: id,
+          taskId: (prevWatch && typeof prevWatch.taskId === 'string') ? prevWatch.taskId : '',
           step: (prevProg && typeof prevProg.step === 'number') ? prevProg.step : 0,
           tool: (prevProg && typeof prevProg.tool === 'string') ? prevProg.tool : '',
           progressText: (prevProg && typeof prevProg.text === 'string') ? prevProg.text : '',
@@ -2894,6 +3973,9 @@ function registerEvents(state, ctx, logger) {
     try {
       var sid = session && typeof session.id === 'string' ? session.id : null;
       if (!sid) return;
+      if (state.taskTracker && typeof state.taskTracker.onSessionEvent === 'function') {
+        state.taskTracker.onSessionEvent(sid, event);
+      }
       var w = state.replyWatch.get(sid);
       if (!w) {
         var activeSid = state.boundSessionId || state.conversationId;
@@ -2961,6 +4043,28 @@ function registerEvents(state, ctx, logger) {
     } catch (e) { /* observer must never throw into session publication */ }
   });
 
+  ctx.on('agent/inbox/inserted', function (payload) {
+    try {
+      var m = payload && payload.message;
+      var agent = payload && payload.agent;
+      var id = agent && typeof agent.id === 'string' ? agent.id : null;
+      if (m && state.taskTracker && typeof state.taskTracker.onInboxInserted === 'function') {
+        state.taskTracker.onInboxInserted(id, m);
+      }
+    } catch (e) { /* ignore */ }
+  });
+
+  ctx.on('agent/inbox/discarded', function (payload) {
+    try {
+      var m = payload && payload.message;
+      var agent = payload && payload.agent;
+      var id = agent && typeof agent.id === 'string' ? agent.id : null;
+      if (m && state.taskTracker && typeof state.taskTracker.onInboxDiscarded === 'function') {
+        state.taskTracker.onInboxDiscarded(id, m);
+      }
+    } catch (e) { /* ignore */ }
+  });
+
   ctx.on('agent/inbox/claimed', function (payload) {
     try {
       var m = payload && payload.message;
@@ -2968,6 +4072,10 @@ function registerEvents(state, ctx, logger) {
       if (!msgId) return;
       var agent = payload && payload.agent;
       var id = agent && typeof agent.id === 'string' ? agent.id : null;
+      var turn = payload && typeof payload.turn === 'number' ? payload.turn : 0;
+      if (state.taskTracker && typeof state.taskTracker.onInboxClaimed === 'function') {
+        state.taskTracker.onInboxClaimed(id, m, turn);
+      }
       if (id) state.threads.claimReply(id, msgId);
       else state.threads.claimReplyByMessageId(msgId);
     } catch (e) { /* ignore */ }
@@ -3109,7 +4217,7 @@ module.exports = {
     }
   },
   "packages/orchestrator/src/index.js": {
-    deps: {"./tunnel/framing.js":"packages/orchestrator/src/tunnel/framing.js","./core/fsm.js":"packages/orchestrator/src/core/fsm.js","./core/captions.js":"packages/orchestrator/src/core/captions.js","./core/speak-queue.js":"packages/orchestrator/src/core/speak-queue.js","./core/voice-chat.js":"packages/orchestrator/src/core/voice-chat.js","./core/pending-turns.js":"packages/orchestrator/src/core/pending-turns.js","./core/idle-watchdog.js":"packages/orchestrator/src/core/idle-watchdog.js","./core/intent-router.js":"packages/orchestrator/src/core/intent-router.js","./threads/thread-manager.js":"packages/orchestrator/src/threads/thread-manager.js","./config/settings.js":"packages/orchestrator/src/config/settings.js","./calls/call-store.js":"packages/orchestrator/src/calls/call-store.js","./transport/helper-process.js":"packages/orchestrator/src/transport/helper-process.js","./transport/ws-upgrade.js":"packages/orchestrator/src/transport/ws-upgrade.js","./transport/rpc-server.js":"packages/orchestrator/src/transport/rpc-server.js","./dsh/events.js":"packages/orchestrator/src/dsh/events.js","./dsh/tool-command.js":"packages/orchestrator/src/dsh/tool-command.js","./rpc/handlers.js":"packages/orchestrator/src/rpc/handlers.js"},
+    deps: {"./tunnel/framing.js":"packages/orchestrator/src/tunnel/framing.js","./core/fsm.js":"packages/orchestrator/src/core/fsm.js","./core/captions.js":"packages/orchestrator/src/core/captions.js","./core/speak-queue.js":"packages/orchestrator/src/core/speak-queue.js","./core/voice-chat.js":"packages/orchestrator/src/core/voice-chat.js","./core/pending-turns.js":"packages/orchestrator/src/core/pending-turns.js","./core/idle-watchdog.js":"packages/orchestrator/src/core/idle-watchdog.js","./core/intent-router.js":"packages/orchestrator/src/core/intent-router.js","./core/task-tracker.js":"packages/orchestrator/src/core/task-tracker.js","./threads/thread-manager.js":"packages/orchestrator/src/threads/thread-manager.js","./config/settings.js":"packages/orchestrator/src/config/settings.js","./calls/call-store.js":"packages/orchestrator/src/calls/call-store.js","./transport/helper-process.js":"packages/orchestrator/src/transport/helper-process.js","./transport/ws-upgrade.js":"packages/orchestrator/src/transport/ws-upgrade.js","./transport/rpc-server.js":"packages/orchestrator/src/transport/rpc-server.js","./dsh/events.js":"packages/orchestrator/src/dsh/events.js","./dsh/tool-command.js":"packages/orchestrator/src/dsh/tool-command.js","./rpc/handlers.js":"packages/orchestrator/src/rpc/handlers.js"},
     fn: function (module, exports, require, __dirname) {
 'use strict';
 
@@ -3121,6 +4229,7 @@ var { VoiceChat } = require('./core/voice-chat.js');
 var { PendingTurns } = require('./core/pending-turns.js');
 var { IdleWatchdog } = require('./core/idle-watchdog.js');
 var { IntentRouter } = require('./core/intent-router.js');
+var { TaskTracker } = require('./core/task-tracker.js');
 var { ThreadManager } = require('./threads/thread-manager.js');
 var { loadPersistedVoiceSettings, registerSettings, readVoice } = require('./config/settings.js');
 var { loadCallSummariesFromDisk } = require('./calls/call-store.js');
@@ -3174,11 +4283,13 @@ function createInitialState(ctx, logger) {
     sttStatusCache: null,
     pendingGoodbye: false,
     goodbyeGen: 0,
+    callGen: 0,
     callSession: null,
     lastCallSummary: null,
     callSummaries: [],
     conversationId: null,
     replyWatch: new Map(),
+    taskTracker: null,
     conn: null,
     helper: {
       handle: null,
@@ -3218,6 +4329,7 @@ module.exports = {
     state.muted = !state.voice.enabled;
 
     state.queue = new SpeakQueue(state, { taskGapMs: 900 });
+    state.taskTracker = new TaskTracker(state, ctx, logger);
     state.threads = new ThreadManager(state, ctx);
     state.threads.refresh().catch(function () {});
     state.router = new IntentRouter(state, ctx, logger);
@@ -3238,6 +4350,7 @@ module.exports = {
       startHelper(state, ctx, pkgDir, logger);
       return function () {
         if (state.idleWatchdog) state.idleWatchdog.stop();
+        if (state.taskTracker && typeof state.taskTracker.dispose === 'function') state.taskTracker.dispose();
         stopHelper(state, logger);
       };
     });
@@ -3254,7 +4367,7 @@ module.exports = {
 
 var { TIMING, VOICE_DEFAULTS } = require('../../../shared/defaults.js');
 var { normalizeVadSensitivity, normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
-var { hasOwn, isNonEmptyString, clampInt } = require('../../../shared/text-utils.js');
+var { hasOwn, isNonEmptyString, clampInt, resolveUiLocale } = require('../../../shared/text-utils.js');
 var { readVoice, savePersistedVoiceSettings } = require('../config/settings.js');
 var { detectProviders } = require('../config/credentials.js');
 var { releaseThinking } = require('../core/fsm.js');
@@ -3268,7 +4381,21 @@ var {
 var { fetchCartesiaVoices } = require('../catalog/cartesia-voices.js');
 var { detectLocalSttStatus } = require('../stt/local-status.js');
 var { mintToken } = require('../transport/ws-upgrade.js');
-var { closeConn, stopHelper, applyPowerState, cancelPendingUtterance, extendPendingUtterance } = require('../transport/helper-process.js');
+var { closeConn, stopHelper, applyPowerState, cancelPendingUtterance, extendPendingUtterance, diagLog } = require('../transport/helper-process.js');
+
+function readUiLocale(state) {
+  try {
+    var svc = state && state.svc && state.svc.settings;
+    if (svc && typeof svc.get === 'function') {
+      var loc = svc.get('locale');
+      if (loc && typeof loc.preference === 'string' && loc.preference.trim()) {
+        return resolveUiLocale(loc.preference);
+      }
+    }
+  } catch (_) { /* ignore */ }
+  var v = state && state.voice;
+  return resolveUiLocale(v && typeof v.language === 'string' ? v.language : 'en');
+}
 
 function snapshotState(state) {
   var v = state.voice || readVoice(state);
@@ -3277,6 +4404,7 @@ function snapshotState(state) {
   }
   return {
     phase: state.fsm.phase,
+    uiLocale: readUiLocale(state),
     muted: state.muted,
     listening: state.listening,
     liveMode: state.liveMode === true,
@@ -3288,6 +4416,7 @@ function snapshotState(state) {
     agentProgress: state.agentProgress || null,
     chatProgress: state.chatProgress || null,
     pendingTurn: (state.pendingTurns && typeof state.pendingTurns.snapshot === 'function') ? state.pendingTurns.snapshot() : null,
+    tasks: (state.taskTracker && typeof state.taskTracker.snapshot === 'function') ? state.taskTracker.snapshot() : [],
     chat: state.chatDiag || null,
     captions: state.captions.recent(50),
     speaking: state.queue.active ? state.queue.active.text : '',
@@ -3333,7 +4462,16 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       if (!v.enabled) return { ok: false, error: { code: 'disabled', message: 'voice disabled' } };
       if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
       if (state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
-        return { ok: false, error: { code: 'model_paused', message: 'Рабочая модель недоступна — голосовой ввод приостановлен.' } };
+        var isEnPause = readUiLocale(state) === 'en';
+        return {
+          ok: false,
+          error: {
+            code: 'model_paused',
+            message: isEnPause
+              ? 'Active model is unavailable — voice input is paused.'
+              : 'Рабочая модель недоступна — голосовой ввод приостановлен.',
+          },
+        };
       }
       var msg = { type: 'listen.start', commit: 'vad' };
       if (args && (args.commit === 'manual' || args.commit === 'vad')) msg.commit = args.commit;
@@ -3348,6 +4486,16 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       var isResume = !!(args && (args.ifNeeded || args.resume));
       state.liveMode = !(args && args.mode === 'ptt');
       if (state.liveMode) {
+        if (!wasLiveMode || state.pendingGoodbye) {
+          state.callGen = (state.callGen || 0) + 1;
+          state.pendingGoodbye = false;
+          state.goodbyeGen = (state.goodbyeGen || 0) + 1;
+          state.goodbyeConfirmPending = false;
+          state.goodbyeConfirmAt = 0;
+        } else if (!isResume) {
+          state.goodbyeConfirmPending = false;
+          state.goodbyeConfirmAt = 0;
+        }
         ensureCallSession(state);
         if (state.idleWatchdog) {
           if (!wasLiveMode || !state.idleWatchdog.active) state.idleWatchdog.start();
@@ -3361,6 +4509,9 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.tunnel.sendJson(msg);
       state.listening = true;
       state.fsm.transition('listening', 'rpc-listen-start');
+      if (state.liveMode && state.goodbyeConfirmPending) {
+        diagLog(state, 'rpc.listen.start', { ifNeeded: !!(args && args.ifNeeded), resume: !!(args && args.resume) });
+      }
       return { ok: true };
     },
     'voice.listen.stop': function () {
@@ -3392,11 +4543,16 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
     },
     'voice.call.stop': function (args) {
       var reason = (args && args.reason === 'idle') ? 'idle' : 'stop';
+      var stopTaskId = (args && isNonEmptyString(args.stopTaskId)) ? args.stopTaskId : '';
+      // Increment callGen before clearing so late timers/replies/TTS from this call are suppressed.
+      state.callGen = (state.callGen || 0) + 1;
       if (state.idleWatchdog) state.idleWatchdog.stop();
       cancelPendingUtterance(state);
       if (state.voiceChat) state.voiceChat.cancel('call-stop');
       if (state.pendingTurns && typeof state.pendingTurns.clear === 'function') state.pendingTurns.clear('call-stop');
       state.pendingGoodbye = false;
+      state.goodbyeConfirmPending = false;
+      state.goodbyeConfirmAt = 0;
       state.goodbyeGen = (state.goodbyeGen || 0) + 1;
       state.liveMode = false;
       state.listening = false;
@@ -3410,7 +4566,41 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
         state.queue.pending.length = 0;
         state.queue.active = null;
       }
+      if (stopTaskId && state.taskTracker && typeof state.taskTracker.cancelTask === 'function') {
+        return state.taskTracker.cancelTask(stopTaskId).then(function (taskCancel) {
+          return { ok: true, taskCancel: taskCancel };
+        });
+      }
       return { ok: true };
+    },
+    'voice.tasks.list': function (args) {
+      if (!state.taskTracker || typeof state.taskTracker.snapshot !== 'function') {
+        return { ok: true, tasks: [] };
+      }
+      return { ok: true, tasks: state.taskTracker.snapshot({ sessionId: args && args.sessionId }) };
+    },
+    'voice.task.cancel': function (args) {
+      if (!args || !isNonEmptyString(args.taskId)) {
+        return { ok: false, code: 'bad_args', message: 'taskId expected' };
+      }
+      if (!state.taskTracker || typeof state.taskTracker.cancelTask !== 'function') {
+        var isEnUnavail = readUiLocale(state) === 'en';
+        return {
+          ok: false,
+          code: 'unavailable',
+          message: isEnUnavail
+            ? 'Could not confirm which task is running.'
+            : 'Не удалось подтвердить, какая задача выполняется.',
+        };
+      }
+      return state.taskTracker.cancelTask(args.taskId);
+    },
+    'voice.task.dismiss': function (args) {
+      if (!args || !isNonEmptyString(args.taskId)) {
+        return { ok: false, code: 'bad_args', message: 'taskId expected' };
+      }
+      var dismissed = !!(state.taskTracker && typeof state.taskTracker.dismiss === 'function' && state.taskTracker.dismiss(args.taskId));
+      return { ok: dismissed };
     },
     'voice.calls.list': function (args) {
       loadCallSummariesFromDisk(state);
@@ -3513,6 +4703,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
     },
     'voice.tts.cancel': function () {
       if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (state.liveMode && state.goodbyeConfirmPending) diagLog(state, 'rpc.tts.cancel');
       if (state.conn && !state.conn.closed) {
         state.queue.cancelAll();
       } else {
@@ -3525,6 +4716,13 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
     },
     'voice.agent.cancel': function (args) {
       if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (state.taskTracker && typeof state.taskTracker.cancelByHint === 'function') {
+        var hint = {
+          taskId: args && isNonEmptyString(args.taskId) ? args.taskId : '',
+          sessionId: args && isNonEmptyString(args.id) ? args.id : '',
+        };
+        return state.taskTracker.cancelByHint(hint);
+      }
       var targetId = (args && isNonEmptyString(args.id))
         ? args.id
         : (state.agentProgress && state.agentProgress.sessionId) || state.boundSessionId || state.conversationId;
@@ -3973,15 +5171,28 @@ ThreadManager.prototype.touch = function (id, patch) {
   e.lastActivity = Date.now();
 };
 
-ThreadManager.prototype.armReply = function (id, msgId) {
+ThreadManager.prototype.armReply = function (id, msgId, meta) {
   var st = this.state;
+  var m = (meta && typeof meta === 'object') ? meta : {};
+  var callGen = (typeof m.callGen === 'number') ? m.callGen : ((typeof st.callGen === 'number') ? st.callGen : 0);
+  var taskId = isNonEmptyString(m.taskId) ? String(m.taskId) : '';
   var w = st.replyWatch.get(id);
   if (!w) {
-    w = { texts: [], armedAt: Date.now(), msgId: msgId, msgIds: isNonEmptyString(msgId) ? [msgId] : [], claimed: false };
+    w = {
+      texts: [],
+      armedAt: Date.now(),
+      msgId: msgId,
+      msgIds: isNonEmptyString(msgId) ? [msgId] : [],
+      claimed: false,
+      callGen: callGen,
+      taskId: taskId,
+    };
     st.replyWatch.set(id, w);
   } else {
     if (!w.claimed) w.texts = [];
     w.armedAt = Date.now();
+    w.callGen = callGen;
+    if (taskId) w.taskId = taskId;
     if (!Array.isArray(w.msgIds)) w.msgIds = isNonEmptyString(w.msgId) ? [w.msgId] : [];
     if (isNonEmptyString(msgId) && w.msgIds.indexOf(msgId) < 0) w.msgIds.push(msgId);
   }
@@ -4099,6 +5310,12 @@ ThreadManager.prototype.speakReply = function (id) {
   if (!w || !w.claimed) return false;
   st.replyWatch.delete(id);
   if (st.agentProgress && st.agentProgress.sessionId === id) st.agentProgress = null;
+  // Never speak late replies from a closed or superseded call.
+  var curCallGen = (typeof st.callGen === 'number') ? st.callGen : 0;
+  var replyCallGen = (typeof w.callGen === 'number') ? w.callGen : curCallGen;
+  if (!st.liveMode || replyCallGen !== curCallGen) {
+    return false;
+  }
   var rawText = null;
   for (var i = w.texts.length - 1; i >= 0; i--) {
     if (isNonEmptyString(w.texts[i])) { rawText = w.texts[i]; break; }
@@ -4113,8 +5330,10 @@ ThreadManager.prototype.speakReply = function (id) {
   this.lastSpoke.set(id, { status: Date.now(), end: Date.now(), error: Date.now(), goal: Date.now() });
   var prefix = (st.conversationId === id) ? '' : ('По задаче «' + threadName(st, id) + '»: ');
   if (st.liveMode && st.voiceChat && typeof st.voiceChat.summarizeForSpeech === 'function' && needsSpeechSummary(rawText)) {
+    var summaryCallGen = curCallGen;
     st.chatProgress = { text: 'Подвожу итог…', startedAt: Date.now() };
     st.voiceChat.summarizeForSpeech(rawText).then(function (summary) {
+      if (!st.liveMode || ((typeof st.callGen === 'number') ? st.callGen : 0) !== summaryCallGen) return;
       st.chatProgress = null;
       var spokenSummary = sanitizeSpeech(summary) || compactSpeechFallback(rawText);
       if (!spokenSummary) { releaseThinking(st, id, 'summary-empty'); return; }
@@ -4126,6 +5345,7 @@ ThreadManager.prototype.speakReply = function (id) {
         releaseThinking(st, id, 'summary-unspoken');
       }
     }, function () {
+      if (!st.liveMode || ((typeof st.callGen === 'number') ? st.callGen : 0) !== summaryCallGen) return;
       st.chatProgress = null;
       var fallback = compactSpeechFallback(rawText);
       if (!fallback || !st.queue.push(prefix + fallback, 1, { source: 'task', taskId: id })) {
@@ -4149,11 +5369,17 @@ function createAgentOnce(state, ctx, options) {
   return Promise.reject(new Error('no agent factory service'));
 }
 
-ThreadManager.prototype.create = function (title, text) {
+ThreadManager.prototype.create = function (title, text, opts) {
   var self = this;
   var st = this.state;
+  var o = (opts && typeof opts === 'object') ? opts : {};
+  var task = o.task || null;
+  var deliveryTarget = (o.target === 'next-step' || o.target === 'next-turn') ? o.target : 'next-turn';
   var hasFactory = !!(st.svc.agents || st.svc.agentLoop);
-  if (!hasFactory) return Promise.resolve({ ok: false, code: 'service_unavailable', message: 'agent factory unavailable' });
+  if (!hasFactory) {
+    if (task && st.taskTracker) st.taskTracker.markSendFailed(task.taskId, 'agent factory unavailable');
+    return Promise.resolve({ ok: false, code: 'service_unavailable', message: 'agent factory unavailable' });
+  }
   var id = this.mintSessionId();
   var model = currentModel(st.svc);
   var t = isNonEmptyString(title) ? title : defaultTitle(text);
@@ -4190,35 +5416,65 @@ ThreadManager.prototype.create = function (title, text) {
     self.handles.set(id, handle);
     self.registry.set(id, { title: t, status: 'running', lastActivity: Date.now(), watching: true });
     st.captions.push('status', 'thread started: ' + t);
-    if (!st.liveMode) st.queue.push('Thread "' + t + '" started', 1);
+    var callEndedBeforeSend = task && task.deliveryOutcome === 'pending' &&
+      (typeof st.callGen === 'number') && task.callGen !== st.callGen;
+    if (task && (task.stopRequested || callEndedBeforeSend)) {
+      if (st.taskTracker) st.taskTracker.markAbortedBeforeSend(task.taskId, id);
+      return { ok: false, aborted: true, code: 'aborted_before_send', id: id, title: t, taskId: task.taskId };
+    }
+    var wakeId = '';
     if (isNonEmptyString(text)) {
       var wake = self.makeUserMessage(text);
+      wakeId = wake.id;
+      if (task && st.taskTracker && typeof st.taskTracker.prepareSend === 'function') {
+        st.taskTracker.prepareSend(task.taskId, id, wakeId);
+      }
       var live = liveAgent(st, id);
-      if (live) live.send(wake, 'next-step', true);
-      else if (handle && handle.agent && handle.agent.send) handle.agent.send(wake, 'next-step', true);
-      self.armReply(id, wake.id);
+      if (live) live.send(wake, deliveryTarget, true);
+      else if (handle && handle.agent && handle.agent.send) handle.agent.send(wake, deliveryTarget, true);
+      if (task && st.taskTracker) st.taskTracker.markSent(task.taskId, id, wakeId, deliveryTarget);
+      self.armReply(id, wake.id, task ? { callGen: task.callGen, taskId: task.taskId } : undefined);
     }
-    return { ok: true, id: id, title: t };
+    if (!st.liveMode && !task) st.queue.push('Thread "' + t + '" started', 1);
+    return { ok: true, id: id, title: t, wakeId: wakeId, taskId: task ? task.taskId : '' };
   }).catch(function (err) {
     self.registry.delete(id);
+    if (task && st.taskTracker) st.taskTracker.markSendFailed(task.taskId, String(err && err.message || err));
     st.captions.push('error', 'thread creation failed');
     return { ok: false, code: 'create_failed', message: String(err && err.message || err) };
   });
 };
 
-ThreadManager.prototype.message = function (id, text) {
+ThreadManager.prototype.message = function (id, text, opts) {
   var st = this.state;
+  var o = (opts && typeof opts === 'object') ? opts : {};
+  var task = o.task || null;
+  var deliveryTarget = (o.target === 'next-step' || o.target === 'next-turn') ? o.target : 'next-turn';
   if (!isNonEmptyString(text)) return Promise.resolve({ ok: false, code: 'bad_args', message: 'text expected' });
+  var callEndedBeforeMsg = task && task.deliveryOutcome === 'pending' &&
+    (typeof st.callGen === 'number') && task.callGen !== st.callGen;
+  if (task && (task.stopRequested || callEndedBeforeMsg)) {
+    if (st.taskTracker) st.taskTracker.markAbortedBeforeSend(task.taskId, id);
+    return Promise.resolve({ ok: false, aborted: true, code: 'aborted_before_send', id: id, taskId: task.taskId });
+  }
   var agent = liveAgent(st, id);
-  if (!agent) return Promise.resolve({ ok: false, code: 'no_such_thread', message: 'no live thread ' + id });
+  if (!agent) {
+    if (task && st.taskTracker) st.taskTracker.markSendFailed(task.taskId, 'no live thread ' + id);
+    return Promise.resolve({ ok: false, code: 'no_such_thread', message: 'no live thread ' + id });
+  }
   try {
     var wake = this.makeUserMessage(text);
-    agent.send(wake, 'next-step', true);
+    if (task && st.taskTracker && typeof st.taskTracker.prepareSend === 'function') {
+      st.taskTracker.prepareSend(task.taskId, id, wake.id);
+    }
+    agent.send(wake, deliveryTarget, true);
     this.touch(id, { watching: true });
-    this.armReply(id, wake.id);
-    if (!st.liveMode) st.queue.push('Got it.', 1);
-    return Promise.resolve({ ok: true, id: id });
+    if (task && st.taskTracker) st.taskTracker.markSent(task.taskId, id, wake.id, deliveryTarget);
+    this.armReply(id, wake.id, task ? { callGen: task.callGen, taskId: task.taskId } : undefined);
+    if (!st.liveMode && !task) st.queue.push('Got it.', 1);
+    return Promise.resolve({ ok: true, id: id, wakeId: wake.id, taskId: task ? task.taskId : '' });
   } catch (err) {
+    if (task && st.taskTracker) st.taskTracker.markSendFailed(task.taskId, String(err && err.message || err));
     return Promise.resolve({ ok: false, code: 'delivery_failed', message: String(err && err.message || err) });
   }
 };
@@ -4415,6 +5671,7 @@ module.exports = { ThreadManager: ThreadManager };
     fn: function (module, exports, require, __dirname) {
 'use strict';
 
+var fs = require('node:fs');
 var path = require('node:path');
 var { TIMING, VOICE_DEFAULTS, ENV_KEYS } = require('../../../shared/defaults.js');
 var { normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
@@ -4424,6 +5681,9 @@ var {
   isTransientSttReset,
   isGoodbyePhrase,
   goodbyeReplyText,
+  pickGoodbyeWithActiveTaskText,
+  isGoodbyeConfirmPhrase,
+  isGoodbyeStopTaskPhrase,
   classifyNonSpeech,
   isNonSpeechText,
   blessYouText,
@@ -4431,7 +5691,34 @@ var {
 var { readVoice } = require('../config/settings.js');
 var { readCartesiaApiKey, resolveGeminiKey } = require('../config/credentials.js');
 var { StreamScanner, relayBytes, sendBrowserEvent } = require('../tunnel/framing.js');
-var { recordCallEntry, finalizeCallSession } = require('../calls/call-store.js');
+var { voiceCallsDir, recordCallEntry, finalizeCallSession } = require('../calls/call-store.js');
+
+function diagLog(state, tag, data) {
+  try {
+    if (typeof process === 'undefined' || !process.env || process.env.DSH_VOICE_DIAG !== '1') return;
+    var dir = voiceCallsDir();
+    if (!dir) return;
+    var file = path.join(dir, 'voice-diag.log');
+    try {
+      var st = fs.statSync(file);
+      if (st.size > 65536) {
+        var tail = fs.readFileSync(file, 'utf8').slice(-32768);
+        fs.writeFileSync(file, tail, 'utf8');
+      }
+    } catch (_) { /* file may not exist yet */ }
+    var line = new Date().toISOString() + ' ' + tag +
+      ' live=' + (state && state.liveMode ? 1 : 0) +
+      ' gbConfirm=' + (state && state.goodbyeConfirmPending ? 1 : 0) +
+      ' pendingGb=' + (state && state.pendingGoodbye ? 1 : 0) +
+      ' phase=' + (state && state.fsm ? state.fsm.phase : '?') +
+      ' pGen=' + (state && state.goodbyePartialGen || 0) +
+      ' cGen=' + (state && state.callGen || 0) +
+      ' conn=' + (state && state.conn && !state.conn.closed ? 1 : 0) +
+      (data ? (' ' + JSON.stringify(data).slice(0, 240)) : '') + '\n';
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(file, line, 'utf8');
+  } catch (_) { /* diag must never break voice */ }
+}
 
 var enc = new TextEncoder();
 var dec = new TextDecoder();
@@ -4469,6 +5756,7 @@ function finishPendingGoodbye(state, ctx, delayMs, logger) {
   function finalize() {
     if (!state.pendingGoodbye || (state.goodbyeGen || 0) !== gen) return;
     state.pendingGoodbye = false;
+    state.callGen = (state.callGen || 0) + 1;
     state.liveMode = false;
     state.listening = false;
     if (state.idleWatchdog) state.idleWatchdog.stop();
@@ -4494,7 +5782,9 @@ function utteranceDelayOf(state) {
 }
 
 function cancelPendingUtterance(state) {
-  if (!state || !state.pendingUtterance) return;
+  if (!state) return;
+  state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+  if (!state.pendingUtterance) return;
   state.pendingUtterance.parts.length = 0;
   state.pendingUtterance.timerGen = (state.pendingUtterance.timerGen || 0) + 1;
   state.pendingUtterance.firstAt = 0;
@@ -4548,8 +5838,10 @@ function scheduleUtteranceFlush(state, ctx, logger) {
   var waitMs = Math.max(0, Math.min(delay, maxHold - elapsed));
   pu.timerGen = (pu.timerGen || 0) + 1;
   var gen = pu.timerGen;
+  var callGenAtSchedule = (typeof state.callGen === 'number') ? state.callGen : 0;
   ctx.timeout(waitMs).then(function () {
     if (!state.pendingUtterance || state.pendingUtterance.timerGen !== gen) return;
+    if (!state.liveMode || ((typeof state.callGen === 'number') ? state.callGen : 0) !== callGenAtSchedule) return;
     flushPendingUtterance(state, ctx, logger);
   }, function () {});
 }
@@ -4581,11 +5873,152 @@ function extendPendingUtterance(state, ctx, logger) {
   }
 }
 
+function hasActiveTaskForGoodbye(state) {
+  if (!state) return false;
+  if (state.taskTracker && typeof state.taskTracker.activeTasks === 'function' && state.taskTracker.activeTasks().length > 0) {
+    return true;
+  }
+  return !!(state.agentProgress && state.agentProgress.busy === true);
+}
+
+function isGoodbyeConfirmActive(state) {
+  if (!state || !state.goodbyeConfirmPending) return false;
+  if (state.goodbyeConfirmAt && (Date.now() - state.goodbyeConfirmAt) > 45000) {
+    state.goodbyeConfirmPending = false;
+    state.goodbyeConfirmAt = 0;
+    return false;
+  }
+  return true;
+}
+
+function handleGoodbyeWithTaskCheck(state, ctx, replyText, lang, logger) {
+  if (hasActiveTaskForGoodbye(state) && !isGoodbyeConfirmActive(state)) {
+    var picked = pickGoodbyeWithActiveTaskText(lang, state.lastGoodbyeWarnIdx);
+    state.lastGoodbyeWarnIdx = picked.index;
+    state.goodbyeConfirmPending = true;
+    state.goodbyeConfirmAt = Date.now();
+    diagLog(state, 'gb.warn', { text: picked.text.slice(0, 60) });
+    cancelPendingUtterance(state);
+    if (state.voiceChat && typeof state.voiceChat.cancel === 'function') state.voiceChat.cancel('goodbye-warn');
+    recordCallEntry(state, 'assistant', picked.text, 'voice');
+    if (state.captions) state.captions.push('status', 'goodbye deferred: active task running');
+    if (state.queue && typeof state.queue.push === 'function') {
+      state.queue.push(picked.text, 0, { source: 'chat' });
+    }
+    return false;
+  }
+  state.goodbyeConfirmPending = false;
+  state.goodbyeConfirmAt = 0;
+  return beginPendingGoodbye(state, ctx, replyText, logger);
+}
+
+function handleGoodbyeConfirmText(state, ctx, trimmed, candidate, lang, log) {
+  if (!isGoodbyeConfirmActive(state)) return false;
+  diagLog(state, 'gb.confirm.check', { text: String(trimmed || '').slice(0, 60) });
+  if (isGoodbyeStopTaskPhrase(trimmed)) {
+    state.goodbyeConfirmPending = false;
+    state.goodbyeConfirmAt = 0;
+    state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+    // Cut off the warning TTS immediately on barge-in (do not wait for it to finish).
+    if (state.voiceChat && typeof state.voiceChat.cancel === 'function') state.voiceChat.cancel('goodbye-stop-task');
+    if (state.queue && typeof state.queue.cancelAll === 'function') state.queue.cancelAll();
+    recordCallEntry(state, 'user', candidate, 'voice');
+    var stopCallGen = (typeof state.callGen === 'number') ? state.callGen : 0;
+    var intHintSid = (state.agentProgress && state.agentProgress.sessionId) || state.boundSessionId || state.conversationId || '';
+    var isEnGb = String(lang || 'ru').trim().toLowerCase().indexOf('en') === 0;
+    if (state.taskTracker && typeof state.taskTracker.cancelByHint === 'function') {
+      Promise.resolve().then(function () {
+        return state.taskTracker.cancelByHint({ sessionId: intHintSid });
+      }).then(function (r) {
+        if (!state.liveMode || ((typeof state.callGen === 'number') ? state.callGen : 0) !== stopCallGen) return;
+        var msg = (r && r.ok)
+          ? (isEnGb ? 'Stopping the task and ending the call. Bye!' : 'Останавливаю задачу и завершаю звонок. До связи!')
+          : (isEnGb ? 'Could not confirm which task to stop. Ending the call — you can stop it in the chat. Bye!' : 'Не удалось точно подтвердить задачу для остановки, завершаю звонок — остановить можно в чате. До связи!');
+        beginPendingGoodbye(state, ctx, msg, log);
+      }).catch(function () {
+        if (!state.liveMode || ((typeof state.callGen === 'number') ? state.callGen : 0) !== stopCallGen) return;
+        var errMsg = isEnGb ? 'Could not confirm the task stop. Ending the call — please check the chat. Bye!' : 'Не удалось подтвердить остановку задачи, завершаю звонок — проверь её в чате. До связи!';
+        beginPendingGoodbye(state, ctx, errMsg, log);
+      });
+    } else {
+      beginPendingGoodbye(state, ctx, isEnGb ? 'Ending the call. Bye!' : 'Завершаю звонок. До связи!', log);
+    }
+    return true;
+  }
+  if (isGoodbyeConfirmPhrase(trimmed) || isGoodbyePhrase(trimmed)) {
+    state.goodbyeConfirmPending = false;
+    state.goodbyeConfirmAt = 0;
+    state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+    if (state.voiceChat && typeof state.voiceChat.cancel === 'function') state.voiceChat.cancel('goodbye-confirm');
+    recordCallEntry(state, 'user', candidate, 'voice');
+    beginPendingGoodbye(state, ctx, goodbyeReplyText(lang), log);
+    return true;
+  }
+  return false;
+}
+
+function scheduleGoodbyePartialCommit(state, ctx, rawText, lang, log) {
+  var trimmed = String(rawText || '').trim();
+  state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+  if (!trimmed || !state.liveMode || state.pendingGoodbye) return;
+  var confirmOpen = isGoodbyeConfirmActive(state);
+  var matches = confirmOpen
+    ? (isGoodbyeStopTaskPhrase(trimmed) || isGoodbyeConfirmPhrase(trimmed) || isGoodbyePhrase(trimmed))
+    : isGoodbyePhrase(trimmed);
+  if (!matches) {
+    diagLog(state, 'gb.partial.nomatch', { text: trimmed.slice(0, 60), confirmOpen: confirmOpen });
+    return;
+  }
+  var gen = state.goodbyePartialGen;
+  var callGenAt = (typeof state.callGen === 'number') ? state.callGen : 0;
+  var commitWaitMs = confirmOpen ? 550 : 1200;
+  var fallbackWaitMs = confirmOpen ? 300 : 350;
+  diagLog(state, 'gb.partial.schedule', { gen: gen, text: trimmed.slice(0, 60), confirmOpen: confirmOpen, commitWaitMs: commitWaitMs });
+  var timeoutP;
+  try {
+    timeoutP = ctx.timeout(commitWaitMs);
+  } catch (err) {
+    diagLog(state, 'gb.partial.err', { err: String(err && err.message || err) });
+    if (log && typeof log.error === 'function') log.error('[dsh-voice-live] goodbye partial timer failed: ' + String(err && err.message || err));
+    return;
+  }
+  timeoutP.then(function () {
+    if (!state.liveMode || state.pendingGoodbye) { diagLog(state, 'gb.partial.abort', { at: 'commit', gen: gen, why: 'not_live_or_ending' }); return; }
+    if (state.goodbyePartialGen !== gen || ((typeof state.callGen === 'number') ? state.callGen : 0) !== callGenAt) { diagLog(state, 'gb.partial.abort', { at: 'commit', gen: gen, why: 'gen_mismatch' }); return; }
+    if (confirmOpen && !isGoodbyeConfirmActive(state)) { diagLog(state, 'gb.partial.abort', { at: 'commit', gen: gen, why: 'confirm_closed' }); return; }
+    if (!confirmOpen && state.pendingUtterance && state.pendingUtterance.parts && state.pendingUtterance.parts.length) { diagLog(state, 'gb.partial.abort', { at: 'commit', gen: gen, why: 'has_buffered' }); return; }
+    if (state.conn && !state.conn.closed && state.tunnel && typeof state.tunnel.sendJson === 'function') {
+      try { state.tunnel.sendJson({ type: 'listen.commit' }); diagLog(state, 'gb.partial.commit', { gen: gen }); } catch (e) { diagLog(state, 'gb.partial.commit.err', { err: String(e && e.message || e) }); }
+    }
+    return ctx.timeout(fallbackWaitMs).then(function () {
+      if (!state.liveMode || state.pendingGoodbye) { diagLog(state, 'gb.partial.abort', { at: 'fire', gen: gen, why: 'not_live_or_ending' }); return; }
+      if (state.goodbyePartialGen !== gen || ((typeof state.callGen === 'number') ? state.callGen : 0) !== callGenAt) { diagLog(state, 'gb.partial.abort', { at: 'fire', gen: gen, why: 'gen_mismatch' }); return; }
+      if (confirmOpen) {
+        if (!isGoodbyeConfirmActive(state)) { diagLog(state, 'gb.partial.abort', { at: 'fire', gen: gen, why: 'confirm_closed' }); return; }
+        diagLog(state, 'gb.partial.fire', { gen: gen, mode: 'confirm', text: trimmed.slice(0, 60) });
+        handleGoodbyeConfirmText(state, ctx, trimmed, trimmed, lang, log);
+        return;
+      }
+      if (state.pendingUtterance && state.pendingUtterance.parts && state.pendingUtterance.parts.length) { diagLog(state, 'gb.partial.abort', { at: 'fire', gen: gen, why: 'has_buffered' }); return; }
+      diagLog(state, 'gb.partial.fire', { gen: gen, mode: 'standalone', text: trimmed.slice(0, 60) });
+      state.lastPartialGoodbyeAt = Date.now();
+      state.lastPartialGoodbyeText = trimmed.toLowerCase().replace(/^["'«»„“]+|["'«»„“]+$/g, '').replace(/[.!?,…;:—–-]+$/g, '').trim();
+      state.lastPartial = '';
+      recordCallEntry(state, 'user', trimmed, 'voice');
+      handleGoodbyeWithTaskCheck(state, ctx, goodbyeReplyText(lang), lang, log);
+    });
+  }).catch(function (err) {
+    diagLog(state, 'gb.partial.err', { err: String(err && err.message || err) });
+    if (log && typeof log.error === 'function') log.error('[dsh-voice-live] goodbye partial timer failed: ' + String(err && err.message || err));
+  });
+}
+
 function beginPendingGoodbye(state, ctx, replyText, logger) {
   if (!state || state.pendingGoodbye) return false;
   var log = logger || console;
   var lang = state.voice && state.voice.language;
   cancelPendingUtterance(state);
+  if (state.voiceChat && typeof state.voiceChat.cancel === 'function') state.voiceChat.cancel('goodbye');
   state.listening = false;
   state.pendingGoodbye = true;
   state.goodbyeGen = (state.goodbyeGen || 0) + 1;
@@ -4646,9 +6079,12 @@ function peekWsFrame(state, ctx, payload, logger) {
     state.lastError = '';
     var nonSpeech = state.liveMode ? classifyNonSpeech(obj.text) : null;
     if (nonSpeech === 'noise') {
+      diagLog(state, 'stt.committed.noise', { text: obj.text.slice(0, 60) });
       state.captions.push('status', 'non-speech ignored: ' + obj.text);
       return;
     }
+    state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+    diagLog(state, 'stt.committed', { text: obj.text.slice(0, 60) });
     if (nonSpeech === 'sneeze') {
       state.captions.push('status', 'sneeze detected: ' + obj.text);
       state.queue.push(blessYouText(lang), 1, { source: 'system' });
@@ -4676,9 +6112,20 @@ function peekWsFrame(state, ctx, payload, logger) {
         }
       }
       var candidate = pu.parts.length ? (pu.parts.join(' ') + ' ' + trimmed) : trimmed;
+      var normCommit = trimmed.toLowerCase().replace(/[.!?,…;:—–-]+$/g, '').trim();
+      if (state.lastPartialGoodbyeAt && (Date.now() - state.lastPartialGoodbyeAt) < 1500 && state.lastPartialGoodbyeText === normCommit) {
+        state.lastPartialGoodbyeAt = 0;
+        state.lastPartialGoodbyeText = '';
+        return;
+      }
+      state.lastPartialGoodbyeAt = 0;
+      state.lastPartialGoodbyeText = '';
+      if (handleGoodbyeConfirmText(state, ctx, trimmed, candidate, lang, log)) {
+        return;
+      }
       if (isGoodbyePhrase(candidate) || isGoodbyePhrase(trimmed)) {
         recordCallEntry(state, 'user', candidate, 'voice');
-        beginPendingGoodbye(state, ctx, goodbyeReplyText(lang), log);
+        handleGoodbyeWithTaskCheck(state, ctx, goodbyeReplyText(lang), lang, log);
         return;
       }
       pu.parts.push(trimmed);
@@ -4717,6 +6164,14 @@ function peekWsFrame(state, ctx, payload, logger) {
       }
     }
     if (isTransientSttReset(state.lastError)) state.lastError = '';
+    if (rawPartial.trim()) diagLog(state, 'stt.partial', { text: rawPartial.slice(0, 60), hasBuffered: hasBuffered });
+    if (state.liveMode && !hasBuffered && rawPartial.trim()) {
+      if (!isNonSpeechText(rawPartial)) {
+        scheduleGoodbyePartialCommit(state, ctx, rawPartial, lang, log);
+      }
+    } else if (hasBuffered) {
+      state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+    }
     if (!state.lastPartial && state.queue && typeof state.queue.pump === 'function') state.queue.pump();
     return;
   }
@@ -4730,9 +6185,12 @@ function peekWsFrame(state, ctx, payload, logger) {
     return;
   }
   if (type === 'stt.fallback') {
+    var isEnFb = String(lang || 'ru').trim().toLowerCase().indexOf('en') === 0;
     var fbMsg = isNonEmptyString(obj.message)
       ? obj.message
-      : 'Gemini сейчас недоступен, перехожу на локальное распознавание речи.';
+      : (isEnFb
+        ? 'Gemini is currently unavailable; switching to local speech recognition.'
+        : 'Gemini сейчас недоступен, перехожу на локальное распознавание речи.');
     state.sttBackend = {
       active: 'whisper',
       model: typeof obj.model === 'string' ? obj.model : 'faster-whisper:large-v3',
@@ -4770,9 +6228,10 @@ function peekWsFrame(state, ctx, payload, logger) {
     return;
   }
   if (type === 'tts.fallback') {
+    var isEnTtsFb = String(lang || 'ru').trim().toLowerCase().indexOf('en') === 0;
     var ttsFbMsg = isNonEmptyString(obj.message)
       ? obj.message
-      : 'Переключаюсь на резервную озвучку…';
+      : (isEnTtsFb ? 'Switching to backup voice…' : 'Переключаюсь на резервную озвучку…');
     state.ttsBackend = {
       active: (obj.to === 'cartesia' || obj.to === 'edge' || obj.to === 'silero') ? obj.to : 'gemini',
       model: typeof obj.model === 'string' ? obj.model : '',
@@ -4978,6 +6437,9 @@ module.exports = {
   installedHelperPath: installedHelperPath,
   writeCtrl: writeCtrl,
   closeConn: closeConn,
+  diagLog: diagLog,
+  hasActiveTaskForGoodbye: hasActiveTaskForGoodbye,
+  handleGoodbyeWithTaskCheck: handleGoodbyeWithTaskCheck,
   beginPendingGoodbye: beginPendingGoodbye,
   cancelPendingUtterance: cancelPendingUtterance,
   extendPendingUtterance: extendPendingUtterance,
@@ -5917,9 +7379,9 @@ function computeBargeInThreshold(playEnergy, speakerMuted, vadSensitivity) {
   if (speakerMuted) {
     return 0.012 + strict * 0.028;
   }
-  var baseFloor = 0.018 + strict * 0.047;
-  var base = 0.014 + strict * 0.038;
-  var echoGain = 0.04 + strict * 0.10;
+  var baseFloor = 0.016 + strict * 0.044;
+  var base = 0.012 + strict * 0.036;
+  var echoGain = 0.018 + strict * 0.08;
   return Math.max(baseFloor, base + pe * echoGain);
 }
 
@@ -6017,9 +7479,9 @@ var TIMING = Object.freeze({
   IDLE_WARN_MS: 10 * 60 * 1000,
   IDLE_DROP_MS: 2 * 60 * 1000,
   BARGE_IN_GRACE_MS: 350,
-  BARGE_IN_HOLD_MS: 200,
-  BARGE_IN_PREROLL_MAX: 7,
-  BARGE_IN_VERIFY_MS: 1400,
+  BARGE_IN_HOLD_MS: 128,
+  BARGE_IN_PREROLL_MAX: 12,
+  BARGE_IN_VERIFY_MS: 2600,
 });
 
 var WHISPER_MODEL_SIZES = Object.freeze({
@@ -6183,6 +7645,12 @@ function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+function resolveUiLocale(raw) {
+  var s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s && s.split(/[-_]/)[0] === 'ru') return 'ru';
+  return 'en';
+}
+
 function isNonEmptyString(v) {
   return typeof v === 'string' && v.length > 0;
 }
@@ -6269,7 +7737,7 @@ function compactSpeechFallback(rawText) {
 
 function isGoodbyePhrase(transcript) {
   if (!isNonEmptyString(transcript)) return false;
-  var t = transcript.trim().toLowerCase().replace(/[.!?,…;:—–-]+$/g, '').trim();
+  var t = transcript.trim().toLowerCase().replace(/^["'«»„“]+|["'«»„“]+$/g, '').replace(/[.!?,…;:—–-]+$/g, '').trim();
   t = t.replace(/^(?:(?:ну|ладно|окей|ок|хорошо|вс[её]|давай|так|понятно|ясно|отлично|супер|спасибо(?:\s+большое)?|большое\s+спасибо|благодарю|извини|прости|ok|okay|alright|well|thanks|thank\s+you)[,.\s]+)+/i, '').trim();
   t = t.replace(/(?:[,.\s]+(?:спасибо(?:\s+большое)?|большое\s+спасибо|благодарю|пока[\s-]+пока|пока|хорошего\s+(?:дня|вечера)|удачи|всего\s+доброго|всего\s+хорошего|спокойной\s+ночи|доброй\s+ночи|до\s+связи|до\s+встречи|до\s+скорого|до\s+завтра|счастливо|давай|ага|угу|thanks|thank\s+you|bye[\s-]+bye|bye))+$/i, '').trim();
   return /^(?:пока|пока[\s-]+пока|до\s+связи|до\s+свидания|до\s+завтра|до\s+встречи|до\s+скорого|прощай(?:те)?|всего\s+доброго|всего\s+хорошего|хорошего\s+(?:дня|вечера)|увидимся|услышимся|созвонимся|спишемся|счастливо|спокойной\s+ночи|доброй\s+ночи|бывай|отбой|конец\s+связи|закругляемся|хватит\s+на\s+сегодня|на\s+сегодня\s+вс[её]|отключайся|отключись|выключайся|выключись|можешь\s+отключаться|можешь\s+выключаться|ложись\s+спать|заверши(?:ть|м)?\s+(?:разговор|лайв(?:\s+чат)?|звонок|вызов|сессию|диалог)|выключи(?:ть|м)?\s+(?:лайв(?:\s+чат)?|звонок|вызов|голос)|положи(?:ть)?\s+трубку|сбрось\s+(?:звонок|вызов)|bye|bye[\s-]+bye|goodbye|good\s+bye|see\s+you(?:\s+(?:later|soon|tomorrow))?|talk\s+to\s+you\s+later|good\s+night|have\s+a\s+(?:good|nice)\s+(?:day|night|evening)|hang\s+up|end\s+(?:the\s+)?(?:voice|call|live|chat))$/.test(t);
@@ -6279,6 +7747,42 @@ function goodbyeReplyText(language) {
   var lang = typeof language === 'string' ? language.trim().toLowerCase().split('-')[0] : 'ru';
   if (lang === 'en') return 'Bye! Let me know whenever you need me.';
   return 'До связи! Если понадоблюсь — зови.';
+}
+
+var GOODBYE_ACTIVE_TASK_RU = Object.freeze([
+  'До связи — но задача ещё выполняется, и после отбоя она продолжит идти. Если нужно её остановить, так и скажи; если оставляем — просто подтверди, и расходимся.',
+  'Пока не прощаюсь: текущая работа ещё не закончена и пойдёт дальше в фоне. Могу остановить её по команде — или подтверди, и завершим звонок.',
+  'Ладно, на связи — только учти, задача сейчас в процессе и продолжит работу без звонка. Остановить её или всё-таки расходимся?',
+  'Хорошо, можем заканчивать, но задача пока идёт и останется работать в фоне. Скажи, если её нужно прервать, либо подтверди, что расходимся.',
+]);
+
+var GOODBYE_ACTIVE_TASK_EN = Object.freeze([
+  'Before we hang up: a task is still running and will continue in the background. Tell me if you want me to stop it, or confirm and we will wrap up.',
+  'Just a heads-up before we say bye — your current task is still in progress and will keep going. Say stop if I should cancel it, or confirm and we can end the call.',
+  'Got it, though a task is still active and will carry on after the call. Want me to stop it, or should we go ahead and disconnect?',
+]);
+
+function pickGoodbyeWithActiveTaskText(language, lastIndex) {
+  var lang = typeof language === 'string' ? language.trim().toLowerCase().split('-')[0] : 'ru';
+  var list = lang === 'en' ? GOODBYE_ACTIVE_TASK_EN : GOODBYE_ACTIVE_TASK_RU;
+  if (list.length <= 1) return { index: 0, text: list[0] };
+  var idx = Math.floor(Math.random() * list.length);
+  if (typeof lastIndex === 'number' && idx === lastIndex) {
+    idx = (idx + 1 + Math.floor(Math.random() * (list.length - 1))) % list.length;
+  }
+  return { index: idx, text: list[idx] };
+}
+
+function isGoodbyeConfirmPhrase(transcript) {
+  if (!isNonEmptyString(transcript)) return false;
+  var t = transcript.trim().toLowerCase().replace(/^["'«»„“]+|["'«»„“]+$/g, '').replace(/[.!?,…;:—–-]+$/g, '').trim();
+  return /^(?:(?:да|ага|угу|ок|окей|ладно|хорошо|подтверждаю|конечно|верно|именно|yes|yeah|yep|ok|okay|sure|confirm(?:ed)?)[,.\s]+)*(?:да|ага|угу|ок|окей|ладно|хорошо|подтверждаю|конечно|верно|именно|расходимся|прощаемся|оставляем|оставь(?:те)?(?:\s+(?:е[её]|работать|в\s+фоне|идти))?|пусть\s+(?:идёт|идет|работает|доделывает(?:ся)?|выполняется)|не\s+надо\s+останавливать|вс[её]\s+равно\s+(?:пока|завершай|выключай|расходимся)|завершай(?:те)?|завершаем|заканчивай(?:те)?|заканчиваем|отключай(?:ся|тесь)|давайте?\s+расходиться|пока(?:[\s-]+пока)?|до\s+связи|до\s+свидания|yes|yeah|yep|ok|okay|sure|confirm(?:ed)?|leave\s+it|keep\s+it\s+running|let\s+it\s+run|go\s+ahead|wrap\s+up|end\s+(?:the\s+)?call)(?:[,.\s]+(?:расходимся|прощаемся|оставляем|пусть\s+(?:идёт|идет|работает)|пока(?:[\s-]+пока)?|завершай(?:те)?|завершаем|bye|wrap\s+up))*$/.test(t);
+}
+
+function isGoodbyeStopTaskPhrase(transcript) {
+  if (!isNonEmptyString(transcript)) return false;
+  var t = transcript.trim().toLowerCase().replace(/^["'«»„“]+|["'«»„“]+$/g, '').replace(/[.!?,…;:—–-]+$/g, '').trim();
+  return /^(?:(?:да|ага|угу|окей|ок|ладно|хорошо|пожалуйста|yes|yeah|yep|ok|okay|please)[,.\s]+)*(?:(?:да|ну)[,.\s]+)?(?:(?:задачу|е[её]|работу|выполнение|процесс)\s+(?:надо|нужно|стоит)\s+(?:остановить|прервать|отменить|выключить|завершить|закрыть)|(?:надо|нужно)\s+(?:остановить|прервать|отменить|завершить|закрыть)(?:\s+(?:задачу|е[её]|работу|выполнение|процесс))?|(?:останови(?:те|ть)?|прерви(?:те)?|отмени(?:те|ть)?|выключи(?:те)?|прекрати(?:те)?|стоп)(?:\s+(?:е[её]|эту|текущую|активную|задачу|работу|выполнение|процесс|и\s+(?:заверши|отключи|выключай|расходимся)(?:\s+(?:звонок|диалог|разговор))?))*|(?:заверши(?:те|ть)?|завершай(?:те)?|закрой(?:те)?|выруби(?:те)?|сбрось(?:те)?)\s+(?:е[её]|эту|текущую|активную|задачу|работу|выполнение|процесс)(?:\s+и\s+(?:заверши|отключи|выключай|расходимся)(?:\s+(?:звонок|диалог|разговор))?)?|(?:stop|cancel|interrupt|abort|kill|finish|end)(?:\s+(?:it|the\s+task|task|that|the\s+job))?)(?:[,\s]+(?:пожалуйста|please|и\s+(?:заверши(?:м|ть)?|расходимся|отключайся)(?:\s+(?:звонок|диалог|разговор))?))?$/.test(t);
 }
 
 function classifyNonSpeech(text) {
@@ -6435,10 +7939,19 @@ function deterministicRoute(transcript) {
     };
   }
 
+  // Explicit speech-only silence commands must never cancel a running agent task.
+  if (/^(?:(?:пожалуйста|please)[,\s]+)?(?:замолчи(?:те)?|помолчи(?:те)?|тихо|тише|не\s+говори(?:те)?|хватит\s+говорить|перестань\s+говорить|прерви\s+речь|останови\s+озвучку|выключи\s+звук|quiet|be\s+quiet|shut\s+up|stop\s+talking|shush|hush)(?:[,\s]+(?:пожалуйста|please))?[.!?]*$/i.test(text)) {
+    return { verb: 'interrupt', speechOnly: true };
+  }
+
   var stopRe = new RegExp('^' + polite + '?(?:stop|cancel|interrupt|halt|pause)(?:\\s+(?:the|this))?(?:\\s+(?:current|active))?(?:\\s+(?:thread|task|agent|work|session))?(?:\\s+(?:called|named|about))?(?:\\s+(.+?))?[.!?]*$', 'i');
   var stop = text.match(stopRe);
   if (stop && (/^(?:please\s+)?(?:stop|cancel|interrupt|halt|pause)[.!?]*$/i.test(text) || /\b(?:thread|task|agent|work|session)\b/i.test(text))) {
-    return { verb: 'interrupt', threadTitle: isNonEmptyString(stop[1]) ? stop[1].trim() : undefined };
+    var hasEnTarget = /\b(?:thread|task|agent|work|session)\b/i.test(text);
+    return Object.assign(
+      { verb: 'interrupt', threadTitle: isNonEmptyString(stop[1]) ? stop[1].trim() : undefined },
+      hasEnTarget ? { explicit: true } : {}
+    );
   }
 
   var statusRe = new RegExp('^' + polite + '?(?:' +
@@ -6453,8 +7966,12 @@ function deterministicRoute(transcript) {
   if (/^(?:(?:please|can you|could you|would you)\s+)?(?:tell|notify|update)(?:\s+me)?(?:,\s*(?:um|uh),?)?\s+when\s+there(?:['’]s| is)\s+progress[.!?]*$/i.test(text)) {
     return { verb: 'status' };
   }
-  if (/^(?:пожалуйста[,\s]+)?(?:стоп|хватит|прерви(?:те)?|останови(?:те|ть)?|отмени(?:те|ть)?|прекрати(?:те|ть)?|перестань(?:те)?|не\s+делай(?:те)?)(?:\s+(?:уже|всё|все|выполнять|работать))?(?:\s+(?:текущую|активную|эту|последнюю))?(?:\s+(?:задачу|тред|агента|сессию|работу|действие|выполнение))?(?:[,\s]+пожалуйста)?[.!?]*$/i.test(text)) {
-    return { verb: 'interrupt' };
+  var ruStopM = text.match(/^(?:пожалуйста[,\s]+)?(?:стоп|хватит|прерви(?:те)?|останови(?:те|ть)?|отмени(?:те|ть)?|прекрати(?:те|ть)?|перестань(?:те)?|не\s+делай(?:те)?)(?:\s+(?:уже|всё|все|выполнять|работать))?(?:\s+(?:текущую|активную|эту|последнюю))?(?:\s+(задачу|тред|агента|сессию|работу|действие|выполнение))?(?:[,\s]+пожалуйста)?[.!?]*$/i);
+  if (ruStopM) {
+    return ruStopM[1] ? { verb: 'interrupt', explicit: true } : { verb: 'interrupt' };
+  }
+  if (/^(?:пожалуйста[,\s]+)?(?:заверши(?:те|ть)?|завершай(?:те)?|закрой(?:те)?)\s+(?:(?:эту|текущую|активную|последнюю)\s+)?(?:задачу|тред|агента|работу|выполнение|процесс)(?:[,\s]+пожалуйста)?[.!?]*$/i.test(text)) {
+    return { verb: 'interrupt', explicit: true };
   }
   if (/^(?:пожалуйста[,\s]+)?(?:статус|какой\s+статус|что\s+(?:сейчас\s+)?(?:происходит|запущено|работает|идёт|идет)|есть\s+прогресс|как\s+дела\s+с\s+(?:задачей|тредом))(?:[,\s]+пожалуйста)?[.!?]*$/i.test(text)) {
     return { verb: 'status' };
@@ -6465,6 +7982,7 @@ function deterministicRoute(transcript) {
 module.exports = {
   hasOwn: hasOwn,
   isNonEmptyString: isNonEmptyString,
+  resolveUiLocale: resolveUiLocale,
   clampInt: clampInt,
   COMMIT_HASH_RE: COMMIT_HASH_RE,
   TECH_NOISE_RE: TECH_NOISE_RE,
@@ -6476,6 +7994,11 @@ module.exports = {
   compactSpeechFallback: compactSpeechFallback,
   isGoodbyePhrase: isGoodbyePhrase,
   goodbyeReplyText: goodbyeReplyText,
+  pickGoodbyeWithActiveTaskText: pickGoodbyeWithActiveTaskText,
+  isGoodbyeConfirmPhrase: isGoodbyeConfirmPhrase,
+  isGoodbyeStopTaskPhrase: isGoodbyeStopTaskPhrase,
+  GOODBYE_ACTIVE_TASK_RU: GOODBYE_ACTIVE_TASK_RU,
+  GOODBYE_ACTIVE_TASK_EN: GOODBYE_ACTIVE_TASK_EN,
   classifyNonSpeech: classifyNonSpeech,
   isNonSpeechText: isNonSpeechText,
   blessYouText: blessYouText,

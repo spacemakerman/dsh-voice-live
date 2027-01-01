@@ -1,7 +1,26 @@
 # Project Status
 
 **Plugin:** `dsh-voice-live` (`1.0.0-alpha.1`, unreleased)
-**Runtime:** Node.js >= 22, zero runtime dependencies, verified on DSH Desktop 0.4.0-rc.1 (`std:timer`).
+**Runtime:** Node.js >= 22, zero runtime dependencies, verified on DSH Desktop 0.4.0-rc.2 (`std:timer`).
+
+## Glow visibility (offline regression coverage)
+
+DSH Desktop 0.4.0-rc.1 keeps shell.overlay alive when ui-layout replaces
+the conversation with a global panel (e.g. Plugins or Automation). The
+session IDs can still match. The bundled ui-settings-general dialog instead
+uses `data-shortcut-modal="settings"` over a mounted conversation.
+
+Watching only the dismissing click missed delayed navigation. The renderer
+now requires a mounted, measured call panel, never viewport or composer-only
+coordinates. The floating pill works independently. While the dock exists,
+window blur, document hiding, global panels and modal dialogs suspend effects
+and hints and close both small popovers without changing drawer preferences.
+Return remeasures the panel and restores the selected mode and brightness.
+
+Desktop check pending: open the glow controls with the voice drawer collapsed
+and expanded. Visit Automation directly and via Plugins, including after
+dismissal, then return via the pill. Check modal settings, Alt+Tab, minimize,
+other chats, grid/aurora/hybrid/off and captions during playback.
 
 ## Working
 
@@ -18,7 +37,11 @@
 - Multi-provider TTS with automatic fallback (**`Cartesia → Gemini → Edge TTS → Silero`**): Gemini REST TTS (`gemini-3.8-flash-lite-tts` default, default voice `Aoede`), Cartesia Sonic (`sonic-3.6` default, paginated catalog + filters), optional free Edge TTS via warm Python daemon (unofficial Microsoft endpoint), and optional local offline Russian Silero TTS (`silero:v4_ru`, official `models.silero.ai` only, CC BY-NC 4.0).
 - Source-aware speech arbitration (`SpeakQueue` + `VoiceChat` + `ThreadManager`): task completions wait cleanly behind active dialog, never overwrite in-flight speech, deduplicate identical summaries, and add a brief transition lead-in (see [ADR 0004](./adr/0004-speech-arbitration-chat-vs-task.md)).
 - Atomic settings persistence (`~/.dsh/voice-live-settings.json`, silent fallback read from legacy `~/.dsh/voice-mode-settings.json`).
-- Soft pause-and-verify barge-in, non-speech filtering, pitch-preserving speed control (0.5x–2.5x), speaker mute, neutral model-switch status bar with auto-reconnect.
+- Safe delegated task cancellation (`TaskTracker` with `next-turn` isolation, `agent.inbox.remove`, `keepInbox: true`, `turn/end` confirmation, DSH `0.4.0-rc.2` synthetic snapshot filtering, and `VoiceChat` truth reporting).
+- Natural goodbye-during-active-task flow with varied non-repeating warnings, mid-warning barge-in (`"пока"`, `"завершай задачу"`), `listen.commit` flushing with `tinyasr` leading/trailing silence padding (`400 ms` / `600 ms`), echo dedup, and guaranteed confirmation + `releaseThinking()` on interrupt.
+- Adaptive UI locale binding (`resolveUiLocale` reading DSH `locale`: `ru` → `ru`, `en` → `en`, others → `en`) wired into `LiveCallButton` tooltips/hint, sidebar tab title/guide, `voice.state.get`, and recent host status/error strings (`voice.language` still controls spoken replies/STT).
+- Soft pause-and-verify barge-in (`BARGE_IN_HOLD_MS: 128`, `BARGE_IN_VERIFY_MS: 2600`, `1050 ms` commit wait, `>= 800 ms` pre-roll), non-speech filtering, pitch-preserving speed control (0.5x–2.5x), speaker mute, neutral model-switch status bar with auto-reconnect.
+- Long-press (`550 ms`) on DSH's native square Stop button while no voice call is active starts/re-joins voice chat without stopping the running task (short click keeps native Stop behavior); covered by the toggleable onboarding hints (`stop_long_press`).
 - Dock aligned to working chat column width (`--dsh-chat-content-width`), crisp Lucide-style `24×24` icons, double-click glow settings popover (4 modes + brightness slider, slim rails), synchronized flowing left↔right glow & dot grid visible through translucent dock gradient.
 - Call summaries saved to `~/.dsh/voice-calls/call-*.md`, pinned chronologically in chat (`name: 'voice-call'`), viewable in DSH Right Sidebar.
 
@@ -26,4 +49,5 @@
 
 - Cartesia `<select>` renders all ~1037 voices without search/virtualization.
 - Optional UX polish: mark `Edge TTS` as `(не установлен)` in the model selector when `edge_tts` is absent from Python.
-- Live DSH Desktop check needed for Edge TTS fallback and speech arbitration after restart.
+- Live DSH Desktop check needed for Edge TTS fallback, speech arbitration after restart, and switching DSH UI locale to verify dynamic `ru`/`en` switching.
+- Full UI i18n dictionary for older settings, dock, and sidebar screens (recent additions and host status/error strings are already localized for `ru`/`en`).

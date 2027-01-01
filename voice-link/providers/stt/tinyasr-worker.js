@@ -124,7 +124,10 @@ async function runWorker() {
   let sessionLang = 'ru';
   let carry = null;
   let lastPartial = '';
+  let hadAudio = false;
   let stopped = false;
+  const LEAD_SILENCE = new Float32Array(6400); // 400 ms @ 16 kHz — primes silero_vad/Zipformer before short barge-in words
+  const TAIL_SILENCE = new Float32Array(9600); // 600 ms @ 16 kHz — lets short words flush cleanly before finish()
 
   const post = (msg) => {
     try { parentPort.postMessage(msg); } catch (_) { /* ignore */ }
@@ -172,6 +175,10 @@ async function runWorker() {
   function flushSession(reopen) {
     if (!rt || !sessionPtr) return;
     try {
+      if (hadAudio) {
+        const tailJson = rt.withPcm(TAIL_SILENCE, (ptr) => rt.str(rt.x.tinyasr_session_push(sessionPtr, ptr, TAIL_SILENCE.length)));
+        emitEvents(tailJson);
+      }
       const jsonText = rt.str(rt.x.tinyasr_session_finish(sessionPtr));
       emitEvents(jsonText);
     } finally {
@@ -179,6 +186,7 @@ async function runWorker() {
       sessionPtr = 0;
       lastPartial = '';
       carry = null;
+      hadAudio = false;
     }
     if (reopen && modelPtr && !stopped) {
       sessionPtr = createSession();
@@ -258,6 +266,11 @@ async function runWorker() {
         const conv = pcm16ToFloat32(raw, carry);
         carry = conv.nextCarry;
         if (!conv.floats.length) return;
+        if (!hadAudio) {
+          const leadJson = rt.withPcm(LEAD_SILENCE, (ptr) => rt.str(rt.x.tinyasr_session_push(sessionPtr, ptr, LEAD_SILENCE.length)));
+          emitEvents(leadJson);
+          hadAudio = true;
+        }
         const jsonText = rt.withPcm(conv.floats, (ptr) => rt.str(rt.x.tinyasr_session_push(sessionPtr, ptr, conv.floats.length)));
         emitEvents(jsonText);
       } else if (msg.type === 'commit') {

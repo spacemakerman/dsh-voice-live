@@ -8,6 +8,12 @@ function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+function resolveUiLocale(raw) {
+  var s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s && s.split(/[-_]/)[0] === 'ru') return 'ru';
+  return 'en';
+}
+
 function isNonEmptyString(v) {
   return typeof v === 'string' && v.length > 0;
 }
@@ -94,7 +100,7 @@ function compactSpeechFallback(rawText) {
 
 function isGoodbyePhrase(transcript) {
   if (!isNonEmptyString(transcript)) return false;
-  var t = transcript.trim().toLowerCase().replace(/[.!?,…;:—–-]+$/g, '').trim();
+  var t = transcript.trim().toLowerCase().replace(/^["'«»„“]+|["'«»„“]+$/g, '').replace(/[.!?,…;:—–-]+$/g, '').trim();
   t = t.replace(/^(?:(?:ну|ладно|окей|ок|хорошо|вс[её]|давай|так|понятно|ясно|отлично|супер|спасибо(?:\s+большое)?|большое\s+спасибо|благодарю|извини|прости|ok|okay|alright|well|thanks|thank\s+you)[,.\s]+)+/i, '').trim();
   t = t.replace(/(?:[,.\s]+(?:спасибо(?:\s+большое)?|большое\s+спасибо|благодарю|пока[\s-]+пока|пока|хорошего\s+(?:дня|вечера)|удачи|всего\s+доброго|всего\s+хорошего|спокойной\s+ночи|доброй\s+ночи|до\s+связи|до\s+встречи|до\s+скорого|до\s+завтра|счастливо|давай|ага|угу|thanks|thank\s+you|bye[\s-]+bye|bye))+$/i, '').trim();
   return /^(?:пока|пока[\s-]+пока|до\s+связи|до\s+свидания|до\s+завтра|до\s+встречи|до\s+скорого|прощай(?:те)?|всего\s+доброго|всего\s+хорошего|хорошего\s+(?:дня|вечера)|увидимся|услышимся|созвонимся|спишемся|счастливо|спокойной\s+ночи|доброй\s+ночи|бывай|отбой|конец\s+связи|закругляемся|хватит\s+на\s+сегодня|на\s+сегодня\s+вс[её]|отключайся|отключись|выключайся|выключись|можешь\s+отключаться|можешь\s+выключаться|ложись\s+спать|заверши(?:ть|м)?\s+(?:разговор|лайв(?:\s+чат)?|звонок|вызов|сессию|диалог)|выключи(?:ть|м)?\s+(?:лайв(?:\s+чат)?|звонок|вызов|голос)|положи(?:ть)?\s+трубку|сбрось\s+(?:звонок|вызов)|bye|bye[\s-]+bye|goodbye|good\s+bye|see\s+you(?:\s+(?:later|soon|tomorrow))?|talk\s+to\s+you\s+later|good\s+night|have\s+a\s+(?:good|nice)\s+(?:day|night|evening)|hang\s+up|end\s+(?:the\s+)?(?:voice|call|live|chat))$/.test(t);
@@ -104,6 +110,42 @@ function goodbyeReplyText(language) {
   var lang = typeof language === 'string' ? language.trim().toLowerCase().split('-')[0] : 'ru';
   if (lang === 'en') return 'Bye! Let me know whenever you need me.';
   return 'До связи! Если понадоблюсь — зови.';
+}
+
+var GOODBYE_ACTIVE_TASK_RU = Object.freeze([
+  'До связи — но задача ещё выполняется, и после отбоя она продолжит идти. Если нужно её остановить, так и скажи; если оставляем — просто подтверди, и расходимся.',
+  'Пока не прощаюсь: текущая работа ещё не закончена и пойдёт дальше в фоне. Могу остановить её по команде — или подтверди, и завершим звонок.',
+  'Ладно, на связи — только учти, задача сейчас в процессе и продолжит работу без звонка. Остановить её или всё-таки расходимся?',
+  'Хорошо, можем заканчивать, но задача пока идёт и останется работать в фоне. Скажи, если её нужно прервать, либо подтверди, что расходимся.',
+]);
+
+var GOODBYE_ACTIVE_TASK_EN = Object.freeze([
+  'Before we hang up: a task is still running and will continue in the background. Tell me if you want me to stop it, or confirm and we will wrap up.',
+  'Just a heads-up before we say bye — your current task is still in progress and will keep going. Say stop if I should cancel it, or confirm and we can end the call.',
+  'Got it, though a task is still active and will carry on after the call. Want me to stop it, or should we go ahead and disconnect?',
+]);
+
+function pickGoodbyeWithActiveTaskText(language, lastIndex) {
+  var lang = typeof language === 'string' ? language.trim().toLowerCase().split('-')[0] : 'ru';
+  var list = lang === 'en' ? GOODBYE_ACTIVE_TASK_EN : GOODBYE_ACTIVE_TASK_RU;
+  if (list.length <= 1) return { index: 0, text: list[0] };
+  var idx = Math.floor(Math.random() * list.length);
+  if (typeof lastIndex === 'number' && idx === lastIndex) {
+    idx = (idx + 1 + Math.floor(Math.random() * (list.length - 1))) % list.length;
+  }
+  return { index: idx, text: list[idx] };
+}
+
+function isGoodbyeConfirmPhrase(transcript) {
+  if (!isNonEmptyString(transcript)) return false;
+  var t = transcript.trim().toLowerCase().replace(/^["'«»„“]+|["'«»„“]+$/g, '').replace(/[.!?,…;:—–-]+$/g, '').trim();
+  return /^(?:(?:да|ага|угу|ок|окей|ладно|хорошо|подтверждаю|конечно|верно|именно|yes|yeah|yep|ok|okay|sure|confirm(?:ed)?)[,.\s]+)*(?:да|ага|угу|ок|окей|ладно|хорошо|подтверждаю|конечно|верно|именно|расходимся|прощаемся|оставляем|оставь(?:те)?(?:\s+(?:е[её]|работать|в\s+фоне|идти))?|пусть\s+(?:идёт|идет|работает|доделывает(?:ся)?|выполняется)|не\s+надо\s+останавливать|вс[её]\s+равно\s+(?:пока|завершай|выключай|расходимся)|завершай(?:те)?|завершаем|заканчивай(?:те)?|заканчиваем|отключай(?:ся|тесь)|давайте?\s+расходиться|пока(?:[\s-]+пока)?|до\s+связи|до\s+свидания|yes|yeah|yep|ok|okay|sure|confirm(?:ed)?|leave\s+it|keep\s+it\s+running|let\s+it\s+run|go\s+ahead|wrap\s+up|end\s+(?:the\s+)?call)(?:[,.\s]+(?:расходимся|прощаемся|оставляем|пусть\s+(?:идёт|идет|работает)|пока(?:[\s-]+пока)?|завершай(?:те)?|завершаем|bye|wrap\s+up))*$/.test(t);
+}
+
+function isGoodbyeStopTaskPhrase(transcript) {
+  if (!isNonEmptyString(transcript)) return false;
+  var t = transcript.trim().toLowerCase().replace(/^["'«»„“]+|["'«»„“]+$/g, '').replace(/[.!?,…;:—–-]+$/g, '').trim();
+  return /^(?:(?:да|ага|угу|окей|ок|ладно|хорошо|пожалуйста|yes|yeah|yep|ok|okay|please)[,.\s]+)*(?:(?:да|ну)[,.\s]+)?(?:(?:задачу|е[её]|работу|выполнение|процесс)\s+(?:надо|нужно|стоит)\s+(?:остановить|прервать|отменить|выключить|завершить|закрыть)|(?:надо|нужно)\s+(?:остановить|прервать|отменить|завершить|закрыть)(?:\s+(?:задачу|е[её]|работу|выполнение|процесс))?|(?:останови(?:те|ть)?|прерви(?:те)?|отмени(?:те|ть)?|выключи(?:те)?|прекрати(?:те)?|стоп)(?:\s+(?:е[её]|эту|текущую|активную|задачу|работу|выполнение|процесс|и\s+(?:заверши|отключи|выключай|расходимся)(?:\s+(?:звонок|диалог|разговор))?))*|(?:заверши(?:те|ть)?|завершай(?:те)?|закрой(?:те)?|выруби(?:те)?|сбрось(?:те)?)\s+(?:е[её]|эту|текущую|активную|задачу|работу|выполнение|процесс)(?:\s+и\s+(?:заверши|отключи|выключай|расходимся)(?:\s+(?:звонок|диалог|разговор))?)?|(?:stop|cancel|interrupt|abort|kill|finish|end)(?:\s+(?:it|the\s+task|task|that|the\s+job))?)(?:[,\s]+(?:пожалуйста|please|и\s+(?:заверши(?:м|ть)?|расходимся|отключайся)(?:\s+(?:звонок|диалог|разговор))?))?$/.test(t);
 }
 
 function classifyNonSpeech(text) {
@@ -260,10 +302,19 @@ function deterministicRoute(transcript) {
     };
   }
 
+  // Explicit speech-only silence commands must never cancel a running agent task.
+  if (/^(?:(?:пожалуйста|please)[,\s]+)?(?:замолчи(?:те)?|помолчи(?:те)?|тихо|тише|не\s+говори(?:те)?|хватит\s+говорить|перестань\s+говорить|прерви\s+речь|останови\s+озвучку|выключи\s+звук|quiet|be\s+quiet|shut\s+up|stop\s+talking|shush|hush)(?:[,\s]+(?:пожалуйста|please))?[.!?]*$/i.test(text)) {
+    return { verb: 'interrupt', speechOnly: true };
+  }
+
   var stopRe = new RegExp('^' + polite + '?(?:stop|cancel|interrupt|halt|pause)(?:\\s+(?:the|this))?(?:\\s+(?:current|active))?(?:\\s+(?:thread|task|agent|work|session))?(?:\\s+(?:called|named|about))?(?:\\s+(.+?))?[.!?]*$', 'i');
   var stop = text.match(stopRe);
   if (stop && (/^(?:please\s+)?(?:stop|cancel|interrupt|halt|pause)[.!?]*$/i.test(text) || /\b(?:thread|task|agent|work|session)\b/i.test(text))) {
-    return { verb: 'interrupt', threadTitle: isNonEmptyString(stop[1]) ? stop[1].trim() : undefined };
+    var hasEnTarget = /\b(?:thread|task|agent|work|session)\b/i.test(text);
+    return Object.assign(
+      { verb: 'interrupt', threadTitle: isNonEmptyString(stop[1]) ? stop[1].trim() : undefined },
+      hasEnTarget ? { explicit: true } : {}
+    );
   }
 
   var statusRe = new RegExp('^' + polite + '?(?:' +
@@ -278,8 +329,12 @@ function deterministicRoute(transcript) {
   if (/^(?:(?:please|can you|could you|would you)\s+)?(?:tell|notify|update)(?:\s+me)?(?:,\s*(?:um|uh),?)?\s+when\s+there(?:['’]s| is)\s+progress[.!?]*$/i.test(text)) {
     return { verb: 'status' };
   }
-  if (/^(?:пожалуйста[,\s]+)?(?:стоп|хватит|прерви(?:те)?|останови(?:те|ть)?|отмени(?:те|ть)?|прекрати(?:те|ть)?|перестань(?:те)?|не\s+делай(?:те)?)(?:\s+(?:уже|всё|все|выполнять|работать))?(?:\s+(?:текущую|активную|эту|последнюю))?(?:\s+(?:задачу|тред|агента|сессию|работу|действие|выполнение))?(?:[,\s]+пожалуйста)?[.!?]*$/i.test(text)) {
-    return { verb: 'interrupt' };
+  var ruStopM = text.match(/^(?:пожалуйста[,\s]+)?(?:стоп|хватит|прерви(?:те)?|останови(?:те|ть)?|отмени(?:те|ть)?|прекрати(?:те|ть)?|перестань(?:те)?|не\s+делай(?:те)?)(?:\s+(?:уже|всё|все|выполнять|работать))?(?:\s+(?:текущую|активную|эту|последнюю))?(?:\s+(задачу|тред|агента|сессию|работу|действие|выполнение))?(?:[,\s]+пожалуйста)?[.!?]*$/i);
+  if (ruStopM) {
+    return ruStopM[1] ? { verb: 'interrupt', explicit: true } : { verb: 'interrupt' };
+  }
+  if (/^(?:пожалуйста[,\s]+)?(?:заверши(?:те|ть)?|завершай(?:те)?|закрой(?:те)?)\s+(?:(?:эту|текущую|активную|последнюю)\s+)?(?:задачу|тред|агента|работу|выполнение|процесс)(?:[,\s]+пожалуйста)?[.!?]*$/i.test(text)) {
+    return { verb: 'interrupt', explicit: true };
   }
   if (/^(?:пожалуйста[,\s]+)?(?:статус|какой\s+статус|что\s+(?:сейчас\s+)?(?:происходит|запущено|работает|идёт|идет)|есть\s+прогресс|как\s+дела\s+с\s+(?:задачей|тредом))(?:[,\s]+пожалуйста)?[.!?]*$/i.test(text)) {
     return { verb: 'status' };
@@ -290,6 +345,7 @@ function deterministicRoute(transcript) {
 module.exports = {
   hasOwn: hasOwn,
   isNonEmptyString: isNonEmptyString,
+  resolveUiLocale: resolveUiLocale,
   clampInt: clampInt,
   COMMIT_HASH_RE: COMMIT_HASH_RE,
   TECH_NOISE_RE: TECH_NOISE_RE,
@@ -301,6 +357,11 @@ module.exports = {
   compactSpeechFallback: compactSpeechFallback,
   isGoodbyePhrase: isGoodbyePhrase,
   goodbyeReplyText: goodbyeReplyText,
+  pickGoodbyeWithActiveTaskText: pickGoodbyeWithActiveTaskText,
+  isGoodbyeConfirmPhrase: isGoodbyeConfirmPhrase,
+  isGoodbyeStopTaskPhrase: isGoodbyeStopTaskPhrase,
+  GOODBYE_ACTIVE_TASK_RU: GOODBYE_ACTIVE_TASK_RU,
+  GOODBYE_ACTIVE_TASK_EN: GOODBYE_ACTIVE_TASK_EN,
   classifyNonSpeech: classifyNonSpeech,
   isNonSpeechText: isNonSpeechText,
   blessYouText: blessYouText,

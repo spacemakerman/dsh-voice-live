@@ -157,6 +157,7 @@ IdleWatchdog.prototype._triggerDrop = function () {
   if (!st || !st.liveMode) return '';
   var dropText = defaultIdleDropText(st);
   this.logger.log('[dsh-voice-live:idle] disconnecting call due to inactivity');
+  st.callGen = (st.callGen || 0) + 1;
   if (st.voiceChat && typeof st.voiceChat.cancel === 'function') st.voiceChat.cancel('idle-timeout');
   if (st.pendingTurns && typeof st.pendingTurns.clear === 'function') st.pendingTurns.clear('idle-timeout');
   st.pendingGoodbye = false;

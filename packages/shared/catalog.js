@@ -259,9 +259,9 @@ function computeBargeInThreshold(playEnergy, speakerMuted, vadSensitivity) {
   if (speakerMuted) {
     return 0.012 + strict * 0.028;
   }
-  var baseFloor = 0.018 + strict * 0.047;
-  var base = 0.014 + strict * 0.038;
-  var echoGain = 0.04 + strict * 0.10;
+  var baseFloor = 0.016 + strict * 0.044;
+  var base = 0.012 + strict * 0.036;
+  var echoGain = 0.018 + strict * 0.08;
   return Math.max(baseFloor, base + pe * echoGain);
 }
 

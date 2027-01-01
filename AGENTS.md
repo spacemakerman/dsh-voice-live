@@ -29,8 +29,9 @@ Four layers, each small and testable in isolation:
 | DSH 0.3 slots, Electron loopback, restart rules | [docs/dsh-integration.md](./docs/dsh-integration.md) |
 | Writing tests / live desktop checks | [docs/testing.md](./docs/testing.md) |
 | Current release status & known limits | [docs/status.md](./docs/status.md) |
+| Pitfalls, regressions & what NOT to repeat | [docs/lessons-learned.md](./docs/lessons-learned.md) |
 
-Do **not** treat `docs/archive/upstream/` as current architecture — those files document the superseded upstream ElevenLabs baseline.
+On a local workstation, also read gitignored `HANDOFF.local.md` (and historical `docs/local/` if needed) when present. Do **not** treat `docs/archive/upstream/` or `docs/local/` as current architecture — those files document superseded baselines.
 
 ## 3. Commands
 

@@ -54,7 +54,7 @@ function createMicController(rt) {
   var mic = {
     stream: null, ctxA: null, node: null, analyser: null, freqBuf: null,
     lastLevelTs: 0, lastSpeechSignalTs: 0, suppress: false, previewMute: false,
-    bargePaused: false, bargeTimer: null,
+    bargePaused: false, bargeTimer: null, bargeCommitTimer: null, bargeCommitSent: false, bargeLastVoiceAt: 0,
     ttsStartedAt: 0, vadVoiceMs: 0, vadLastChunkAt: 0, vadPreRoll: [],
   };
 
@@ -63,13 +63,36 @@ function createMicController(rt) {
       try { clearTimeout(mic.bargeTimer); } catch (e) { /* ignore */ }
       mic.bargeTimer = null;
     }
+    if (mic.bargeCommitTimer) {
+      try { clearTimeout(mic.bargeCommitTimer); } catch (e) { /* ignore */ }
+      mic.bargeCommitTimer = null;
+    }
     mic.bargePaused = false;
+    mic.bargeCommitSent = false;
+    mic.bargeLastVoiceAt = 0;
+  }
+
+  function flushBargeCommitIfQuiet() {
+    if (!mic.bargePaused || mic.bargeCommitSent) return;
+    var elapsedQuiet = mic.bargeLastVoiceAt ? (Date.now() - mic.bargeLastVoiceAt) : 1000;
+    if (elapsedQuiet < 350) {
+      mic.bargeCommitTimer = setTimeout(flushBargeCommitIfQuiet, 200);
+      return;
+    }
+    mic.bargeCommitSent = true;
+    mic.bargeCommitTimer = null;
+    try { rt.ws.sendJson({ type: 'listen.commit' }); } catch (e) { /* ignore */ }
   }
 
   function resumePlaybackAfterBargeNoise() {
     var wasPaused = mic.bargePaused;
+    var needCommit = wasPaused && !mic.bargeCommitSent;
     clearBargePauseTimer();
     if (!wasPaused) return;
+    if (needCommit) {
+      // Flush any short word trapped in local STT (e.g. tinyasr/Whisper) before suppressing mic again.
+      try { rt.ws.sendJson({ type: 'listen.commit' }); } catch (e) { /* ignore */ }
+    }
     var st = rt.store.get();
     if (!st.liveActive || st.userMuted || st.phase !== 'speaking') return;
     mic.suppress = true;
@@ -83,7 +106,10 @@ function createMicController(rt) {
     if (!pausedAny) return false;
     clearBargePauseTimer();
     mic.bargePaused = true;
+    mic.bargeCommitSent = false;
+    mic.bargeLastVoiceAt = Date.now();
     mic.suppress = false;
+    mic.bargeCommitTimer = setTimeout(flushBargeCommitIfQuiet, 1050);
     mic.bargeTimer = setTimeout(resumePlaybackAfterBargeNoise, TIMING.BARGE_IN_VERIFY_MS);
     return true;
   }
@@ -143,8 +169,9 @@ function createMicController(rt) {
               if (!mic.previewMute && stNow.liveActive && stNow.phase === 'speaking' && stNow.vadEngine !== 'off' && stNow.bargeInEnabled !== false) {
                 var pcmBuf = encodePcm16(f32, ctxA.sampleRate);
                 mic.vadPreRoll.push(pcmBuf);
-                if (mic.vadPreRoll.length > TIMING.BARGE_IN_PREROLL_MAX) mic.vadPreRoll.shift();
                 var chunkMs = ctxA.sampleRate > 0 ? (f32.length / ctxA.sampleRate) * 1000 : 64;
+                var maxPreRoll = Math.max(TIMING.BARGE_IN_PREROLL_MAX, Math.ceil(800 / Math.max(10, chunkMs)));
+                while (mic.vadPreRoll.length > maxPreRoll) mic.vadPreRoll.shift();
                 if (now - mic.vadLastChunkAt > 500) mic.vadVoiceMs = 0;
                 mic.vadLastChunkAt = now;
                 var graceElapsed = !mic.ttsStartedAt || (now - mic.ttsStartedAt) >= TIMING.BARGE_IN_GRACE_MS;
@@ -161,6 +188,9 @@ function createMicController(rt) {
                     } else {
                       rt.session.interruptSpeech();
                     }
+                    // Prepend 240 ms of clean silence to separate prior residual echo from the new onset
+                    // (tinyasr-worker also adds 400 ms on fresh sessions).
+                    rt.ws.sendBinary(new ArrayBuffer(7680));
                     rt.ws.sendBinaryBatch(preRoll);
                   }
                 } else {
@@ -171,6 +201,9 @@ function createMicController(rt) {
                 mic.vadPreRoll.length = 0;
               }
               return;
+            }
+            if (mic.bargePaused && rms >= 0.012) {
+              mic.bargeLastVoiceAt = now;
             }
             if (stNow.liveActive && !stNow.pendingTurn && rms >= 0.02 && (now - mic.lastSpeechSignalTs) >= 400) {
               mic.lastSpeechSignalTs = now;

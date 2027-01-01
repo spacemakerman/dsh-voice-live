@@ -70,15 +70,28 @@ ThreadManager.prototype.touch = function (id, patch) {
   e.lastActivity = Date.now();
 };
 
-ThreadManager.prototype.armReply = function (id, msgId) {
+ThreadManager.prototype.armReply = function (id, msgId, meta) {
   var st = this.state;
+  var m = (meta && typeof meta === 'object') ? meta : {};
+  var callGen = (typeof m.callGen === 'number') ? m.callGen : ((typeof st.callGen === 'number') ? st.callGen : 0);
+  var taskId = isNonEmptyString(m.taskId) ? String(m.taskId) : '';
   var w = st.replyWatch.get(id);
   if (!w) {
-    w = { texts: [], armedAt: Date.now(), msgId: msgId, msgIds: isNonEmptyString(msgId) ? [msgId] : [], claimed: false };
+    w = {
+      texts: [],
+      armedAt: Date.now(),
+      msgId: msgId,
+      msgIds: isNonEmptyString(msgId) ? [msgId] : [],
+      claimed: false,
+      callGen: callGen,
+      taskId: taskId,
+    };
     st.replyWatch.set(id, w);
   } else {
     if (!w.claimed) w.texts = [];
     w.armedAt = Date.now();
+    w.callGen = callGen;
+    if (taskId) w.taskId = taskId;
     if (!Array.isArray(w.msgIds)) w.msgIds = isNonEmptyString(w.msgId) ? [w.msgId] : [];
     if (isNonEmptyString(msgId) && w.msgIds.indexOf(msgId) < 0) w.msgIds.push(msgId);
   }
@@ -196,6 +209,12 @@ ThreadManager.prototype.speakReply = function (id) {
   if (!w || !w.claimed) return false;
   st.replyWatch.delete(id);
   if (st.agentProgress && st.agentProgress.sessionId === id) st.agentProgress = null;
+  // Never speak late replies from a closed or superseded call.
+  var curCallGen = (typeof st.callGen === 'number') ? st.callGen : 0;
+  var replyCallGen = (typeof w.callGen === 'number') ? w.callGen : curCallGen;
+  if (!st.liveMode || replyCallGen !== curCallGen) {
+    return false;
+  }
   var rawText = null;
   for (var i = w.texts.length - 1; i >= 0; i--) {
     if (isNonEmptyString(w.texts[i])) { rawText = w.texts[i]; break; }
@@ -210,8 +229,10 @@ ThreadManager.prototype.speakReply = function (id) {
   this.lastSpoke.set(id, { status: Date.now(), end: Date.now(), error: Date.now(), goal: Date.now() });
   var prefix = (st.conversationId === id) ? '' : ('По задаче «' + threadName(st, id) + '»: ');
   if (st.liveMode && st.voiceChat && typeof st.voiceChat.summarizeForSpeech === 'function' && needsSpeechSummary(rawText)) {
+    var summaryCallGen = curCallGen;
     st.chatProgress = { text: 'Подвожу итог…', startedAt: Date.now() };
     st.voiceChat.summarizeForSpeech(rawText).then(function (summary) {
+      if (!st.liveMode || ((typeof st.callGen === 'number') ? st.callGen : 0) !== summaryCallGen) return;
       st.chatProgress = null;
       var spokenSummary = sanitizeSpeech(summary) || compactSpeechFallback(rawText);
       if (!spokenSummary) { releaseThinking(st, id, 'summary-empty'); return; }
@@ -223,6 +244,7 @@ ThreadManager.prototype.speakReply = function (id) {
         releaseThinking(st, id, 'summary-unspoken');
       }
     }, function () {
+      if (!st.liveMode || ((typeof st.callGen === 'number') ? st.callGen : 0) !== summaryCallGen) return;
       st.chatProgress = null;
       var fallback = compactSpeechFallback(rawText);
       if (!fallback || !st.queue.push(prefix + fallback, 1, { source: 'task', taskId: id })) {
@@ -246,11 +268,17 @@ function createAgentOnce(state, ctx, options) {
   return Promise.reject(new Error('no agent factory service'));
 }
 
-ThreadManager.prototype.create = function (title, text) {
+ThreadManager.prototype.create = function (title, text, opts) {
   var self = this;
   var st = this.state;
+  var o = (opts && typeof opts === 'object') ? opts : {};
+  var task = o.task || null;
+  var deliveryTarget = (o.target === 'next-step' || o.target === 'next-turn') ? o.target : 'next-turn';
   var hasFactory = !!(st.svc.agents || st.svc.agentLoop);
-  if (!hasFactory) return Promise.resolve({ ok: false, code: 'service_unavailable', message: 'agent factory unavailable' });
+  if (!hasFactory) {
+    if (task && st.taskTracker) st.taskTracker.markSendFailed(task.taskId, 'agent factory unavailable');
+    return Promise.resolve({ ok: false, code: 'service_unavailable', message: 'agent factory unavailable' });
+  }
   var id = this.mintSessionId();
   var model = currentModel(st.svc);
   var t = isNonEmptyString(title) ? title : defaultTitle(text);
@@ -287,35 +315,65 @@ ThreadManager.prototype.create = function (title, text) {
     self.handles.set(id, handle);
     self.registry.set(id, { title: t, status: 'running', lastActivity: Date.now(), watching: true });
     st.captions.push('status', 'thread started: ' + t);
-    if (!st.liveMode) st.queue.push('Thread "' + t + '" started', 1);
+    var callEndedBeforeSend = task && task.deliveryOutcome === 'pending' &&
+      (typeof st.callGen === 'number') && task.callGen !== st.callGen;
+    if (task && (task.stopRequested || callEndedBeforeSend)) {
+      if (st.taskTracker) st.taskTracker.markAbortedBeforeSend(task.taskId, id);
+      return { ok: false, aborted: true, code: 'aborted_before_send', id: id, title: t, taskId: task.taskId };
+    }
+    var wakeId = '';
     if (isNonEmptyString(text)) {
       var wake = self.makeUserMessage(text);
+      wakeId = wake.id;
+      if (task && st.taskTracker && typeof st.taskTracker.prepareSend === 'function') {
+        st.taskTracker.prepareSend(task.taskId, id, wakeId);
+      }
       var live = liveAgent(st, id);
-      if (live) live.send(wake, 'next-step', true);
-      else if (handle && handle.agent && handle.agent.send) handle.agent.send(wake, 'next-step', true);
-      self.armReply(id, wake.id);
+      if (live) live.send(wake, deliveryTarget, true);
+      else if (handle && handle.agent && handle.agent.send) handle.agent.send(wake, deliveryTarget, true);
+      if (task && st.taskTracker) st.taskTracker.markSent(task.taskId, id, wakeId, deliveryTarget);
+      self.armReply(id, wake.id, task ? { callGen: task.callGen, taskId: task.taskId } : undefined);
     }
-    return { ok: true, id: id, title: t };
+    if (!st.liveMode && !task) st.queue.push('Thread "' + t + '" started', 1);
+    return { ok: true, id: id, title: t, wakeId: wakeId, taskId: task ? task.taskId : '' };
   }).catch(function (err) {
     self.registry.delete(id);
+    if (task && st.taskTracker) st.taskTracker.markSendFailed(task.taskId, String(err && err.message || err));
     st.captions.push('error', 'thread creation failed');
     return { ok: false, code: 'create_failed', message: String(err && err.message || err) };
   });
 };
 
-ThreadManager.prototype.message = function (id, text) {
+ThreadManager.prototype.message = function (id, text, opts) {
   var st = this.state;
+  var o = (opts && typeof opts === 'object') ? opts : {};
+  var task = o.task || null;
+  var deliveryTarget = (o.target === 'next-step' || o.target === 'next-turn') ? o.target : 'next-turn';
   if (!isNonEmptyString(text)) return Promise.resolve({ ok: false, code: 'bad_args', message: 'text expected' });
+  var callEndedBeforeMsg = task && task.deliveryOutcome === 'pending' &&
+    (typeof st.callGen === 'number') && task.callGen !== st.callGen;
+  if (task && (task.stopRequested || callEndedBeforeMsg)) {
+    if (st.taskTracker) st.taskTracker.markAbortedBeforeSend(task.taskId, id);
+    return Promise.resolve({ ok: false, aborted: true, code: 'aborted_before_send', id: id, taskId: task.taskId });
+  }
   var agent = liveAgent(st, id);
-  if (!agent) return Promise.resolve({ ok: false, code: 'no_such_thread', message: 'no live thread ' + id });
+  if (!agent) {
+    if (task && st.taskTracker) st.taskTracker.markSendFailed(task.taskId, 'no live thread ' + id);
+    return Promise.resolve({ ok: false, code: 'no_such_thread', message: 'no live thread ' + id });
+  }
   try {
     var wake = this.makeUserMessage(text);
-    agent.send(wake, 'next-step', true);
+    if (task && st.taskTracker && typeof st.taskTracker.prepareSend === 'function') {
+      st.taskTracker.prepareSend(task.taskId, id, wake.id);
+    }
+    agent.send(wake, deliveryTarget, true);
     this.touch(id, { watching: true });
-    this.armReply(id, wake.id);
-    if (!st.liveMode) st.queue.push('Got it.', 1);
-    return Promise.resolve({ ok: true, id: id });
+    if (task && st.taskTracker) st.taskTracker.markSent(task.taskId, id, wake.id, deliveryTarget);
+    this.armReply(id, wake.id, task ? { callGen: task.callGen, taskId: task.taskId } : undefined);
+    if (!st.liveMode && !task) st.queue.push('Got it.', 1);
+    return Promise.resolve({ ok: true, id: id, wakeId: wake.id, taskId: task ? task.taskId : '' });
   } catch (err) {
+    if (task && st.taskTracker) st.taskTracker.markSendFailed(task.taskId, String(err && err.message || err));
     return Promise.resolve({ ok: false, code: 'delivery_failed', message: String(err && err.message || err) });
   }
 };

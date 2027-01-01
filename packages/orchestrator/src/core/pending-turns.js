@@ -343,6 +343,7 @@ PendingTurns.prototype.schedulePause = function (text, info, opts) {
   if (!this.items.length && clean) {
     this.items.push({
       id: 'pt-' + (++this.seq),
+      taskId: (opts && typeof opts.taskId === 'string') ? opts.taskId : ((opts && opts.agentContext && typeof opts.agentContext.taskId === 'string') ? opts.agentContext.taskId : ''),
       text: clean,
       source: source,
       agentContext: (opts && opts.agentContext && typeof opts.agentContext === 'object') ? Object.assign({}, opts.agentContext) : null,
@@ -363,8 +364,10 @@ PendingTurns.prototype.schedulePause = function (text, info, opts) {
 
   var head = this.items[0];
   if (opts && opts.source === 'agent') head.source = 'agent';
+  if (opts && typeof opts.taskId === 'string' && opts.taskId) head.taskId = opts.taskId;
   if (opts && opts.agentContext && typeof opts.agentContext === 'object') {
     head.agentContext = Object.assign({}, head.agentContext || {}, opts.agentContext);
+    if (opts.agentContext.taskId) head.taskId = opts.agentContext.taskId;
   }
   if (!head.modelKey) head.modelKey = this._currentModelKey();
   var escalatingFromGrace = head.status === 'reconnecting';
@@ -502,10 +505,34 @@ PendingTurns.prototype.schedulePause = function (text, info, opts) {
   return this.snapshot();
 };
 
+PendingTurns.prototype._findTrackedTask = function (item) {
+  var st = this.state;
+  if (!item || !st || !st.taskTracker || !st.taskTracker.tasks) return null;
+  var taskId = item.taskId || (item.agentContext && item.agentContext.taskId) || '';
+  if (taskId) return st.taskTracker.tasks.get(taskId) || null;
+  return null;
+};
+
+PendingTurns.prototype._isTaskCanceled = function (task) {
+  if (!task) return false;
+  return !!(
+    task.stopRequested ||
+    task.status === 'stopped' ||
+    task.status === 'aborted_before_send' ||
+    task.status === 'already_completed'
+  );
+};
+
 PendingTurns.prototype.resumeAgentTask = function () {
   var st = this.state;
   if (!this.items.length) return Promise.resolve({ ok: false, code: 'no_pending' });
   var head = this.items[0];
+  var tracked = this._findTrackedTask(head);
+  if (this._isTaskCanceled(tracked)) {
+    this.items.shift();
+    if (!this.items.length) this._clearTimer();
+    return Promise.resolve({ ok: false, code: 'task_canceled' });
+  }
   var ac = head.agentContext;
   if (!ac || !isNonEmptyString(ac.sessionId) || !st.threads || typeof st.threads.message !== 'function') {
     return Promise.resolve({ ok: false, code: 'no_agent_context' });
@@ -525,7 +552,7 @@ PendingTurns.prototype.resumeAgentTask = function () {
   st.captions.push('status', 'resuming paused agent task on ' + ac.sessionId);
   this.logger.log('[dsh-voice-live:pending] resuming agent task ' + ac.sessionId + ' (step=' + (ac.step || 0) + ', tool=' + (ac.tool || '') + ')');
   return Promise.resolve().then(function () {
-    return st.threads.message(ac.sessionId, resumePrompt);
+    return st.threads.message(ac.sessionId, resumePrompt, tracked ? { task: tracked } : undefined);
   }).catch(function () {
     return { ok: false, code: 'resume_error' };
   });
@@ -558,6 +585,12 @@ PendingTurns.prototype.retryNow = function () {
   if (!this.items.length) return Promise.resolve({ ok: false, code: 'no_pending' });
   var head = this.items[0];
   if (head.source === 'agent' && head.agentContext && isNonEmptyString(head.agentContext.sessionId) && st.threads && typeof st.threads.message === 'function') {
+    var tracked = this._findTrackedTask(head);
+    if (this._isTaskCanceled(tracked)) {
+      this.items.shift();
+      if (!this.items.length) this._clearTimer();
+      return Promise.resolve({ ok: false, code: 'task_canceled' });
+    }
     this._clearTimer();
     for (var ri = 0; ri < this.items.length; ri++) {
       this.items[ri].status = 'retrying';

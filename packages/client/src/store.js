@@ -1,6 +1,19 @@
 'use strict';
 
 var { DEFAULT_GEMINI_TTS_MODEL, DEFAULT_GEMINI_STT_MODEL, DEFAULT_GEMINI_VOICE, DEFAULT_VAD_SENSITIVITY, DEFAULT_UTTERANCE_PAUSE_MS } = require('../../shared/catalog.js');
+var { resolveUiLocale } = require('../../shared/text-utils.js');
+
+function detectBrowserLocale() {
+  try {
+    if (typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.lang === 'string' && document.documentElement.lang.trim()) {
+      return resolveUiLocale(document.documentElement.lang);
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.language === 'string' && navigator.language.trim()) {
+      return resolveUiLocale(navigator.language);
+    }
+  } catch (_) { /* ignore */ }
+  return 'en';
+}
 
 var PHASE_LABEL = Object.freeze({
   disconnected: 'Выключено',
@@ -20,7 +33,7 @@ var GLOW_MODE_LABELS = Object.freeze({
   hybrid: 'Комбинированный',
 });
 
-var ONBOARD_HINT_KEYS = Object.freeze(['settings_open', 'settings_close', 'glow', 'hint_reset', 'summary']);
+var ONBOARD_HINT_KEYS = Object.freeze(['settings_open', 'settings_close', 'glow', 'hint_reset', 'summary', 'stop_long_press']);
 
 function getActiveHintStep(s) {
   var seen = (s && s.seenHints && typeof s.seenHints === 'object') ? s.seenHints : {};
@@ -130,6 +143,8 @@ function createInitialClientState() {
     agentProgress: null,
     chatProgress: null,
     pendingTurn: null,
+    tasks: [],
+    taskActionBusy: {},
     activeSessionId: '',
     callSessionId: '',
     errorText: '',
@@ -137,6 +152,7 @@ function createInitialClientState() {
     drawerOpen: false,
     speedOpen: false,
     glowPopOpen: false,
+    glowSuspended: false,
     quickComposeOpen: false,
     quickComposeText: '',
     quickComposeSending: false,
@@ -157,6 +173,7 @@ function createInitialClientState() {
     glowStyle: readInitialGlowStyle(),
     glowBrightness: readInitialGlowBrightness(),
     seenHints: readSeenHints(),
+    uiLocale: detectBrowserLocale(),
     providers: { gemini: false, cartesia: false },
     dockCount: 0,
   };
@@ -226,6 +243,7 @@ module.exports = {
   normalizeGlowStyle: normalizeGlowStyle,
   normalizeGlowBrightness: normalizeGlowBrightness,
   createInitialClientState: createInitialClientState,
+  detectBrowserLocale: detectBrowserLocale,
   createStore: createStore,
   phaseKeyOf: phaseKeyOf,
   phaseLabelOf: phaseLabelOf,

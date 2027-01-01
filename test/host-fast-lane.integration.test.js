@@ -281,7 +281,7 @@ test('explicit work request is acknowledged immediately and delegated to the age
     assert.equal(ttsSpeak.text, 'Хорошо, передаю задачу рабочему агенту.');
     await waitFor(() => h.sentToAgent.length === 1, 'agent.send');
     assert.equal(h.sentToAgent[0].message.content[0].text, 'Создай отчёт о тестах');
-    assert.equal(h.sentToAgent[0].target, 'next-step');
+    assert.equal(h.sentToAgent[0].target, 'next-turn');
     assert.equal(h.sentToAgent[0].wake, true);
     assert.match(h.sentToAgent[0].message.id, /^vmsg-/);
     assert.equal(h.sentToAgent[0].message.source.kind, 'plugin:voice');
