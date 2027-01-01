@@ -9,6 +9,47 @@ var { renderSttSettingsSection } = require('./SttSettingsSection.js');
 var { renderSpeedPopover } = require('./SpeedPopover.js');
 var { renderGlowPopover } = require('./GlowPopover.js');
 
+// Host panels can replace the conversation or cover a still-mounted dock.
+function watchDockVisibility(rt, pop, trigger, win, doc) {
+  var blurred = !doc.hasFocus();
+  function sync() {
+    var away = blurred || doc.hidden || !!doc.querySelector(
+      '[data-global-panel="true"], [data-shortcut-modal="settings"], [aria-modal="true"]:not([hidden]), dialog[open]'
+    );
+    if (away) {
+      rt.store.set({ glowPopOpen: false, speedOpen: false, glowSuspended: true });
+    } else if (rt.store.get().glowSuspended) {
+      rt.store.set({ glowSuspended: false });
+      rt.glow.refreshGlow();
+    }
+  }
+  function down(ev) {
+    if (!rt.store.get().glowPopOpen) return;
+    if (pop.current && pop.current.contains(ev.target)) return;
+    if (trigger.current && trigger.current.contains(ev.target)) return;
+    rt.store.set({ glowPopOpen: false });
+  }
+  var events = [
+    [win, 'blur', function () { blurred = true; sync(); }],
+    [win, 'focus', function () { blurred = false; sync(); }],
+    [doc, 'visibilitychange', sync],
+    [doc, 'pointerdown', down, { capture: true }],
+    [doc, 'keydown', function (ev) {
+      if (ev.key === 'Escape') rt.store.set({ glowPopOpen: false });
+    }, { capture: true }],
+  ];
+  var observer = new win.MutationObserver(sync);
+  observer.observe(doc.body, {
+    childList: true, subtree: true, attributes: true, attributeFilter: ['data-global-panel', 'data-shortcut-modal', 'aria-modal', 'hidden', 'open'],
+  });
+  events.forEach(function (e) { e[0].addEventListener(e[1], e[2], e[3]); });
+  sync();
+  return function () {
+    observer.disconnect();
+    events.forEach(function (e) { e[0].removeEventListener(e[1], e[2], e[3]); });
+  };
+}
+
 function createLiveVoiceDock(React, el, icons, rt) {
   var SpokenCaption = createSpokenCaption(el);
 
@@ -22,7 +63,7 @@ function createLiveVoiceDock(React, el, icons, rt) {
     var statusGrpRef = React.useRef(null);
     var prevGlowOpenRef = React.useRef(false);
     var glowOpenedInStepRef = React.useRef(false);
-    var activeHint = getActiveHintStep(s);
+    var activeHint = s.glowSuspended ? null : getActiveHintStep(s);
 
     React.useEffect(function () {
       var prev = prevGlowOpenRef.current;
@@ -56,24 +97,23 @@ function createLiveVoiceDock(React, el, icons, rt) {
       };
     }, [s.speedOpen]);
 
-    React.useEffect(function () {
-      if (!s.glowPopOpen || typeof document === 'undefined') return;
-      var onPointerDown = function (ev) {
-        var target = ev && ev.target;
-        if (glowPopRef.current && glowPopRef.current.contains(target)) return;
-        if (statusGrpRef.current && statusGrpRef.current.contains(target)) return;
-        rt.store.set({ glowPopOpen: false });
-      };
-      var onKeyDown = function (ev) { if (ev && ev.key === 'Escape') rt.store.set({ glowPopOpen: false }); };
-      document.addEventListener('pointerdown', onPointerDown, true);
-      document.addEventListener('keydown', onKeyDown, true);
-      return function () {
-        document.removeEventListener('pointerdown', onPointerDown, true);
-        document.removeEventListener('keydown', onKeyDown, true);
-      };
-    }, [s.glowPopOpen]);
-
     var isCallOrigin = !s.liveActive || !s.callSessionId || !sessionId || sessionId === s.callSessionId;
+
+    var visible = isCallOrigin && (s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.drawerOpen || !!s.errorText || !!s.switchStatus);
+    React.useEffect(function () {
+      if (!visible || typeof document === 'undefined') return;
+      var dispose = watchDockVisibility(rt, glowPopRef, statusGrpRef, window, document);
+      var resize = null;
+      if (wrapRef.current && typeof ResizeObserver === 'function') {
+        resize = new ResizeObserver(rt.glow.refreshGlow);
+        resize.observe(wrapRef.current);
+      }
+      return function () {
+        if (resize) resize.disconnect();
+        dispose();
+        rt.store.set({ glowPopOpen: false, speedOpen: false, glowSuspended: false });
+      };
+    }, [visible, sessionId]);
 
     React.useEffect(function () {
       if (sessionId) rt.session.bindActiveSession(sessionId);
@@ -86,10 +126,10 @@ function createLiveVoiceDock(React, el, icons, rt) {
     }, [sessionId, isCallOrigin]);
 
     React.useEffect(function () {
-      if (s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.phase === 'thinking') {
+      if (visible && (s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.phase === 'thinking')) {
         rt.glow.ensureWaveformLoop();
       }
-    }, [s.liveActive, s.phase]);
+    }, [visible, sessionId, s.liveActive, s.phase]);
 
     React.useEffect(function () {
       if (s.providers && s.providers.cartesia && s.ttsVoices === null && !s.ttsVoicesLoading && !s.ttsVoicesError) {
@@ -120,11 +160,15 @@ function createLiveVoiceDock(React, el, icons, rt) {
       return function () { mo.disconnect(); };
     }, [sessionId, isCallOrigin]);
 
-    var visible = isCallOrigin && (s.liveActive || s.phase === 'speaking' || s.phase === 'connecting' || s.drawerOpen || !!s.errorText || !!s.switchStatus);
     if (!visible) return null;
 
     var pk = phaseKeyOf(s);
     var label = phaseLabelOf(s);
+    var activeTasks = Array.isArray(s.tasks) ? s.tasks.filter(function (t) { return t && t.active === true; }) : [];
+    var primaryTask = activeTasks.length === 1 ? activeTasks[0] : null;
+    var busyMap = (s.taskActionBusy && typeof s.taskActionBusy === 'object') ? s.taskActionBusy : {};
+    var taskStopping = !!(primaryTask && (primaryTask.status === 'stopping' || busyMap[primaryTask.taskId] === true));
+    var taskCanStop = !!(primaryTask && !taskStopping && primaryTask.cancelable === true);
     var showSettingsOpenHint = s.liveActive && activeHint === 'settings_open';
     var showSettingsCloseHint = s.liveActive && activeHint === 'settings_close';
     var showSettingsHint = showSettingsOpenHint || showSettingsCloseHint;
@@ -144,13 +188,18 @@ function createLiveVoiceDock(React, el, icons, rt) {
         el('button', {
           type: 'button',
           className: 'dvl-text-btn',
-          title: 'Остановить текущий шаг агента',
+          disabled: primaryTask ? !taskCanStop : false,
+          title: primaryTask
+            ? (taskStopping ? 'Останавливаем…' : (taskCanStop ? 'Остановить текущий шаг задачи' : (primaryTask.cancelReason || 'Безопасная остановка недоступна')))
+            : 'Остановить текущий шаг агента',
           onClick: function () {
-            rpc('voice.agent.cancel', { id: sessionId || s.activeSessionId });
-            rt.store.markLocal({ phase: s.userMuted ? 'ready' : 'listening', agentProgress: null, chatProgress: null });
-            if (s.liveActive && !s.userMuted) rt.session.ensureSttListening();
+            if (primaryTask) {
+              if (taskCanStop) rt.session.cancelTask(primaryTask.taskId);
+            } else {
+              rpc('voice.agent.cancel', { id: sessionId || s.activeSessionId });
+            }
           },
-        }, 'Прервать')
+        }, taskStopping ? 'Останавливаем…' : 'Прервать')
       );
     } else if (s.liveActive && s.pendingTurn && s.pendingTurn.status === 'reconnecting') {
       captionNode = el('div', { className: 'dvl-caption dvl-caption-think' },
@@ -205,7 +254,7 @@ function createLiveVoiceDock(React, el, icons, rt) {
       renderGlowPopover(el, rt, s, glowPopRef),
       renderSpeedPopover(el, rt, s, speedPopRef),
       el('div', { className: 'dvl-dock-panel' },
-        el('div', { className: 'dvl-dock-bg', 'aria-hidden': 'true' },
+        el('div', { className: 'dvl-dock-bg', style: s.glowSuspended ? { visibility: 'hidden' } : undefined, 'aria-hidden': 'true' },
           (s.glowStyle === 'grid' || s.glowStyle === 'hybrid' || !s.glowStyle) ? el('canvas', {
             ref: function (n) { rt.glow.refs.dockDotsCanvas = n; },
             className: 'dvl-dock-dots-canvas',
@@ -303,15 +352,15 @@ function createLiveVoiceDock(React, el, icons, rt) {
             s.liveActive ? el('button', {
               type: 'button',
               className: 'dvl-end-pill',
-              title: 'Завершить лайв-чат',
-              'aria-label': 'Завершить лайв-чат',
-              onClick: rt.session.stopLive,
+              title: 'Завершить звонок',
+              'aria-label': 'Завершить звонок',
+              onClick: function () { rt.session.stopLive(); },
             }, icons.IconClose(13), el('span', null, 'Завершить')) : el('button', {
               type: 'button',
               className: 'dvl-icon-btn',
               title: 'Скрыть панель',
               'aria-label': 'Скрыть панель',
-              onClick: function () { rt.store.set({ drawerOpen: false, errorText: '' }); },
+              onClick: function () { rt.store.set({ drawerOpen: false, glowPopOpen: false, speedOpen: false, errorText: '' }); },
             }, icons.IconClose(15))
           )
         ),
@@ -416,4 +465,4 @@ function createLiveVoiceDock(React, el, icons, rt) {
   };
 }
 
-module.exports = { createLiveVoiceDock: createLiveVoiceDock };
+module.exports = { watchDockVisibility: watchDockVisibility, createLiveVoiceDock: createLiveVoiceDock };

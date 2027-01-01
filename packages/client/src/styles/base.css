@@ -66,11 +66,17 @@
 .dvl-onboard-tip-left { left: 0; right: auto; }
 .dvl-onboard-tip-below { top: calc(100% + 8px); bottom: auto; }
 .dvl-onboard-tip-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--dsw-alias-button-info-fill, #4d6bfe); }
+.dvl-stop-tip { position: fixed; bottom: auto; right: auto; transform: translate(-100%, -100%); z-index: 90; }
+.dvl-stop-hold { animation: dvlStopHold 0.55s ease-out forwards !important; }
+@keyframes dvlStopHold {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--dsw-alias-button-info-fill, #4d6bfe) 55%, transparent); transform: scale(1); }
+  100% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--dsw-alias-button-info-fill, #4d6bfe) 65%, transparent), 0 0 14px color-mix(in srgb, var(--dsw-alias-button-info-fill, #4d6bfe) 55%, transparent); transform: scale(0.94); }
+}
 
 @media (prefers-reduced-motion: reduce) {
   .dvl-orb, .dvl-dot-p, .dvl-aurora, .dvl-aurora-2, .dvl-call-listening,
   .dvl-capsule-orb-btn, .dvl-capsule-orb-speaking, .dvl-capsule-orb-speaking svg path,
-  .dvl-capsule-orb-cooldown, .dvl-pending-dot, .dvl-onboard-glow, .dvl-hint-reset-corner-active,
+  .dvl-capsule-orb-cooldown, .dvl-pending-dot, .dvl-onboard-glow, .dvl-hint-reset-corner-active, .dvl-stop-hold,
   .dvl-shimmer, .dvl-caret, .dvl-spin, .dvl-dock-wrap,
   .dvl-reconnect-spinner, .dvl-reconnect-fill {
     animation: none !important;

@@ -8,9 +8,10 @@ Current contract across Browser ↔ Host ↔ `voice-link` helper.
 Security guards: loopback `remoteAddress`, loopback `Host`, `Content-Type: application/json`, same-origin `Origin` / `Sec-Fetch-Site` (with headerless Electron-forwarded exception for DSH Desktop).
 
 Key methods:
-- Session & state: `voice.handshake`, `voice.state.get`, `voice.session.bind`, `voice.error.clear`, `voice.diag.ping`
-- Live call: `voice.listen.start`, `voice.listen.stop`, `voice.listen.pause`, `voice.call.stop`, `voice.activity.touch` (`{ speaking?: boolean }` resets idle watchdog and extends the utterance pause buffer while mic energy is active)
+- Session & state: `voice.handshake`, `voice.state.get` (includes `tasks` and DSH-derived `uiLocale`), `voice.session.bind`, `voice.error.clear`, `voice.diag.ping`
+- Live call: `voice.listen.start` (`ifNeeded`/`resume` preserve active `goodbyeConfirmPending`), `voice.listen.stop`, `voice.listen.pause`, `voice.call.stop` (optional `{ stopTaskId }`), `voice.activity.touch` (`{ speaking?: boolean }` resets idle watchdog and extends the utterance pause buffer while mic energy is active)
 - Speech & agent control: `voice.tts.say`, `voice.tts.cancel`, `voice.agent.cancel`
+- Delegated tasks: `voice.tasks.list`, `voice.task.cancel`, `voice.task.dismiss`
 - Threads & history: `voice.threads.list`, `voice.thread.create`, `voice.thread.message`, `voice.thread.interrupt`, `voice.history.recent`
 - Config & catalogs: `voice.config.get`, `voice.config.set`, `voice.tts.voices`, `voice.stt.status`
 - Call summaries: `voice.calls.list`, `voice.calls.get`, `voice.calls.dismiss`
@@ -19,8 +20,8 @@ Also exposed on dynamic Cordis runners via `harness.handle(name, ...)`.
 
 ## 2. Browser ↔ Helper WebSocket (`/__dsh-voice-live/ws?t=<one-time-token>`)
 
-- **C → S:** `hello`, `listen.start`, `listen.stop`, `tts.speak`, `tts.cancel`, `ping`, raw binary PCM16 (16 kHz mono s16le).
-- **S → C:** `ready`, `session.state`, `stt.partial`, `stt.committed`, `stt.backend`, `stt.fallback`, `stt.error`, `turn.sending`, `turn.merged`, `tts.start`, `tts.audio`, `tts.canceled`, `tts.error`, `call.idle.warning`, `call.ended`, `call.summary`, `pong`, `error`.
+- **C → S:** `hello`, `listen.start`, `listen.stop`, `listen.commit` (flushes buffered short speech in local STT such as `tinyasr`), `tts.speak`, `tts.cancel`, `ping`, raw binary PCM16 (16 kHz mono s16le).
+- **S → C:** `ready`, `session.state`, `stt.partial`, `stt.committed`, `stt.backend`, `stt.fallback`, `stt.error`, `turn.sending`, `turn.merged`, `tasks.updated`, `tts.start`, `tts.audio`, `tts.canceled`, `tts.error`, `call.idle.warning`, `call.ended`, `call.summary`, `pong`, `error`.
 
 Note: `turn.sending` fires only when the host finishes waiting the configured silence pause (`utterancePauseMs`) and actually routes the merged phrase to the model; `turn.merged` fires if the user continues speaking while `VoiceChat` is still thinking so the client restores the full merged sentence without flickering.
 

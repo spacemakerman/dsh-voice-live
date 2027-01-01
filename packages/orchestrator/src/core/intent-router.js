@@ -4,6 +4,8 @@ var { TIMING } = require('../../../shared/defaults.js');
 var { ROUTER_REASONING_EFFORT } = require('../../../shared/protocol.js');
 var { isNonEmptyString, deterministicRoute, parseRouterJson } = require('../../../shared/text-utils.js');
 var { currentModel, collectStream, resolveTarget } = require('../utils.js');
+var { releaseThinking } = require('./fsm.js');
+var { recordCallEntry } = require('../calls/call-store.js');
 
 var ROUTER_SYSTEM =
   'You route a spoken request spoken to a coding-assistant harness into one verb. ' +
@@ -97,19 +99,28 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
   var tm = st.threads;
   var verb = parsed.verb;
   var text = parsed.text || rawTranscript;
+  var task = parsed.task || null;
   if (verb === 'create_thread') {
-    return tm.create(parsed.threadTitle, text).then(function (r) {
-      return { verb: verb, ok: r.ok, id: r.id, title: r.title };
+    var createdTask = task || (st.taskTracker && typeof st.taskTracker.createTask === 'function'
+      ? st.taskTracker.createTask({ originSessionId: st.boundSessionId || st.conversationId || '', title: parsed.threadTitle, text: text })
+      : null);
+    return tm.create(parsed.threadTitle, text, createdTask ? { task: createdTask } : undefined).then(function (r) {
+      return { verb: verb, ok: r.ok, id: r.id, title: r.title, wakeId: r.wakeId || '', taskId: r.taskId || '' };
     });
   }
   if (verb === 'message_thread') {
     var target = resolveTarget(tm, parsed.threadTitle);
+    var msgTask = task || (st.taskTracker && typeof st.taskTracker.createTask === 'function'
+      ? st.taskTracker.createTask({ originSessionId: st.boundSessionId || st.conversationId || '', targetSessionId: target ? target.id : '', text: text })
+      : null);
     if (!target) {
-      return tm.create(null, text).then(function (r) {
-        return { verb: 'create_thread', ok: r.ok, id: r.id, title: r.title };
+      return tm.create(null, text, msgTask ? { task: msgTask } : undefined).then(function (r) {
+        return { verb: 'create_thread', ok: r.ok, id: r.id, title: r.title, wakeId: r.wakeId || '', taskId: r.taskId || '' };
       });
     }
-    return tm.message(target.id, text).then(function (r) { return { verb: verb, ok: r.ok, id: target.id }; });
+    return tm.message(target.id, text, msgTask ? { task: msgTask } : undefined).then(function (r) {
+      return { verb: verb, ok: r.ok, id: target.id, wakeId: r.wakeId || '', taskId: r.taskId || '' };
+    });
   }
   if (verb === 'status') {
     return tm.refresh().then(function () {
@@ -119,7 +130,84 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
     });
   }
   if (verb === 'interrupt') {
+    var hasActiveSpeech = !!(st.queue && st.queue.active);
+    // Explicit silence phrases ("замолчи", "тихо") or bare "стоп"/"хватит" while TTS is speaking
+    // only silence speech and never cancel a running agent task.
+    if (parsed.speechOnly === true || (!parsed.explicit && !isNonEmptyString(parsed.threadTitle) && hasActiveSpeech)) {
+      if (st.voiceChat) st.voiceChat.cancel('speech-stop');
+      if (st.conn && !st.conn.closed && st.queue && typeof st.queue.cancelAll === 'function') {
+        st.queue.cancelAll();
+      } else if (st.queue) {
+        if (Array.isArray(st.queue.pending)) st.queue.pending.length = 0;
+        st.queue.active = null;
+      }
+      if (st.fsm && st.fsm.phase === 'speaking') {
+        st.fsm.transition(st.liveMode ? 'listening' : 'ready', 'speech-stop');
+      }
+      return Promise.resolve({ verb: verb, ok: true, speechOnly: true });
+    }
+    var wasGoodbyeConfirm = !!(st.goodbyeConfirmPending && (!st.goodbyeConfirmAt || (Date.now() - st.goodbyeConfirmAt) <= 45000));
+    st.goodbyeConfirmPending = false;
+    st.goodbyeConfirmAt = 0;
     var preferredInterruptId = (st.agentProgress && st.agentProgress.sessionId) || st.boundSessionId || st.conversationId;
+    if (st.taskTracker && typeof st.taskTracker.cancelByHint === 'function') {
+      var callGenBefore = (typeof st.callGen === 'number') ? st.callGen : 0;
+      var hintSessionId = !isNonEmptyString(parsed.threadTitle) ? (preferredInterruptId || '') : (resolveTarget(tm, parsed.threadTitle) || {}).id || '';
+      var routerSelf = this;
+      return st.taskTracker.cancelByHint({ sessionId: hintSessionId }).then(function (r) {
+        if (((typeof st.callGen === 'number') ? st.callGen : 0) !== callGenBefore) {
+          return { verb: verb, ok: r.ok, code: r.code, message: r.message, status: r.status, task: r.task };
+        }
+        if (st.voiceChat && typeof st.voiceChat.cancel === 'function') st.voiceChat.cancel('user-interrupt');
+        st.chatProgress = null;
+        var isEnRouter = String(st.voice && st.voice.language || 'ru').trim().toLowerCase().indexOf('en') === 0;
+        if (wasGoodbyeConfirm && typeof st.beginGoodbye === 'function') {
+          var gbMsg = (r && r.ok)
+            ? (isEnRouter ? 'Stopping the task and ending the call. Bye!' : 'Останавливаю задачу и завершаю звонок. До связи!')
+            : (isEnRouter ? 'Could not confirm which task to stop. Ending the call — you can stop it in the chat. Bye!' : 'Не удалось точно подтвердить задачу для остановки, завершаю звонок — остановить можно в чате. До связи!');
+          var gbStarted = st.beginGoodbye(gbMsg);
+          if (gbStarted === false) {
+            recordCallEntry(st, 'assistant', gbMsg, 'ack');
+            if (!st.queue || typeof st.queue.push !== 'function' || !st.queue.push(gbMsg, 0, { source: 'ack' })) {
+              releaseThinking(st, null, 'user-interrupt');
+            }
+          }
+          return { verb: verb, ok: r.ok, code: r.code, message: r.message, status: r.status, task: r.task };
+        }
+        var replyMsg = (r && r.ok)
+          ? (r.status === 'stopped'
+            ? (isEnRouter ? 'Task stopped.' : 'Задача остановлена.')
+            : (isEnRouter ? 'Stopping the current task.' : 'Хорошо, останавливаю текущую задачу.'))
+          : ((r && isNonEmptyString(r.message))
+            ? r.message
+            : (isEnRouter ? 'Could not confirm which task is running.' : 'Не удалось подтвердить, какая задача выполняется.'));
+        recordCallEntry(st, 'assistant', replyMsg, 'ack');
+        var intQueued = (st.queue && typeof st.queue.push === 'function')
+          ? st.queue.push(replyMsg, 0, { source: 'ack' })
+          : false;
+        if (!intQueued) releaseThinking(st, null, 'user-interrupt');
+        return { verb: verb, ok: r.ok, code: r.code, message: r.message, status: r.status, task: r.task };
+      }).catch(function (err) {
+        if (routerSelf.logger) {
+          routerSelf.logger.error('[dsh-voice-live:router] interrupt failed: ' + String(err && err.message || err));
+        }
+        if (((typeof st.callGen === 'number') ? st.callGen : 0) === callGenBefore) {
+          var isEnErr = String(st.voice && st.voice.language || 'ru').trim().toLowerCase().indexOf('en') === 0;
+          var errMsg = isEnErr ? 'Could not stop the task. Please check the chat.' : 'Не удалось подтвердить остановку задачи — проверь её в чате.';
+          if (wasGoodbyeConfirm && typeof st.beginGoodbye === 'function') {
+            if (st.beginGoodbye(errMsg + (isEnErr ? ' Bye!' : ' До связи!')) === false) {
+              releaseThinking(st, null, 'user-interrupt-error');
+            }
+          } else {
+            recordCallEntry(st, 'assistant', errMsg, 'ack');
+            if (!st.queue || typeof st.queue.push !== 'function' || !st.queue.push(errMsg, 0, { source: 'ack' })) {
+              releaseThinking(st, null, 'user-interrupt-error');
+            }
+          }
+        }
+        return { verb: verb, ok: false, code: 'interrupt_failed' };
+      });
+    }
     if (st.voiceChat) st.voiceChat.cancel('user-interrupt');
     if (st.pendingTurns && typeof st.pendingTurns.clear === 'function') st.pendingTurns.clear('user-interrupt');
     st.chatProgress = null;
@@ -135,7 +223,7 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
     }
     if (!t2) t2 = resolveTarget(tm, parsed.threadTitle);
     if (!t2) return Promise.resolve({ verb: verb, ok: false, code: 'no_such_thread' });
-    return tm.interrupt(t2.id, { keepInbox: false }).then(function (r) { return { verb: verb, ok: r.ok, id: t2.id }; });
+    return tm.interrupt(t2.id, { keepInbox: true }).then(function (r) { return { verb: verb, ok: r.ok, id: t2.id }; });
   }
   if (verb === 'summarize') {
     var t3 = resolveTarget(tm, parsed.threadTitle);
@@ -153,11 +241,13 @@ IntentRouter.prototype.execute = function (rawTranscript, parsed) {
   var now = bound || tm.current();
   if (now) {
     st.conversationId = now.id;
-    return tm.message(now.id, text).then(function (r) { return { verb: verb, ok: r.ok, id: now.id, fallback: false }; });
+    return tm.message(now.id, text, task ? { task: task } : undefined).then(function (r) {
+      return { verb: verb, ok: r.ok, id: now.id, wakeId: r.wakeId || '', taskId: r.taskId || '', fallback: false };
+    });
   }
-  return tm.create(null, text).then(function (r) {
+  return tm.create(null, text, task ? { task: task } : undefined).then(function (r) {
     if (r.ok) st.conversationId = r.id;
-    return { verb: verb, ok: r.ok, id: r.id, fallback: true };
+    return { verb: verb, ok: r.ok, id: r.id, wakeId: r.wakeId || '', taskId: r.taskId || '', fallback: true };
   });
 };
 

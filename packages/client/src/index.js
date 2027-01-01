@@ -2,6 +2,7 @@
 
 var React = require('react');
 var { CALL_COMMAND_NAME, SIDEBAR_TAB_ID, SIDEBAR_TAB_KIND } = require('../../shared/defaults.js');
+var { resolveUiLocale } = require('../../shared/text-utils.js');
 var stylesCss = require('./styles/bundle.js');
 var { createStore, saveSeenHints, ONBOARD_HINT_KEYS, areHintsActive } = require('./store.js');
 var { insertCss } = require('./transport/rpc.js');
@@ -178,6 +179,28 @@ function apply(ctx) {
   });
 
   if (typeof ctx.inject === 'function') {
+    ctx.inject(['locale'], function (scope) {
+      var loc = scope.locale;
+      function syncLocale(snap) {
+        var active = (snap && typeof snap.active === 'string')
+          ? snap.active
+          : (loc && typeof loc.getLocale === 'function' && loc.getLocale() ? loc.getLocale().active : '');
+        store.set({ uiLocale: resolveUiLocale(active) });
+      }
+      syncLocale();
+      var unsubLoc = (loc && typeof loc.subscribe === 'function')
+        ? loc.subscribe(function () { syncLocale(); })
+        : null;
+      var offEv = (typeof scope.on === 'function')
+        ? scope.on('locale/change', syncLocale)
+        : null;
+      scope.effect(function () {
+        return function () {
+          if (typeof unsubLoc === 'function') unsubLoc();
+          if (typeof offEv === 'function') offEv();
+        };
+      }, 'dvl: locale binding');
+    });
     ctx.inject(['uiWorkspace'], function (scope) {
       rt.session.setWorkspaceApi(scope.uiWorkspace);
       scope.effect(function () {
@@ -195,12 +218,12 @@ function apply(ctx) {
           kind: SIDEBAR_TAB_KIND,
           multiple: true,
           priority: 'extension',
-          title: function () { return 'Итог звонка'; },
+          title: function () { return store.get().uiLocale === 'ru' ? 'Итог звонка' : 'Call summary'; },
           guide: [{
             id: 'calls',
             order: 60,
-            title: function () { return 'Сводки звонков'; },
-            description: function () { return 'Итоги и транскрипты звонков этого чата'; },
+            title: function () { return store.get().uiLocale === 'ru' ? 'Сводки звонков' : 'Call summaries'; },
+            description: function () { return store.get().uiLocale === 'ru' ? 'Итоги и транскрипты звонков этого чата' : 'Summaries and transcripts for this chat'; },
             icon: icons.IconVoiceDoc,
           }],
         });

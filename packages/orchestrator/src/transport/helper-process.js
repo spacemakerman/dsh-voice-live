@@ -1,5 +1,6 @@
 'use strict';
 
+var fs = require('node:fs');
 var path = require('node:path');
 var { TIMING, VOICE_DEFAULTS, ENV_KEYS } = require('../../../shared/defaults.js');
 var { normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
@@ -9,6 +10,9 @@ var {
   isTransientSttReset,
   isGoodbyePhrase,
   goodbyeReplyText,
+  pickGoodbyeWithActiveTaskText,
+  isGoodbyeConfirmPhrase,
+  isGoodbyeStopTaskPhrase,
   classifyNonSpeech,
   isNonSpeechText,
   blessYouText,
@@ -16,7 +20,34 @@ var {
 var { readVoice } = require('../config/settings.js');
 var { readCartesiaApiKey, resolveGeminiKey } = require('../config/credentials.js');
 var { StreamScanner, relayBytes, sendBrowserEvent } = require('../tunnel/framing.js');
-var { recordCallEntry, finalizeCallSession } = require('../calls/call-store.js');
+var { voiceCallsDir, recordCallEntry, finalizeCallSession } = require('../calls/call-store.js');
+
+function diagLog(state, tag, data) {
+  try {
+    if (typeof process === 'undefined' || !process.env || process.env.DSH_VOICE_DIAG !== '1') return;
+    var dir = voiceCallsDir();
+    if (!dir) return;
+    var file = path.join(dir, 'voice-diag.log');
+    try {
+      var st = fs.statSync(file);
+      if (st.size > 65536) {
+        var tail = fs.readFileSync(file, 'utf8').slice(-32768);
+        fs.writeFileSync(file, tail, 'utf8');
+      }
+    } catch (_) { /* file may not exist yet */ }
+    var line = new Date().toISOString() + ' ' + tag +
+      ' live=' + (state && state.liveMode ? 1 : 0) +
+      ' gbConfirm=' + (state && state.goodbyeConfirmPending ? 1 : 0) +
+      ' pendingGb=' + (state && state.pendingGoodbye ? 1 : 0) +
+      ' phase=' + (state && state.fsm ? state.fsm.phase : '?') +
+      ' pGen=' + (state && state.goodbyePartialGen || 0) +
+      ' cGen=' + (state && state.callGen || 0) +
+      ' conn=' + (state && state.conn && !state.conn.closed ? 1 : 0) +
+      (data ? (' ' + JSON.stringify(data).slice(0, 240)) : '') + '\n';
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(file, line, 'utf8');
+  } catch (_) { /* diag must never break voice */ }
+}
 
 var enc = new TextEncoder();
 var dec = new TextDecoder();
@@ -54,6 +85,7 @@ function finishPendingGoodbye(state, ctx, delayMs, logger) {
   function finalize() {
     if (!state.pendingGoodbye || (state.goodbyeGen || 0) !== gen) return;
     state.pendingGoodbye = false;
+    state.callGen = (state.callGen || 0) + 1;
     state.liveMode = false;
     state.listening = false;
     if (state.idleWatchdog) state.idleWatchdog.stop();
@@ -79,7 +111,9 @@ function utteranceDelayOf(state) {
 }
 
 function cancelPendingUtterance(state) {
-  if (!state || !state.pendingUtterance) return;
+  if (!state) return;
+  state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+  if (!state.pendingUtterance) return;
   state.pendingUtterance.parts.length = 0;
   state.pendingUtterance.timerGen = (state.pendingUtterance.timerGen || 0) + 1;
   state.pendingUtterance.firstAt = 0;
@@ -133,8 +167,10 @@ function scheduleUtteranceFlush(state, ctx, logger) {
   var waitMs = Math.max(0, Math.min(delay, maxHold - elapsed));
   pu.timerGen = (pu.timerGen || 0) + 1;
   var gen = pu.timerGen;
+  var callGenAtSchedule = (typeof state.callGen === 'number') ? state.callGen : 0;
   ctx.timeout(waitMs).then(function () {
     if (!state.pendingUtterance || state.pendingUtterance.timerGen !== gen) return;
+    if (!state.liveMode || ((typeof state.callGen === 'number') ? state.callGen : 0) !== callGenAtSchedule) return;
     flushPendingUtterance(state, ctx, logger);
   }, function () {});
 }
@@ -166,11 +202,152 @@ function extendPendingUtterance(state, ctx, logger) {
   }
 }
 
+function hasActiveTaskForGoodbye(state) {
+  if (!state) return false;
+  if (state.taskTracker && typeof state.taskTracker.activeTasks === 'function' && state.taskTracker.activeTasks().length > 0) {
+    return true;
+  }
+  return !!(state.agentProgress && state.agentProgress.busy === true);
+}
+
+function isGoodbyeConfirmActive(state) {
+  if (!state || !state.goodbyeConfirmPending) return false;
+  if (state.goodbyeConfirmAt && (Date.now() - state.goodbyeConfirmAt) > 45000) {
+    state.goodbyeConfirmPending = false;
+    state.goodbyeConfirmAt = 0;
+    return false;
+  }
+  return true;
+}
+
+function handleGoodbyeWithTaskCheck(state, ctx, replyText, lang, logger) {
+  if (hasActiveTaskForGoodbye(state) && !isGoodbyeConfirmActive(state)) {
+    var picked = pickGoodbyeWithActiveTaskText(lang, state.lastGoodbyeWarnIdx);
+    state.lastGoodbyeWarnIdx = picked.index;
+    state.goodbyeConfirmPending = true;
+    state.goodbyeConfirmAt = Date.now();
+    diagLog(state, 'gb.warn', { text: picked.text.slice(0, 60) });
+    cancelPendingUtterance(state);
+    if (state.voiceChat && typeof state.voiceChat.cancel === 'function') state.voiceChat.cancel('goodbye-warn');
+    recordCallEntry(state, 'assistant', picked.text, 'voice');
+    if (state.captions) state.captions.push('status', 'goodbye deferred: active task running');
+    if (state.queue && typeof state.queue.push === 'function') {
+      state.queue.push(picked.text, 0, { source: 'chat' });
+    }
+    return false;
+  }
+  state.goodbyeConfirmPending = false;
+  state.goodbyeConfirmAt = 0;
+  return beginPendingGoodbye(state, ctx, replyText, logger);
+}
+
+function handleGoodbyeConfirmText(state, ctx, trimmed, candidate, lang, log) {
+  if (!isGoodbyeConfirmActive(state)) return false;
+  diagLog(state, 'gb.confirm.check', { text: String(trimmed || '').slice(0, 60) });
+  if (isGoodbyeStopTaskPhrase(trimmed)) {
+    state.goodbyeConfirmPending = false;
+    state.goodbyeConfirmAt = 0;
+    state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+    // Cut off the warning TTS immediately on barge-in (do not wait for it to finish).
+    if (state.voiceChat && typeof state.voiceChat.cancel === 'function') state.voiceChat.cancel('goodbye-stop-task');
+    if (state.queue && typeof state.queue.cancelAll === 'function') state.queue.cancelAll();
+    recordCallEntry(state, 'user', candidate, 'voice');
+    var stopCallGen = (typeof state.callGen === 'number') ? state.callGen : 0;
+    var intHintSid = (state.agentProgress && state.agentProgress.sessionId) || state.boundSessionId || state.conversationId || '';
+    var isEnGb = String(lang || 'ru').trim().toLowerCase().indexOf('en') === 0;
+    if (state.taskTracker && typeof state.taskTracker.cancelByHint === 'function') {
+      Promise.resolve().then(function () {
+        return state.taskTracker.cancelByHint({ sessionId: intHintSid });
+      }).then(function (r) {
+        if (!state.liveMode || ((typeof state.callGen === 'number') ? state.callGen : 0) !== stopCallGen) return;
+        var msg = (r && r.ok)
+          ? (isEnGb ? 'Stopping the task and ending the call. Bye!' : 'Останавливаю задачу и завершаю звонок. До связи!')
+          : (isEnGb ? 'Could not confirm which task to stop. Ending the call — you can stop it in the chat. Bye!' : 'Не удалось точно подтвердить задачу для остановки, завершаю звонок — остановить можно в чате. До связи!');
+        beginPendingGoodbye(state, ctx, msg, log);
+      }).catch(function () {
+        if (!state.liveMode || ((typeof state.callGen === 'number') ? state.callGen : 0) !== stopCallGen) return;
+        var errMsg = isEnGb ? 'Could not confirm the task stop. Ending the call — please check the chat. Bye!' : 'Не удалось подтвердить остановку задачи, завершаю звонок — проверь её в чате. До связи!';
+        beginPendingGoodbye(state, ctx, errMsg, log);
+      });
+    } else {
+      beginPendingGoodbye(state, ctx, isEnGb ? 'Ending the call. Bye!' : 'Завершаю звонок. До связи!', log);
+    }
+    return true;
+  }
+  if (isGoodbyeConfirmPhrase(trimmed) || isGoodbyePhrase(trimmed)) {
+    state.goodbyeConfirmPending = false;
+    state.goodbyeConfirmAt = 0;
+    state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+    if (state.voiceChat && typeof state.voiceChat.cancel === 'function') state.voiceChat.cancel('goodbye-confirm');
+    recordCallEntry(state, 'user', candidate, 'voice');
+    beginPendingGoodbye(state, ctx, goodbyeReplyText(lang), log);
+    return true;
+  }
+  return false;
+}
+
+function scheduleGoodbyePartialCommit(state, ctx, rawText, lang, log) {
+  var trimmed = String(rawText || '').trim();
+  state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+  if (!trimmed || !state.liveMode || state.pendingGoodbye) return;
+  var confirmOpen = isGoodbyeConfirmActive(state);
+  var matches = confirmOpen
+    ? (isGoodbyeStopTaskPhrase(trimmed) || isGoodbyeConfirmPhrase(trimmed) || isGoodbyePhrase(trimmed))
+    : isGoodbyePhrase(trimmed);
+  if (!matches) {
+    diagLog(state, 'gb.partial.nomatch', { text: trimmed.slice(0, 60), confirmOpen: confirmOpen });
+    return;
+  }
+  var gen = state.goodbyePartialGen;
+  var callGenAt = (typeof state.callGen === 'number') ? state.callGen : 0;
+  var commitWaitMs = confirmOpen ? 550 : 1200;
+  var fallbackWaitMs = confirmOpen ? 300 : 350;
+  diagLog(state, 'gb.partial.schedule', { gen: gen, text: trimmed.slice(0, 60), confirmOpen: confirmOpen, commitWaitMs: commitWaitMs });
+  var timeoutP;
+  try {
+    timeoutP = ctx.timeout(commitWaitMs);
+  } catch (err) {
+    diagLog(state, 'gb.partial.err', { err: String(err && err.message || err) });
+    if (log && typeof log.error === 'function') log.error('[dsh-voice-live] goodbye partial timer failed: ' + String(err && err.message || err));
+    return;
+  }
+  timeoutP.then(function () {
+    if (!state.liveMode || state.pendingGoodbye) { diagLog(state, 'gb.partial.abort', { at: 'commit', gen: gen, why: 'not_live_or_ending' }); return; }
+    if (state.goodbyePartialGen !== gen || ((typeof state.callGen === 'number') ? state.callGen : 0) !== callGenAt) { diagLog(state, 'gb.partial.abort', { at: 'commit', gen: gen, why: 'gen_mismatch' }); return; }
+    if (confirmOpen && !isGoodbyeConfirmActive(state)) { diagLog(state, 'gb.partial.abort', { at: 'commit', gen: gen, why: 'confirm_closed' }); return; }
+    if (!confirmOpen && state.pendingUtterance && state.pendingUtterance.parts && state.pendingUtterance.parts.length) { diagLog(state, 'gb.partial.abort', { at: 'commit', gen: gen, why: 'has_buffered' }); return; }
+    if (state.conn && !state.conn.closed && state.tunnel && typeof state.tunnel.sendJson === 'function') {
+      try { state.tunnel.sendJson({ type: 'listen.commit' }); diagLog(state, 'gb.partial.commit', { gen: gen }); } catch (e) { diagLog(state, 'gb.partial.commit.err', { err: String(e && e.message || e) }); }
+    }
+    return ctx.timeout(fallbackWaitMs).then(function () {
+      if (!state.liveMode || state.pendingGoodbye) { diagLog(state, 'gb.partial.abort', { at: 'fire', gen: gen, why: 'not_live_or_ending' }); return; }
+      if (state.goodbyePartialGen !== gen || ((typeof state.callGen === 'number') ? state.callGen : 0) !== callGenAt) { diagLog(state, 'gb.partial.abort', { at: 'fire', gen: gen, why: 'gen_mismatch' }); return; }
+      if (confirmOpen) {
+        if (!isGoodbyeConfirmActive(state)) { diagLog(state, 'gb.partial.abort', { at: 'fire', gen: gen, why: 'confirm_closed' }); return; }
+        diagLog(state, 'gb.partial.fire', { gen: gen, mode: 'confirm', text: trimmed.slice(0, 60) });
+        handleGoodbyeConfirmText(state, ctx, trimmed, trimmed, lang, log);
+        return;
+      }
+      if (state.pendingUtterance && state.pendingUtterance.parts && state.pendingUtterance.parts.length) { diagLog(state, 'gb.partial.abort', { at: 'fire', gen: gen, why: 'has_buffered' }); return; }
+      diagLog(state, 'gb.partial.fire', { gen: gen, mode: 'standalone', text: trimmed.slice(0, 60) });
+      state.lastPartialGoodbyeAt = Date.now();
+      state.lastPartialGoodbyeText = trimmed.toLowerCase().replace(/^["'«»„“]+|["'«»„“]+$/g, '').replace(/[.!?,…;:—–-]+$/g, '').trim();
+      state.lastPartial = '';
+      recordCallEntry(state, 'user', trimmed, 'voice');
+      handleGoodbyeWithTaskCheck(state, ctx, goodbyeReplyText(lang), lang, log);
+    });
+  }).catch(function (err) {
+    diagLog(state, 'gb.partial.err', { err: String(err && err.message || err) });
+    if (log && typeof log.error === 'function') log.error('[dsh-voice-live] goodbye partial timer failed: ' + String(err && err.message || err));
+  });
+}
+
 function beginPendingGoodbye(state, ctx, replyText, logger) {
   if (!state || state.pendingGoodbye) return false;
   var log = logger || console;
   var lang = state.voice && state.voice.language;
   cancelPendingUtterance(state);
+  if (state.voiceChat && typeof state.voiceChat.cancel === 'function') state.voiceChat.cancel('goodbye');
   state.listening = false;
   state.pendingGoodbye = true;
   state.goodbyeGen = (state.goodbyeGen || 0) + 1;
@@ -231,9 +408,12 @@ function peekWsFrame(state, ctx, payload, logger) {
     state.lastError = '';
     var nonSpeech = state.liveMode ? classifyNonSpeech(obj.text) : null;
     if (nonSpeech === 'noise') {
+      diagLog(state, 'stt.committed.noise', { text: obj.text.slice(0, 60) });
       state.captions.push('status', 'non-speech ignored: ' + obj.text);
       return;
     }
+    state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+    diagLog(state, 'stt.committed', { text: obj.text.slice(0, 60) });
     if (nonSpeech === 'sneeze') {
       state.captions.push('status', 'sneeze detected: ' + obj.text);
       state.queue.push(blessYouText(lang), 1, { source: 'system' });
@@ -261,9 +441,20 @@ function peekWsFrame(state, ctx, payload, logger) {
         }
       }
       var candidate = pu.parts.length ? (pu.parts.join(' ') + ' ' + trimmed) : trimmed;
+      var normCommit = trimmed.toLowerCase().replace(/[.!?,…;:—–-]+$/g, '').trim();
+      if (state.lastPartialGoodbyeAt && (Date.now() - state.lastPartialGoodbyeAt) < 1500 && state.lastPartialGoodbyeText === normCommit) {
+        state.lastPartialGoodbyeAt = 0;
+        state.lastPartialGoodbyeText = '';
+        return;
+      }
+      state.lastPartialGoodbyeAt = 0;
+      state.lastPartialGoodbyeText = '';
+      if (handleGoodbyeConfirmText(state, ctx, trimmed, candidate, lang, log)) {
+        return;
+      }
       if (isGoodbyePhrase(candidate) || isGoodbyePhrase(trimmed)) {
         recordCallEntry(state, 'user', candidate, 'voice');
-        beginPendingGoodbye(state, ctx, goodbyeReplyText(lang), log);
+        handleGoodbyeWithTaskCheck(state, ctx, goodbyeReplyText(lang), lang, log);
         return;
       }
       pu.parts.push(trimmed);
@@ -302,6 +493,14 @@ function peekWsFrame(state, ctx, payload, logger) {
       }
     }
     if (isTransientSttReset(state.lastError)) state.lastError = '';
+    if (rawPartial.trim()) diagLog(state, 'stt.partial', { text: rawPartial.slice(0, 60), hasBuffered: hasBuffered });
+    if (state.liveMode && !hasBuffered && rawPartial.trim()) {
+      if (!isNonSpeechText(rawPartial)) {
+        scheduleGoodbyePartialCommit(state, ctx, rawPartial, lang, log);
+      }
+    } else if (hasBuffered) {
+      state.goodbyePartialGen = (state.goodbyePartialGen || 0) + 1;
+    }
     if (!state.lastPartial && state.queue && typeof state.queue.pump === 'function') state.queue.pump();
     return;
   }
@@ -315,9 +514,12 @@ function peekWsFrame(state, ctx, payload, logger) {
     return;
   }
   if (type === 'stt.fallback') {
+    var isEnFb = String(lang || 'ru').trim().toLowerCase().indexOf('en') === 0;
     var fbMsg = isNonEmptyString(obj.message)
       ? obj.message
-      : 'Gemini сейчас недоступен, перехожу на локальное распознавание речи.';
+      : (isEnFb
+        ? 'Gemini is currently unavailable; switching to local speech recognition.'
+        : 'Gemini сейчас недоступен, перехожу на локальное распознавание речи.');
     state.sttBackend = {
       active: 'whisper',
       model: typeof obj.model === 'string' ? obj.model : 'faster-whisper:large-v3',
@@ -355,9 +557,10 @@ function peekWsFrame(state, ctx, payload, logger) {
     return;
   }
   if (type === 'tts.fallback') {
+    var isEnTtsFb = String(lang || 'ru').trim().toLowerCase().indexOf('en') === 0;
     var ttsFbMsg = isNonEmptyString(obj.message)
       ? obj.message
-      : 'Переключаюсь на резервную озвучку…';
+      : (isEnTtsFb ? 'Switching to backup voice…' : 'Переключаюсь на резервную озвучку…');
     state.ttsBackend = {
       active: (obj.to === 'cartesia' || obj.to === 'edge' || obj.to === 'silero') ? obj.to : 'gemini',
       model: typeof obj.model === 'string' ? obj.model : '',
@@ -563,6 +766,9 @@ module.exports = {
   installedHelperPath: installedHelperPath,
   writeCtrl: writeCtrl,
   closeConn: closeConn,
+  diagLog: diagLog,
+  hasActiveTaskForGoodbye: hasActiveTaskForGoodbye,
+  handleGoodbyeWithTaskCheck: handleGoodbyeWithTaskCheck,
   beginPendingGoodbye: beginPendingGoodbye,
   cancelPendingUtterance: cancelPendingUtterance,
   extendPendingUtterance: extendPendingUtterance,

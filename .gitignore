@@ -28,6 +28,7 @@ call-*.md
 
 # Local agent handoffs & backups
 HANDOFF.local.md
+docs/local/
 *.bak
 *.bak-*
 *.tmp

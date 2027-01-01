@@ -162,6 +162,14 @@ test('glow grid centers dot row in gap between dock and composer and stops rAF w
     assert.equal(scheduled.length, 1);
     scheduled.shift()(16);
     assert.equal(scheduled.length, 0, 'loop must stop immediately when glow is off and not speaking');
+    store.set({ glowStyle: 'hybrid', glowSuspended: true });
+    glow.ensureWaveformLoop();
+    scheduled.shift()(32);
+    assert.equal(scheduled.length, 0, 'popover suspension should stop visual frames');
+    store.set({ glowSuspended: false });
+    glow.refreshGlow();
+    assert.equal(scheduled.length, 1, 'return must restart the renderer');
+    glow.stop();
   } finally {
     globalThis.requestAnimationFrame = origRaf;
     globalThis.cancelAnimationFrame = origCancel;
@@ -356,7 +364,7 @@ test('onboarding hints follow strict sequential order with no extra highlights',
   const dockSrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/LiveVoiceDock.js'), 'utf8');
   const overlaySrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/AmbientGlowOverlay.js'), 'utf8');
 
-  assert.deepEqual(ONBOARD_HINT_KEYS, ['settings_open', 'settings_close', 'glow', 'hint_reset', 'summary']);
+  assert.deepEqual(ONBOARD_HINT_KEYS, ['settings_open', 'settings_close', 'glow', 'hint_reset', 'summary', 'stop_long_press']);
   assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: false, seenHints: {} }), 'settings_open');
   assert.equal(getActiveHintStep({ liveActive: true, drawerOpen: true, seenHints: { settings_open: true } }), 'settings_close');
   // Edge case: restarting a live call with closed drawer after opening once does not deadlock.
@@ -395,6 +403,43 @@ test('onboarding hints follow strict sequential order with no extra highlights',
   assert.match(bgRule[0], /overflow:\s*hidden/);
   assert.match(bgRule[0], /border-radius:\s*inherit/);
   assert.match(dockSrc, /dvl-dock-bg[\s\S]*?dvl-dock-dots-canvas[\s\S]*?dvl-aurora/);
+  assert.match(baseCss, /\.dvl-stop-hold/);
+  assert.match(baseCss, /@keyframes dvlStopHold/);
+  assert.match(baseCss, /prefers-reduced-motion:\s*reduce[\s\S]*?\.dvl-stop-hold/);
+});
+
+test('LiveCallButton recognizes native square Stop button for long-press voice restart without hijacking Send', () => {
+  const { isStopActionButton, STOP_HOLD_MS } = require('../packages/client/src/ui/LiveCallButton.js');
+  const { TIMING } = require('../packages/shared/defaults.js');
+  assert.ok(STOP_HOLD_MS >= 450 && STOP_HOLD_MS <= 800);
+  assert.ok(TIMING.BARGE_IN_VERIFY_MS >= 2500);
+
+  function fakeBtn({ label = '', disabled = false, busy = false, sending = false, hasRect = false, isSelf = false } = {}) {
+    return {
+      tagName: 'BUTTON',
+      disabled,
+      classList: { contains: (c) => isSelf && c === 'dvl-call-btn' },
+      hasAttribute: (name) => (name === 'aria-busy' && busy) || (name === 'data-sending' && sending),
+      getAttribute: (name) => (name === 'aria-label' ? label : null),
+      querySelector: (sel) => (sel === 'svg rect' && hasRect ? {} : null),
+    };
+  }
+
+  const selfBtn = fakeBtn({ isSelf: true, label: 'Stop' });
+  assert.equal(isStopActionButton(selfBtn, selfBtn), false);
+  assert.equal(isStopActionButton(fakeBtn({ label: 'Остановить', disabled: false }), selfBtn), true);
+  assert.equal(isStopActionButton(fakeBtn({ label: 'Stop generating', disabled: false }), selfBtn), true);
+  assert.equal(isStopActionButton(fakeBtn({ label: 'Остановить', disabled: true }), selfBtn), false);
+  assert.equal(isStopActionButton(fakeBtn({ busy: true, hasRect: true }), selfBtn), true);
+  assert.equal(isStopActionButton(fakeBtn({ label: 'Отправить', sending: false }), selfBtn), false);
+  assert.equal(isStopActionButton(fakeBtn({ label: 'Send message', hasRect: true }), selfBtn), false);
+  assert.equal(isStopActionButton(fakeBtn({ label: 'Продолжить' }), selfBtn), false);
+
+  const btnSrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/LiveCallButton.js'), 'utf8');
+  assert.match(btnSrc, /Удерживайте «Стоп», чтобы начать голосовой чат/);
+  assert.match(btnSrc, /markHintSeen\('stop_long_press'\)/);
+  assert.match(btnSrc, /rt\.session\.startLive\(sessionId\)/);
+  assert.match(btnSrc, /stopImmediatePropagation/);
 });
 
 test('dismissing or taking a pending turn resumes listening only when call is live, unmuted, and silent', async () => {
@@ -513,6 +558,7 @@ test('barge-in sensitivity slider defaults to 85%, hides when VAD is off, and sc
   assert.ok(computeBargeInThreshold(0.4, false, 0.85) < computeBargeInThreshold(0.4, false, 0.5));
   assert.ok(computeBargeInThreshold(0.4, false, 0.5) < computeBargeInThreshold(0.4, false, 0));
   assert.ok(computeBargeInThreshold(0.4, false, 0.85) < 0.045, 'default threshold should be easy to interrupt with normal voice');
+  assert.ok(computeBargeInThreshold(0.8, false, 0.85) < 0.05, 'loud playback must still allow normal-voice barge-in at default sensitivity');
 
   const el = (type, props, ...children) => ({ type, props: props || {}, children });
   function findNodes(node, pred, out = []) {
@@ -872,4 +918,218 @@ test('call.ended with reason=goodbye waits for active farewell playback to finis
   } finally {
     globalThis.fetch = prevFetch;
   }
+});
+
+function glowExitFixture(mountDock = false) {
+  const { watchDockVisibility } = require('../packages/client/src/ui/LiveVoiceDock.js');
+  const store = createStore();
+  store.set({ liveActive: true, glowPopOpen: true, glowStyle: 'hybrid', glowBrightness: 0.73 });
+  let mutation, refreshes = 0;
+  const win = Object.assign(new EventTarget(), {
+    MutationObserver: class {
+      constructor(fn) { mutation = fn; }
+      observe() {}
+      disconnect() { mutation = null; }
+    },
+  });
+  const doc = Object.assign(new EventTarget(), {
+    hasFocus: () => true,
+    querySelector(selector) {
+      assert.match(selector, /data-global-panel/);
+      assert.match(selector, /data-shortcut-modal/);
+      assert.match(selector, /aria-modal/);
+      return this.settings || this.globalPanel || this.modal;
+    },
+  });
+  const rt = { store, glow: { refreshGlow() { refreshes++; } } };
+  const dispose = mountDock ? null : watchDockVisibility(rt, { current: { contains: () => doc.inside } }, {}, win, doc);
+  return { win, doc, rt, dispose, state: store.get(), mutate: () => mutation(), count: () => refreshes };
+}
+
+test('outside pointerdown closes glow before DSH settings mount and focus alone cannot resume it', () => {
+  const f = glowExitFixture();
+  f.doc.dispatchEvent(new Event('pointerdown'));
+  assert.equal(f.state.glowPopOpen, false);
+  f.doc.dispatchEvent(new Event('pointerup'));
+  f.doc.settings = true;
+  f.mutate();
+  f.win.dispatchEvent(new Event('blur'));
+  f.win.dispatchEvent(new Event('focus'));
+  assert.equal(f.state.glowSuspended, true);
+  f.doc.settings = false;
+  f.mutate();
+  assert.equal(f.state.glowSuspended, false);
+  assert.equal(f.state.glowPopOpen, false);
+  assert.equal(f.state.liveActive, true);
+  assert.equal(f.state.glowStyle, 'hybrid');
+  assert.equal(f.state.glowBrightness, 0.73);
+  assert.equal(f.count(), 1);
+  f.dispose();
+});
+
+test('blur closes glow controls and waits for document visibility', () => {
+  const f = glowExitFixture();
+  f.win.dispatchEvent(new Event('blur'));
+  assert.equal(f.state.glowPopOpen, false);
+  f.doc.hidden = true;
+  f.win.dispatchEvent(new Event('focus'));
+  assert.equal(f.state.glowSuspended, true);
+  f.doc.hidden = false;
+  f.doc.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(f.count(), 1);
+  f.dispose();
+});
+
+test('slider stays open and later modal still suspends glow after dismissal', () => {
+  const f = glowExitFixture();
+  f.doc.inside = true;
+  f.doc.dispatchEvent(new Event('pointerdown'));
+  assert.equal(f.state.glowPopOpen, true);
+  f.doc.inside = false;
+  f.doc.dispatchEvent(new Event('pointerdown'));
+  f.doc.dispatchEvent(new Event('pointerup'));
+  assert.equal(f.state.glowPopOpen, false);
+  assert.equal(f.state.glowSuspended, false);
+  f.rt.store.set({ speedOpen: true });
+  f.doc.modal = true;
+  f.mutate();
+  assert.equal(f.state.speedOpen, false);
+  assert.equal(f.state.glowSuspended, true);
+  f.doc.modal = false;
+  f.mutate();
+  assert.equal(f.state.glowSuspended, false);
+  f.dispose();
+});
+
+test('Automation directly and via Plugins with unchanged session IDs, then return to the call', (t) => {
+  const { createLiveVoiceDock } = require('../packages/client/src/ui/LiveVoiceDock.js');
+  const { createOverlayComponents } = require('../packages/client/src/ui/AmbientGlowOverlay.js');
+  const f = glowExitFixture(true);
+  const { rt, state, doc } = f;
+  const previous = { window: global.window, document: global.document };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete global[key];
+      else global[key] = value;
+    }
+  });
+  global.window = f.win;
+  global.document = doc;
+  rt.store.set({ callSessionId: 'origin', activeSessionId: 'origin', phase: 'listening', glowStyle: 'grid' });
+  rt.useStore = rt.store.get;
+  rt.session = { bindActiveSession() {} };
+  rt.glow.ensureWaveformLoop = () => {};
+  rt.catalog = { loadSttStatus() {} };
+  const effects = [];
+  const React = { useRef: current => ({ current }), useEffect: fn => effects.push(fn) };
+  const el = (type, props, ...children) => ({ type, props, children });
+  const icons = new Proxy({}, { get: () => () => null });
+  const Dock = createLiveVoiceDock(React, el, icons, rt);
+  const { AmbientGlowOverlay, FallbackPill } = createOverlayComponents(el, icons, rt);
+  function mount() {
+    Dock({ sessionId: 'origin' });
+    const cleanup = effects.splice(0).map(fn => fn()).filter(Boolean);
+    return () => cleanup.forEach(fn => fn());
+  }
+  for (const drawerOpen of [false, true]) {
+    for (const glowPopOpen of [true, false]) {
+      for (const route of [['automation'], ['plugins', 'automation']]) {
+        rt.store.set({ drawerOpen, glowPopOpen });
+        const leave = mount();
+        assert.equal(FallbackPill(), null);
+        assert.ok(AmbientGlowOverlay());
+        if (route.length > 1) {
+          doc.dispatchEvent(new Event('pointerdown'));
+          assert.equal(state.glowPopOpen, false);
+          doc.globalPanel = true;
+          f.mutate();
+          assert.equal(state.glowSuspended, true);
+        }
+        leave(); // Direct route unmounts before any mutation callback.
+        for (const section of route) {
+          assert.equal(state.activeSessionId, state.callSessionId);
+          assert.equal(state.glowPopOpen, false);
+          assert.equal(AmbientGlowOverlay(), null, section);
+          assert.equal(FallbackPill().props.className, 'dvl-float-shell');
+        }
+        doc.globalPanel = false;
+        const leaveNormally = mount();
+        assert.equal(state.glowSuspended, false);
+        assert.equal(state.glowPopOpen, false);
+        assert.equal(state.drawerOpen, drawerOpen);
+        assert.equal(state.glowStyle, 'grid');
+        assert.equal(state.glowBrightness, 0.73);
+        assert.ok(AmbientGlowOverlay());
+        assert.equal(FallbackPill(), null);
+        leaveNormally();
+        assert.equal(state.liveActive, true);
+        rt.store.set({ glowPopOpen: true });
+        doc.dispatchEvent(new Event('pointerdown'));
+        assert.equal(state.glowPopOpen, true, 'unmounted dock released pointer listeners');
+        rt.store.set({ glowPopOpen: false });
+      }
+    }
+  }
+});
+
+test('renderer requires real dock geometry, resumes at the new location and preserves speech timing', (t) => {
+  const { createGlowController } = require('../packages/client/src/effects/glow.js');
+  const prev = global.requestAnimationFrame;
+  t.after(() => { if (prev) global.requestAnimationFrame = prev; else delete global.requestAnimationFrame; });
+  let frame;
+  global.requestAnimationFrame = fn => { frame = fn; return 1; };
+  function tick(ts) { const fn = frame; frame = null; fn(ts); }
+  const store = createStore();
+  const speakSync = { active: false };
+  const glow = createGlowController({ store, mic: { state: {} }, playback: { state: {}, speakSync } });
+  const vars = {};
+  glow.refs.ambient = { style: { setProperty(k, v) { vars[k] = v; } } };
+  const rect = left => ({ left, top: 400, right: left + 300, bottom: 480, width: 300, height: 80 });
+  glow.refs.card = { getBoundingClientRect: () => rect(50) };
+  for (const mode of ['grid', 'aurora', 'hybrid', 'off']) {
+    store.set({ liveActive: true, phase: 'listening', dockCount: 0, glowStyle: mode });
+    glow.ensureWaveformLoop();
+    tick(100);
+    assert.equal(frame, null);
+    assert.equal(vars['--dvl-ambient-visibility'], 'hidden');
+  }
+  glow.refs.card = null;
+  store.set({ dockCount: 1, glowStyle: 'hybrid' });
+  glow.refs.glowTarget = { getBoundingClientRect: () => rect(100) };
+  glow.ensureWaveformLoop();
+  tick(200);
+  assert.equal(vars['--dvl-ambient-visibility'], 'visible');
+  assert.ok(parseFloat(vars['--dvl-ax-flow']) < 400);
+  glow.refs.glowTarget = null;
+  tick(216);
+  assert.equal(vars['--dvl-ambient-visibility'], 'hidden');
+  assert.equal(frame, null);
+  store.set({ phase: 'speaking' });
+  Object.assign(speakSync, { active: true, audioEl: { duration: 10, currentTime: 5 } });
+  glow.ensureWaveformLoop();
+  tick(300);
+  assert.equal(store.get().speakProgress, 0.5);
+  speakSync.active = false;
+  glow.refs.glowTarget = { getBoundingClientRect: () => ({ width: 0, height: 0 }) };
+  tick(320);
+  assert.equal(vars['--dvl-ambient-visibility'], 'hidden');
+  assert.equal(frame, null);
+  glow.refs.glowTarget = { getBoundingClientRect: () => rect(700) };
+  glow.refreshGlow();
+  tick(340);
+  assert.equal(vars['--dvl-ambient-visibility'], 'visible');
+  assert.ok(parseFloat(vars['--dvl-ax-flow']) >= 700);
+});
+
+test('hidden document alone suspends a dock with both popovers closed', () => {
+  const f = glowExitFixture();
+  f.rt.store.set({ glowPopOpen: false, speedOpen: false });
+  f.doc.hidden = true;
+  f.doc.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(f.state.glowSuspended, true);
+  f.doc.hidden = false;
+  f.doc.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(f.state.glowSuspended, false);
+  assert.equal(f.count(), 1);
+  f.dispose();
 });

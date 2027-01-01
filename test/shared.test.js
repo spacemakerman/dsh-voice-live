@@ -72,9 +72,9 @@ test('VoiceChat and router JSON parsers handle fences, plain-text fallback, and 
     textUtils.parseVoiceChatReply('{"action":"interrupt","ack":"Останавливаю."}'),
     { action: 'interrupt', ack: 'Останавливаю.' }
   );
-  assert.deepEqual(textUtils.deterministicRoute('отмени задачу'), { verb: 'interrupt' });
+  assert.deepEqual(textUtils.deterministicRoute('отмени задачу'), { verb: 'interrupt', explicit: true });
   assert.deepEqual(textUtils.deterministicRoute('останови, пожалуйста'), { verb: 'interrupt' });
-  assert.deepEqual(textUtils.deterministicRoute('перестань выполнять работу'), { verb: 'interrupt' });
+  assert.deepEqual(textUtils.deterministicRoute('перестань выполнять работу'), { verb: 'interrupt', explicit: true });
   assert.deepEqual(
     textUtils.parseVoiceChatReply('Просто текстовый ответ'),
     { action: 'answer', text: 'Просто текстовый ответ' }

@@ -58,8 +58,10 @@ function registerEvents(state, ctx, logger) {
           }
         }
         if (!savedText && prevProg && prevProg.text) savedText = prevProg.text;
+        var prevWatch = state.replyWatch.get(id);
         var agentContext = {
           sessionId: id,
+          taskId: (prevWatch && typeof prevWatch.taskId === 'string') ? prevWatch.taskId : '',
           step: (prevProg && typeof prevProg.step === 'number') ? prevProg.step : 0,
           tool: (prevProg && typeof prevProg.tool === 'string') ? prevProg.tool : '',
           progressText: (prevProg && typeof prevProg.text === 'string') ? prevProg.text : '',
@@ -115,6 +117,9 @@ function registerEvents(state, ctx, logger) {
     try {
       var sid = session && typeof session.id === 'string' ? session.id : null;
       if (!sid) return;
+      if (state.taskTracker && typeof state.taskTracker.onSessionEvent === 'function') {
+        state.taskTracker.onSessionEvent(sid, event);
+      }
       var w = state.replyWatch.get(sid);
       if (!w) {
         var activeSid = state.boundSessionId || state.conversationId;
@@ -182,6 +187,28 @@ function registerEvents(state, ctx, logger) {
     } catch (e) { /* observer must never throw into session publication */ }
   });
 
+  ctx.on('agent/inbox/inserted', function (payload) {
+    try {
+      var m = payload && payload.message;
+      var agent = payload && payload.agent;
+      var id = agent && typeof agent.id === 'string' ? agent.id : null;
+      if (m && state.taskTracker && typeof state.taskTracker.onInboxInserted === 'function') {
+        state.taskTracker.onInboxInserted(id, m);
+      }
+    } catch (e) { /* ignore */ }
+  });
+
+  ctx.on('agent/inbox/discarded', function (payload) {
+    try {
+      var m = payload && payload.message;
+      var agent = payload && payload.agent;
+      var id = agent && typeof agent.id === 'string' ? agent.id : null;
+      if (m && state.taskTracker && typeof state.taskTracker.onInboxDiscarded === 'function') {
+        state.taskTracker.onInboxDiscarded(id, m);
+      }
+    } catch (e) { /* ignore */ }
+  });
+
   ctx.on('agent/inbox/claimed', function (payload) {
     try {
       var m = payload && payload.message;
@@ -189,6 +216,10 @@ function registerEvents(state, ctx, logger) {
       if (!msgId) return;
       var agent = payload && payload.agent;
       var id = agent && typeof agent.id === 'string' ? agent.id : null;
+      var turn = payload && typeof payload.turn === 'number' ? payload.turn : 0;
+      if (state.taskTracker && typeof state.taskTracker.onInboxClaimed === 'function') {
+        state.taskTracker.onInboxClaimed(id, m, turn);
+      }
       if (id) state.threads.claimReply(id, msgId);
       else state.threads.claimReplyByMessageId(msgId);
     } catch (e) { /* ignore */ }

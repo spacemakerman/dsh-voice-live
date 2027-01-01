@@ -281,6 +281,9 @@ class BrowserSession {
       case 'listen.stop':
         this._handleListenStop();
         break;
+      case 'listen.commit':
+        this._handleListenCommit();
+        break;
       case 'tts.speak':
         this._handleTtsSpeak(obj);
         break;
@@ -438,6 +441,12 @@ class BrowserSession {
       this.listening = false;
     }
     this._setState('idle');
+  }
+
+  _handleListenCommit() {
+    if (this.listening && this.stt && !this.stt.stopped && typeof this.stt.commit === 'function') {
+      try { this.stt.commit(); } catch (_) { /* ignore */ }
+    }
   }
 
   _handleTtsSpeak(obj) {

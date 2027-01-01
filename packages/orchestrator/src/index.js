@@ -8,6 +8,7 @@ var { VoiceChat } = require('./core/voice-chat.js');
 var { PendingTurns } = require('./core/pending-turns.js');
 var { IdleWatchdog } = require('./core/idle-watchdog.js');
 var { IntentRouter } = require('./core/intent-router.js');
+var { TaskTracker } = require('./core/task-tracker.js');
 var { ThreadManager } = require('./threads/thread-manager.js');
 var { loadPersistedVoiceSettings, registerSettings, readVoice } = require('./config/settings.js');
 var { loadCallSummariesFromDisk } = require('./calls/call-store.js');
@@ -61,11 +62,13 @@ function createInitialState(ctx, logger) {
     sttStatusCache: null,
     pendingGoodbye: false,
     goodbyeGen: 0,
+    callGen: 0,
     callSession: null,
     lastCallSummary: null,
     callSummaries: [],
     conversationId: null,
     replyWatch: new Map(),
+    taskTracker: null,
     conn: null,
     helper: {
       handle: null,
@@ -105,6 +108,7 @@ module.exports = {
     state.muted = !state.voice.enabled;
 
     state.queue = new SpeakQueue(state, { taskGapMs: 900 });
+    state.taskTracker = new TaskTracker(state, ctx, logger);
     state.threads = new ThreadManager(state, ctx);
     state.threads.refresh().catch(function () {});
     state.router = new IntentRouter(state, ctx, logger);
@@ -125,6 +129,7 @@ module.exports = {
       startHelper(state, ctx, pkgDir, logger);
       return function () {
         if (state.idleWatchdog) state.idleWatchdog.stop();
+        if (state.taskTracker && typeof state.taskTracker.dispose === 'function') state.taskTracker.dispose();
         stopHelper(state, logger);
       };
     });

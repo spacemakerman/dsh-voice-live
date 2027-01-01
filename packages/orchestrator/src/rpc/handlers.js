@@ -2,7 +2,7 @@
 
 var { TIMING, VOICE_DEFAULTS } = require('../../../shared/defaults.js');
 var { normalizeVadSensitivity, normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
-var { hasOwn, isNonEmptyString, clampInt } = require('../../../shared/text-utils.js');
+var { hasOwn, isNonEmptyString, clampInt, resolveUiLocale } = require('../../../shared/text-utils.js');
 var { readVoice, savePersistedVoiceSettings } = require('../config/settings.js');
 var { detectProviders } = require('../config/credentials.js');
 var { releaseThinking } = require('../core/fsm.js');
@@ -16,7 +16,21 @@ var {
 var { fetchCartesiaVoices } = require('../catalog/cartesia-voices.js');
 var { detectLocalSttStatus } = require('../stt/local-status.js');
 var { mintToken } = require('../transport/ws-upgrade.js');
-var { closeConn, stopHelper, applyPowerState, cancelPendingUtterance, extendPendingUtterance } = require('../transport/helper-process.js');
+var { closeConn, stopHelper, applyPowerState, cancelPendingUtterance, extendPendingUtterance, diagLog } = require('../transport/helper-process.js');
+
+function readUiLocale(state) {
+  try {
+    var svc = state && state.svc && state.svc.settings;
+    if (svc && typeof svc.get === 'function') {
+      var loc = svc.get('locale');
+      if (loc && typeof loc.preference === 'string' && loc.preference.trim()) {
+        return resolveUiLocale(loc.preference);
+      }
+    }
+  } catch (_) { /* ignore */ }
+  var v = state && state.voice;
+  return resolveUiLocale(v && typeof v.language === 'string' ? v.language : 'en');
+}
 
 function snapshotState(state) {
   var v = state.voice || readVoice(state);
@@ -25,6 +39,7 @@ function snapshotState(state) {
   }
   return {
     phase: state.fsm.phase,
+    uiLocale: readUiLocale(state),
     muted: state.muted,
     listening: state.listening,
     liveMode: state.liveMode === true,
@@ -36,6 +51,7 @@ function snapshotState(state) {
     agentProgress: state.agentProgress || null,
     chatProgress: state.chatProgress || null,
     pendingTurn: (state.pendingTurns && typeof state.pendingTurns.snapshot === 'function') ? state.pendingTurns.snapshot() : null,
+    tasks: (state.taskTracker && typeof state.taskTracker.snapshot === 'function') ? state.taskTracker.snapshot() : [],
     chat: state.chatDiag || null,
     captions: state.captions.recent(50),
     speaking: state.queue.active ? state.queue.active.text : '',
@@ -81,7 +97,16 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       if (!v.enabled) return { ok: false, error: { code: 'disabled', message: 'voice disabled' } };
       if (!state.conn || state.conn.closed) return { ok: false, error: { code: 'no_session', message: 'no active voice session' } };
       if (state.pendingTurns && typeof state.pendingTurns.hasActivePause === 'function' && state.pendingTurns.hasActivePause()) {
-        return { ok: false, error: { code: 'model_paused', message: 'Рабочая модель недоступна — голосовой ввод приостановлен.' } };
+        var isEnPause = readUiLocale(state) === 'en';
+        return {
+          ok: false,
+          error: {
+            code: 'model_paused',
+            message: isEnPause
+              ? 'Active model is unavailable — voice input is paused.'
+              : 'Рабочая модель недоступна — голосовой ввод приостановлен.',
+          },
+        };
       }
       var msg = { type: 'listen.start', commit: 'vad' };
       if (args && (args.commit === 'manual' || args.commit === 'vad')) msg.commit = args.commit;
@@ -96,6 +121,16 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       var isResume = !!(args && (args.ifNeeded || args.resume));
       state.liveMode = !(args && args.mode === 'ptt');
       if (state.liveMode) {
+        if (!wasLiveMode || state.pendingGoodbye) {
+          state.callGen = (state.callGen || 0) + 1;
+          state.pendingGoodbye = false;
+          state.goodbyeGen = (state.goodbyeGen || 0) + 1;
+          state.goodbyeConfirmPending = false;
+          state.goodbyeConfirmAt = 0;
+        } else if (!isResume) {
+          state.goodbyeConfirmPending = false;
+          state.goodbyeConfirmAt = 0;
+        }
         ensureCallSession(state);
         if (state.idleWatchdog) {
           if (!wasLiveMode || !state.idleWatchdog.active) state.idleWatchdog.start();
@@ -109,6 +144,9 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
       state.tunnel.sendJson(msg);
       state.listening = true;
       state.fsm.transition('listening', 'rpc-listen-start');
+      if (state.liveMode && state.goodbyeConfirmPending) {
+        diagLog(state, 'rpc.listen.start', { ifNeeded: !!(args && args.ifNeeded), resume: !!(args && args.resume) });
+      }
       return { ok: true };
     },
     'voice.listen.stop': function () {
@@ -140,11 +178,16 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
     },
     'voice.call.stop': function (args) {
       var reason = (args && args.reason === 'idle') ? 'idle' : 'stop';
+      var stopTaskId = (args && isNonEmptyString(args.stopTaskId)) ? args.stopTaskId : '';
+      // Increment callGen before clearing so late timers/replies/TTS from this call are suppressed.
+      state.callGen = (state.callGen || 0) + 1;
       if (state.idleWatchdog) state.idleWatchdog.stop();
       cancelPendingUtterance(state);
       if (state.voiceChat) state.voiceChat.cancel('call-stop');
       if (state.pendingTurns && typeof state.pendingTurns.clear === 'function') state.pendingTurns.clear('call-stop');
       state.pendingGoodbye = false;
+      state.goodbyeConfirmPending = false;
+      state.goodbyeConfirmAt = 0;
       state.goodbyeGen = (state.goodbyeGen || 0) + 1;
       state.liveMode = false;
       state.listening = false;
@@ -158,7 +201,41 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
         state.queue.pending.length = 0;
         state.queue.active = null;
       }
+      if (stopTaskId && state.taskTracker && typeof state.taskTracker.cancelTask === 'function') {
+        return state.taskTracker.cancelTask(stopTaskId).then(function (taskCancel) {
+          return { ok: true, taskCancel: taskCancel };
+        });
+      }
       return { ok: true };
+    },
+    'voice.tasks.list': function (args) {
+      if (!state.taskTracker || typeof state.taskTracker.snapshot !== 'function') {
+        return { ok: true, tasks: [] };
+      }
+      return { ok: true, tasks: state.taskTracker.snapshot({ sessionId: args && args.sessionId }) };
+    },
+    'voice.task.cancel': function (args) {
+      if (!args || !isNonEmptyString(args.taskId)) {
+        return { ok: false, code: 'bad_args', message: 'taskId expected' };
+      }
+      if (!state.taskTracker || typeof state.taskTracker.cancelTask !== 'function') {
+        var isEnUnavail = readUiLocale(state) === 'en';
+        return {
+          ok: false,
+          code: 'unavailable',
+          message: isEnUnavail
+            ? 'Could not confirm which task is running.'
+            : 'Не удалось подтвердить, какая задача выполняется.',
+        };
+      }
+      return state.taskTracker.cancelTask(args.taskId);
+    },
+    'voice.task.dismiss': function (args) {
+      if (!args || !isNonEmptyString(args.taskId)) {
+        return { ok: false, code: 'bad_args', message: 'taskId expected' };
+      }
+      var dismissed = !!(state.taskTracker && typeof state.taskTracker.dismiss === 'function' && state.taskTracker.dismiss(args.taskId));
+      return { ok: dismissed };
     },
     'voice.calls.list': function (args) {
       loadCallSummariesFromDisk(state);
@@ -261,6 +338,7 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
     },
     'voice.tts.cancel': function () {
       if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (state.liveMode && state.goodbyeConfirmPending) diagLog(state, 'rpc.tts.cancel');
       if (state.conn && !state.conn.closed) {
         state.queue.cancelAll();
       } else {
@@ -273,6 +351,13 @@ function createRpcHandlers(state, ctx, pkgDir, logger) {
     },
     'voice.agent.cancel': function (args) {
       if (state.liveMode && state.idleWatchdog) state.idleWatchdog.touchActivity();
+      if (state.taskTracker && typeof state.taskTracker.cancelByHint === 'function') {
+        var hint = {
+          taskId: args && isNonEmptyString(args.taskId) ? args.taskId : '',
+          sessionId: args && isNonEmptyString(args.id) ? args.id : '',
+        };
+        return state.taskTracker.cancelByHint(hint);
+      }
       var targetId = (args && isNonEmptyString(args.id))
         ? args.id
         : (state.agentProgress && state.agentProgress.sessionId) || state.boundSessionId || state.conversationId;
