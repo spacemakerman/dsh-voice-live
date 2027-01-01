@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest an improvement, provider, UX refinement, or workflow idea for dsh-voice-live
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or goal
+      description: What problem does this solve or what workflow would it improve?
+      placeholder: Describe the motivation...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Share how you imagine this working in DSH.
+      placeholder: Describe the expected UX or behavior...
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      placeholder: Any other approaches or workarounds you tried...

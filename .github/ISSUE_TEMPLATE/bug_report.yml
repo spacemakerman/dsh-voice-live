@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a crash, audio glitch, STT/TTS issue, or unexpected behavior in dsh-voice-live
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please **do not** paste API keys, `.credentials.yaml` contents, or private call transcripts.
+        For security vulnerabilities, use a private GitHub Security Advisory instead.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected instead.
+      placeholder: Describe the issue...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start a live voice call in DSH Desktop
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: dsh_version
+    attributes:
+      label: DeepSeek Harness version
+      placeholder: e.g. Desktop 0.4.0-rc.2 / Web 0.4.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: providers
+    attributes:
+      label: STT & TTS providers
+      placeholder: e.g. tinyasr:en-ru-uk + cartesia:sonic-3.6
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant sanitized logs (optional)
+      description: If reproducing an STT/goodbye issue, you can launch DSH with `DSH_VOICE_DIAG=1` and attach redacted lines from `~/.dsh/voice-calls/voice-diag.log`.
+      render: text
