@@ -73,10 +73,43 @@
   100% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--dsw-alias-button-info-fill, #4d6bfe) 65%, transparent), 0 0 14px color-mix(in srgb, var(--dsw-alias-button-info-fill, #4d6bfe) 55%, transparent); transform: scale(0.94); }
 }
 
+.dvl-stop-anchor { position: relative !important; z-index: 2 !important; }
+.dvl-call-stop-capsule {
+  z-index: 1;
+  width: calc(var(--dvl-stop-size, 32px) * 2 - 9px);
+  height: var(--dvl-stop-size, 32px);
+  padding: 0 calc(var(--dvl-stop-size, 32px) - 9px) 0 0;
+  margin-left: 0 !important;
+  margin-right: calc(-1 * (var(--dvl-stop-size, 32px) - 2px + var(--dvl-stop-gap, 0px))) !important;
+  border-radius: 999px;
+  border-top-right-radius: calc(var(--dvl-stop-pad, 16px) - 2px);
+  border-bottom-right-radius: calc(var(--dvl-stop-pad, 16px) - 2px);
+  overflow: hidden;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, .18);
+  animation: dvlSlideCapsuleOut .26s cubic-bezier(.22, 1, .36, 1);
+}
+.dvl-call-stop-capsule:hover { transform: none; }
+@keyframes dvlSlideCapsuleOut {
+  0% {
+    opacity: 0;
+    width: var(--dvl-stop-size, 32px);
+    padding-right: 0;
+    margin-right: calc(-1 * (var(--dvl-stop-size, 32px) + var(--dvl-stop-gap, 0px)));
+    transform: scale(0.9);
+  }
+  100% {
+    opacity: 1;
+    width: calc(var(--dvl-stop-size, 32px) * 2 - 9px);
+    padding-right: calc(var(--dvl-stop-size, 32px) - 9px);
+    margin-right: calc(-1 * (var(--dvl-stop-size, 32px) - 2px + var(--dvl-stop-gap, 0px)));
+    transform: scale(1);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dvl-orb, .dvl-dot-p, .dvl-aurora, .dvl-aurora-2, .dvl-call-listening,
   .dvl-capsule-orb-btn, .dvl-capsule-orb-speaking, .dvl-capsule-orb-speaking svg path,
-  .dvl-capsule-orb-cooldown, .dvl-pending-dot, .dvl-onboard-glow, .dvl-hint-reset-corner-active, .dvl-stop-hold,
+  .dvl-capsule-orb-cooldown, .dvl-pending-dot, .dvl-onboard-glow, .dvl-hint-reset-corner-active, .dvl-stop-hold, .dvl-call-stop-capsule,
   .dvl-shimmer, .dvl-caret, .dvl-spin, .dvl-dock-wrap,
   .dvl-reconnect-spinner, .dvl-reconnect-fill {
     animation: none !important;

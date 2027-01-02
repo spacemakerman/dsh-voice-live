@@ -238,14 +238,20 @@ function createGlowController(rt) {
     var w = canvas.clientWidth || 0;
     var h = canvas.clientHeight || 0;
     if (w < 8 || h < 8) return;
-    var dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
+    var dpr = Math.min(globalThis.devicePixelRatio || 1, 1.25);
     var bw = Math.round(w * dpr);
     var bh = Math.round(h * dpr);
-    if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
+    var resized = canvas.width !== bw || canvas.height !== bh;
+    if (resized) { canvas.width = bw; canvas.height = bh; canvas.__dvlDirty = null; }
     var c = canvas.getContext('2d');
     if (!c) return;
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    c.clearRect(0, 0, w, h);
+    if (resized) {
+      c.clearRect(0, 0, w, h);
+    } else if (canvas.__dvlDirty) {
+      c.clearRect(canvas.__dvlDirty.x, canvas.__dvlDirty.y, canvas.__dvlDirty.w, canvas.__dvlDirty.h);
+      canvas.__dvlDirty = null;
+    }
     var bright = normalizeGlowBrightness(brightness);
     if (bright <= 0) return;
     var isDark = !(typeof document !== 'undefined' && document.body && !document.body.hasAttribute('data-ds-dark-theme'));
@@ -273,6 +279,11 @@ function createGlowController(rt) {
     var maxX = Math.min(w, Math.ceil((fx + rx - ox) / cell) * cell + ox);
     var buckets = [];
     for (var b = 0; b < DOT_ALPHA_BUCKETS; b++) buckets.push([]);
+    var dirtyLeft = w;
+    var dirtyTop = h;
+    var dirtyRight = 0;
+    var dirtyBottom = 0;
+    var drewAny = false;
     for (var y = minY + cell * 0.5; y < maxY; y += cell) {
       var dy = (y - fy) / ry;
       var dy2 = dy * dy;
@@ -289,6 +300,12 @@ function createGlowController(rt) {
         var radius = Math.min(cell * 0.34, 0.55 + raw * (cell * 0.24));
         var bi = Math.min(DOT_ALPHA_BUCKETS - 1, Math.floor((alpha / 0.42) * DOT_ALPHA_BUCKETS));
         buckets[bi].push(x, y, radius);
+        var padR = radius + 2;
+        if (x - padR < dirtyLeft) dirtyLeft = x - padR;
+        if (y - padR < dirtyTop) dirtyTop = y - padR;
+        if (x + padR > dirtyRight) dirtyRight = x + padR;
+        if (y + padR > dirtyBottom) dirtyBottom = y + padR;
+        drewAny = true;
       }
     }
     c.fillStyle = 'rgb(' + rgb + ')';
@@ -307,6 +324,13 @@ function createGlowController(rt) {
       c.fill();
     }
     c.globalAlpha = 1;
+    if (drewAny) {
+      var dl = Math.max(0, Math.floor(dirtyLeft));
+      var dtRect = Math.max(0, Math.floor(dirtyTop));
+      var dr = Math.min(w, Math.ceil(dirtyRight));
+      var db = Math.min(h, Math.ceil(dirtyBottom));
+      if (dr > dl && db > dtRect) canvas.__dvlDirty = { x: dl, y: dtRect, w: dr - dl, h: db - dtRect };
+    }
   }
 
   function clearDotsCanvases() {
@@ -315,10 +339,12 @@ function createGlowController(rt) {
     lastScreenDotsKey = '';
     lastDockDotsKey = '';
     if (refs.dotsCanvas) {
+      refs.dotsCanvas.__dvlDirty = null;
       var dc = refs.dotsCanvas.getContext && refs.dotsCanvas.getContext('2d');
       if (dc) dc.clearRect(0, 0, refs.dotsCanvas.width, refs.dotsCanvas.height);
     }
     if (refs.dockDotsCanvas) {
+      refs.dockDotsCanvas.__dvlDirty = null;
       var ddc = refs.dockDotsCanvas.getContext && refs.dockDotsCanvas.getContext('2d');
       if (ddc) ddc.clearRect(0, 0, refs.dockDotsCanvas.width, refs.dockDotsCanvas.height);
     }
@@ -358,10 +384,31 @@ function createGlowController(rt) {
     if (animRaf || typeof requestAnimationFrame !== 'function') return;
     var lastWordTick = 0;
     var smoothEnergy = 0;
+    function maybeSyncSpeakProgress(ts, st, speakSync, playState) {
+      if (st.phase !== 'speaking' || !speakSync.active || ts - lastWordTick <= 50) return;
+      if (speakSync.audioEl && speakSync.audioEl.duration > 0 && isFinite(speakSync.audioEl.duration)) {
+        lastWordTick = ts;
+        var aProg = Math.min(1, Math.max(0, speakSync.audioEl.currentTime / speakSync.audioEl.duration));
+        if (Math.abs(aProg - st.speakProgress) > 0.01) rt.store.set({ speakProgress: aProg });
+      } else if (speakSync.duration > 0 && playState.ctxP) {
+        lastWordTick = ts;
+        var elapsed = Math.max(0, playState.ctxP.currentTime - speakSync.ctxStart);
+        var prog = Math.min(1, elapsed / speakSync.duration);
+        if (Math.abs(prog - st.speakProgress) > 0.01) rt.store.set({ speakProgress: prog });
+      }
+    }
+
     function tick(ts) {
       var st = rt.store.get();
       var active = st.liveActive || st.phase === 'speaking' || st.phase === 'listening' || st.phase === 'connecting' || st.phase === 'thinking';
-      if (!active) { animRaf = 0; lastFrameTs = 0; return; }
+      if (!active) {
+        animRaf = 0;
+        lastFrameTs = 0;
+        glowTargetVars = {};
+        ambientVars = {};
+        cardVars = {};
+        return;
+      }
       var glowMode = normalizeGlowStyle(st.glowStyle);
       var glowBright = st.glowSuspended ? 0 : normalizeGlowBrightness(st.glowBrightness);
       var hasGlow = (glowMode === 'aurora' || glowMode === 'hybrid') && glowBright > 0;
@@ -386,27 +433,21 @@ function createGlowController(rt) {
         clearDotsCanvases();
         setCssVar(refs.glowTarget, glowTargetVars, '--dvl-glow-bright', '0');
         setCssVar(refs.card, cardVars, '--dvl-glow-bright', '0');
-        if (needSpeakSync && ts - lastWordTick > 50) {
-          if (speakSync.audioEl && speakSync.audioEl.duration > 0 && isFinite(speakSync.audioEl.duration)) {
-            lastWordTick = ts;
-            var aProgOff = Math.min(1, Math.max(0, speakSync.audioEl.currentTime / speakSync.audioEl.duration));
-            if (Math.abs(aProgOff - st.speakProgress) > 0.01) rt.store.set({ speakProgress: aProgOff });
-          } else if (speakSync.duration > 0 && playState.ctxP) {
-            lastWordTick = ts;
-            var elapsedOff = Math.max(0, playState.ctxP.currentTime - speakSync.ctxStart);
-            var progOff = Math.min(1, elapsedOff / speakSync.duration);
-            if (Math.abs(progOff - st.speakProgress) > 0.01) rt.store.set({ speakProgress: progOff });
-          }
-        }
+        maybeSyncSpeakProgress(ts, st, speakSync, playState);
         if (!needSpeakSync) { animRaf = 0; lastFrameTs = 0; return; }
+        animRaf = requestAnimationFrame(tick);
+        return;
+      }
+
+      // Grid-only mode has no 60 FPS CSS aurora to animate; throttle full work loop to DOT_FRAME_INTERVAL_MS (~20 FPS).
+      if (!hasGlow && hasGrid && lastDotDraw > 0 && (ts - lastDotDraw) < DOT_FRAME_INTERVAL_MS) {
+        maybeSyncSpeakProgress(ts, st, speakSync, playState);
         animRaf = requestAnimationFrame(tick);
         return;
       }
 
       var dt = lastFrameTs > 0 ? Math.min(0.08, Math.max(0.004, (ts - lastFrameTs) / 1000)) : (1 / 60);
       lastFrameTs = ts;
-      wavePhase += 0.008;
-      var slowBreath = Math.sin(wavePhase) * 0.5 + 0.5;
       var useMic = st.phase === 'listening' && !st.userMuted && micState.analyser && micState.freqBuf;
       var usePlay = st.phase === 'speaking' && !st.speakerMuted && playState.analyser && playState.freqBuf;
       var bins = null;
@@ -428,10 +469,17 @@ function createGlowController(rt) {
       } else if (st.phase === 'speaking') {
         rawEnergy = 0.22 + 0.08 * (Math.sin(wavePhase * 1.2) * 0.5 + 0.5);
       }
-      var lerp = hasVoice
+      var lerpBase = hasVoice
         ? (rawEnergy > smoothEnergy ? 0.38 : 0.14)
         : (rawEnergy > smoothEnergy ? 0.08 : 0.06);
+      var lerp = 1 - Math.pow(1 - lerpBase, dt * 60);
       smoothEnergy += (rawEnergy - smoothEnergy) * lerp;
+      if (!hasVoice && rawEnergy === 0 && smoothEnergy < 0.005) smoothEnergy = 0;
+      var reducedMotion = false;
+      try { reducedMotion = !!(globalThis.matchMedia && globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (_) {}
+      var activeWave = !reducedMotion && (st.phase === 'speaking' || st.phase === 'thinking' || st.phase === 'connecting' || (!st.userMuted && (hasVoice || smoothEnergy > 0.01)));
+      if (activeWave) wavePhase += dt * 0.5;
+      var slowBreath = Math.sin(wavePhase) * 0.5 + 0.5;
       var baseGlow = (st.userMuted && st.phase !== 'speaking') ? 0.12 : (0.20 + 0.10 * slowBreath);
       var glowVal = Math.min(1, baseGlow + smoothEnergy * 0.72);
       var brightCss = hasGlow ? glowBright.toFixed(3) : '0';
@@ -447,8 +495,6 @@ function createGlowController(rt) {
       // Shared flowing position & color state keep beams, dock aurora, card border, and dot grid gliding together
       var pk = phaseKeyOf(st);
       var isDark = !(typeof document !== 'undefined' && document.body && !document.body.hasAttribute('data-ds-dark-theme'));
-      var reducedMotion = false;
-      try { reducedMotion = !!(globalThis.matchMedia && globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (_) {}
       var tgt = glowTargetForPhase(pk, isDark);
       if (!flowState.initialized || reducedMotion) {
         flowState.initialized = true;
@@ -511,7 +557,7 @@ function createGlowController(rt) {
         setCssVar(refs.ambient, ambientVars, '--dvl-glow-bright', '0');
         setCssVar(refs.card, cardVars, '--dvl-glow-bright', '0');
       }
-      if ((refs.dotsCanvas || refs.dockDotsCanvas) && (ts - lastDotDraw >= DOT_FRAME_INTERVAL_MS)) {
+      if ((refs.dotsCanvas || refs.dockDotsCanvas) && (lastDotDraw === 0 || (ts - lastDotDraw >= DOT_FRAME_INTERVAL_MS))) {
         lastDotDraw = ts;
         if (hasGrid) {
           dotsCleared = false;
@@ -541,18 +587,7 @@ function createGlowController(rt) {
       }
 
       setCssVar(refs.ambient, ambientVars, '--dvl-ambient-visibility', 'visible');
-      if (needSpeakSync && ts - lastWordTick > 50) {
-        if (speakSync.audioEl && speakSync.audioEl.duration > 0 && isFinite(speakSync.audioEl.duration)) {
-          lastWordTick = ts;
-          var aProg = Math.min(1, Math.max(0, speakSync.audioEl.currentTime / speakSync.audioEl.duration));
-          if (Math.abs(aProg - st.speakProgress) > 0.01) rt.store.set({ speakProgress: aProg });
-        } else if (speakSync.duration > 0 && playState.ctxP) {
-          lastWordTick = ts;
-          var elapsed = Math.max(0, playState.ctxP.currentTime - speakSync.ctxStart);
-          var prog = Math.min(1, elapsed / speakSync.duration);
-          if (Math.abs(prog - st.speakProgress) > 0.01) rt.store.set({ speakProgress: prog });
-        }
-      }
+      maybeSyncSpeakProgress(ts, st, speakSync, playState);
       animRaf = requestAnimationFrame(tick);
     }
     animRaf = requestAnimationFrame(tick);
@@ -573,6 +608,9 @@ function createGlowController(rt) {
     ensureWaveformLoop: ensureWaveformLoop,
     refreshGlow: function () {
       markLayoutDirty();
+      glowTargetVars = {};
+      ambientVars = {};
+      cardVars = {};
       lastDotDraw = -Infinity;
       ensureWaveformLoop();
     },

@@ -180,10 +180,93 @@ test('dock stylesheet keeps neutral switch bar and red error bar strictly separa
   const dockCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/dock.css'), 'utf8');
   const switchRule = dockCss.match(/\.dvl-switch-bar\{[^}]*\}/);
   const errorRule = dockCss.match(/\.dvl-error-bar\{[^}]*\}/);
+  const beforeRule = dockCss.match(/\.dvl-dock-panel::before\s*\{[^}]*\}/);
   assert.ok(switchRule, 'missing .dvl-switch-bar');
   assert.ok(errorRule, 'missing .dvl-error-bar');
+  assert.ok(beforeRule, 'missing .dvl-dock-panel::before');
   assert.doesNotMatch(switchRule[0], /danger|error|ef4444|239,\s*68,\s*68|red/i);
   assert.match(errorRule[0], /danger|error-primary/);
+  assert.doesNotMatch(beforeRule[0], /backdrop-filter\s*:/i, 'avoid GPU compositor blur behind animated dock canvas');
+});
+
+test('glow controller caps canvas DPR, uses dirty-rect clearRect, throttles grid-only rAF and freezes quiet cache', (t) => {
+  const { createGlowController } = require('../packages/client/src/effects/glow.js');
+  const prevRaf = global.requestAnimationFrame;
+  const prevCancel = global.cancelAnimationFrame;
+  const prevDpr = global.devicePixelRatio;
+  t.after(() => {
+    if (prevRaf) global.requestAnimationFrame = prevRaf; else delete global.requestAnimationFrame;
+    if (prevCancel) global.cancelAnimationFrame = prevCancel; else delete global.cancelAnimationFrame;
+    if (prevDpr !== undefined) global.devicePixelRatio = prevDpr; else delete global.devicePixelRatio;
+  });
+  let frame = null;
+  global.devicePixelRatio = 2;
+  global.requestAnimationFrame = (fn) => { frame = fn; return 1; };
+  global.cancelAnimationFrame = () => { frame = null; };
+  const tick = (ts) => { const fn = frame; frame = null; if (fn) fn(ts); };
+
+  const clears = [];
+  let fills = 0;
+  const fakeCtx = {
+    setTransform() {},
+    clearRect(x, y, w, h) { clears.push({ x, y, w, h }); },
+    beginPath() {},
+    moveTo() {},
+    arc() {},
+    fill() { fills += 1; },
+  };
+  const canvas = {
+    clientWidth: 1000,
+    clientHeight: 800,
+    width: 0,
+    height: 0,
+    getContext: (kind) => (kind === '2d' ? fakeCtx : null),
+  };
+
+  const store = createStore();
+  store.set({ liveActive: true, dockCount: 1, phase: 'listening', glowStyle: 'grid', glowBrightness: 0.6, userMuted: false, level: 0.5 });
+  const glow = createGlowController({
+    store,
+    mic: { state: {} },
+    playback: { state: {}, speakSync: { active: false } },
+    ctx: { timeout() {} },
+  });
+  glow.refs.glowTarget = { isConnected: true, style: { setProperty() {} }, getBoundingClientRect: () => ({ left: 200, top: 620, right: 800, bottom: 720, width: 600, height: 100 }) };
+  glow.refs.ambient = { style: { setProperty() {} } };
+  glow.refs.dotsCanvas = canvas;
+
+  glow.ensureWaveformLoop();
+  tick(100);
+  assert.equal(canvas.width, 1250, 'canvas DPR must be capped at 1.25');
+  assert.equal(canvas.height, 1000);
+  assert.equal(clears.length, 1);
+  assert.deepEqual(clears[0], { x: 0, y: 0, w: 1000, h: 800 });
+  assert.ok(fills > 0);
+  const fillsAfterFirst = fills;
+
+  // Frame 16ms later in grid-only mode must skip canvas & heavy work completely
+  tick(116);
+  assert.equal(clears.length, 1, 'grid-only mode should throttle ticks under 50ms');
+  assert.equal(fills, fillsAfterFirst);
+
+  // Frame 60ms later with voice level change uses dirty-rect clear smaller than full viewport
+  store.set({ level: 0.9 });
+  tick(160);
+  assert.equal(clears.length, 2);
+  assert.ok(clears[1].w < 1000 && clears[1].h < 800, 'subsequent clearRect must use bounded dirty rect');
+  const dirtyRedrawFills = fills;
+
+  // When muted, energy fades smoothly to 0 and wavePhase freezes so settled 60ms frames hit key cache with zero redraws
+  store.set({ userMuted: true, level: 0 });
+  for (let ts = 220; ts <= 2500; ts += 60) tick(ts);
+  const settledFills = fills;
+  const settledClears = clears.length;
+  assert.ok(settledFills >= dirtyRedrawFills);
+  tick(2560);
+  tick(2620);
+  assert.equal(fills, settledFills, 'settled muted idle state should skip redundant canvas redraws');
+  assert.equal(clears.length, settledClears);
+  glow.stop();
 });
 
 test('AmbientGlowOverlay and FallbackPill scope active call UI to origin chat and render return/mute/end capsule', () => {
@@ -409,7 +492,7 @@ test('onboarding hints follow strict sequential order with no extra highlights',
 });
 
 test('LiveCallButton recognizes native square Stop button for long-press voice restart without hijacking Send', () => {
-  const { isStopActionButton, STOP_HOLD_MS } = require('../packages/client/src/ui/LiveCallButton.js');
+  const { isStopActionButton, shouldShowStopCapsule, STOP_HOLD_MS } = require('../packages/client/src/ui/LiveCallButton.js');
   const { TIMING } = require('../packages/shared/defaults.js');
   assert.ok(STOP_HOLD_MS >= 450 && STOP_HOLD_MS <= 800);
   assert.ok(TIMING.BARGE_IN_VERIFY_MS >= 2500);
@@ -435,11 +518,20 @@ test('LiveCallButton recognizes native square Stop button for long-press voice r
   assert.equal(isStopActionButton(fakeBtn({ label: 'Send message', hasRect: true }), selfBtn), false);
   assert.equal(isStopActionButton(fakeBtn({ label: 'Продолжить' }), selfBtn), false);
 
+  assert.equal(shouldShowStopCapsule(true, false, true), true);
+  assert.equal(shouldShowStopCapsule(true, true, true), false);
+  assert.equal(shouldShowStopCapsule(true, true, false), true);
+  assert.equal(shouldShowStopCapsule(false, false, true), false);
+
   const btnSrc = fs.readFileSync(path.join(root, 'packages/client/src/ui/LiveCallButton.js'), 'utf8');
   assert.match(btnSrc, /Удерживайте «Стоп», чтобы начать голосовой чат/);
   assert.match(btnSrc, /markHintSeen\('stop_long_press'\)/);
   assert.match(btnSrc, /rt\.session\.startLive\(sessionId\)/);
   assert.match(btnSrc, /stopImmediatePropagation/);
+  assert.match(btnSrc, /dvl-call-stop-capsule/);
+  const baseCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/base.css'), 'utf8');
+  assert.match(baseCss, /@keyframes dvlSlideCapsuleOut/);
+  assert.match(baseCss, /prefers-reduced-motion:\s*reduce[\s\S]*?\.dvl-call-stop-capsule/);
 });
 
 test('dismissing or taking a pending turn resumes listening only when call is live, unmuted, and silent', async () => {
@@ -583,6 +675,9 @@ test('barge-in sensitivity slider defaults to 85%, hides when VAD is off, and sc
   const glowCss = fs.readFileSync(path.join(root, 'packages/client/src/styles/glow.css'), 'utf8');
   assert.doesNotMatch(glowCss, /filter:\s*blur\(/i, 'glow must not use full-screen CSS blur filters');
   assert.match(glowCss, /translate3d\(/, 'glow beams must move via GPU-composited translate3d');
+  assert.doesNotMatch(glowCss, /body\[data-ds-dark-theme\]\s*\[data-dvl-card-live\]\s*\{/, 'dark theme card glow must be scoped to aurora/hybrid modes');
+  assert.doesNotMatch(glowCss, /body:not\(\[data-ds-dark-theme\]\)\s*\[data-dvl-card-live\]\s*\{/, 'light theme card glow must be scoped to aurora/hybrid modes');
+  assert.match(glowCss, /\[data-dvl-glow-mode="grid"\]\s*\.dvl-aurora-2\s*\{\s*display:\s*none\s*!important/);
 });
 
 test('playback serializes overlapping utterances, deduplicates repeated text, and keeps spoken text until user speaks', () => {

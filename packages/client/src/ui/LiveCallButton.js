@@ -38,6 +38,10 @@ function isStopActionButton(node, selfBtn) {
   return !!(node.querySelector && node.querySelector('svg rect'));
 }
 
+function shouldShowStopCapsule(hasStopBtn, liveActive, isOriginCard) {
+  return !!(hasStopBtn && !(liveActive && isOriginCard));
+}
+
 function createLiveCallButton(React, el, icons, rt) {
   return function LiveCallButton(props) {
     var s = rt.useStore();
@@ -86,6 +90,17 @@ function createLiveCallButton(React, el, icons, rt) {
       var suppressClickUntil = 0;
       var stopTipEl = null;
       var stopTipBtn = null;
+      var stopAnchorBtn = null;
+
+      function syncStopAnchor(nextStop) {
+        if (stopAnchorBtn && stopAnchorBtn !== nextStop && stopAnchorBtn.classList) {
+          try { stopAnchorBtn.classList.remove('dvl-stop-anchor'); } catch (_) { /* ignore */ }
+        }
+        stopAnchorBtn = nextStop || null;
+        if (stopAnchorBtn && stopAnchorBtn.classList) {
+          try { stopAnchorBtn.classList.add('dvl-stop-anchor'); } catch (_) { /* ignore */ }
+        }
+      }
 
       function findStopBtn() {
         for (var fi = 0; fi < trailing.children.length; fi++) {
@@ -284,32 +299,67 @@ function createLiveCallButton(React, el, icons, rt) {
 
         var emptyDraft = hasDisabledSend && !hasEnabledAction;
         var st = rt.store.get();
-        btn.style.setProperty('order', '99', 'important');
-        btn.style.setProperty('margin-left', '0', 'important');
-
+        var stopBtn = findStopBtn();
         var isOriginCard = !st.callSessionId || !sessionId || sessionId === st.callSessionId;
-        if (emptyDraft) {
-          for (var hi = 0; hi < sendNodes.length; hi++) sendNodes[hi].style.setProperty('display', 'none', 'important');
-          if (st.liveActive && isOriginCard) btn.style.setProperty('display', 'none', 'important');
-          else btn.style.removeProperty('display');
+        var showStopCapsule = shouldShowStopCapsule(stopBtn, st.liveActive, isOriginCard);
+
+        btn.style.setProperty('margin-left', '0', 'important');
+        if (showStopCapsule) {
+          for (var si2 = 0; si2 < sendNodes.length; si2++) sendNodes[si2].style.removeProperty('display');
+          syncStopAnchor(stopBtn);
+          var stopSize = (stopBtn && stopBtn.offsetHeight > 20 && stopBtn.offsetHeight < 52) ? Math.round(stopBtn.offsetHeight) : 32;
+          var halfStop = Math.round(stopSize / 2);
+          var gap = 0;
+          try {
+            if (typeof getComputedStyle === 'function') {
+              var cs = getComputedStyle(trailing);
+              var g = parseFloat(cs.columnGap || cs.gap || '0');
+              if (Number.isFinite(g) && g > 0) gap += g;
+              var scs = stopBtn ? getComputedStyle(stopBtn) : null;
+              var sml = scs ? parseFloat(scs.marginLeft || '0') : 0;
+              if (Number.isFinite(sml) && sml > 0) gap += sml;
+            }
+          } catch (_) { /* ignore */ }
+          btn.style.setProperty('--dvl-stop-size', stopSize + 'px');
+          btn.style.setProperty('--dvl-stop-pad', halfStop + 'px');
+          btn.style.setProperty('--dvl-stop-gap', gap + 'px');
+          btn.style.setProperty('order', '4', 'important');
+          btn.style.removeProperty('display');
+          if (btn.classList) btn.classList.add('dvl-call-stop-capsule');
         } else {
-          for (var ri = 0; ri < sendNodes.length; ri++) sendNodes[ri].style.removeProperty('display');
-          btn.style.setProperty('display', 'none', 'important');
+          syncStopAnchor(null);
+          if (btn.classList) btn.classList.remove('dvl-call-stop-capsule');
+          btn.style.removeProperty('--dvl-stop-size');
+          btn.style.removeProperty('--dvl-stop-pad');
+          btn.style.removeProperty('--dvl-stop-gap');
+          btn.style.setProperty('order', '99', 'important');
+          if (emptyDraft) {
+            for (var hi = 0; hi < sendNodes.length; hi++) sendNodes[hi].style.setProperty('display', 'none', 'important');
+            if (st.liveActive && isOriginCard) btn.style.setProperty('display', 'none', 'important');
+            else btn.style.removeProperty('display');
+          } else {
+            for (var ri = 0; ri < sendNodes.length; ri++) sendNodes[ri].style.removeProperty('display');
+            btn.style.setProperty('display', 'none', 'important');
+          }
         }
 
         if (card) {
-          if (isOriginCard && (st.liveActive || st.phase === 'speaking' || st.phase === 'connecting')) {
+          var cardGlowMode = (!st.dockCount || st.glowSuspended) ? 'off' : (st.glowStyle || 'grid');
+          var cardHasAurora = cardGlowMode === 'aurora' || cardGlowMode === 'hybrid';
+          if (isOriginCard && cardHasAurora && (st.liveActive || st.phase === 'speaking' || st.phase === 'connecting')) {
             card.setAttribute('data-dvl-card-live', phaseKeyOf(st));
-            card.setAttribute('data-dvl-glow-mode', (!st.dockCount || st.glowSuspended) ? 'off' : st.glowStyle || 'grid');
+            card.setAttribute('data-dvl-glow-mode', cardGlowMode);
           } else {
             card.removeAttribute('data-dvl-card-live');
             card.removeAttribute('data-dvl-glow-mode');
             card.style.removeProperty('--dvl-glow');
             card.style.removeProperty('--dvl-glow-bright');
+            card.style.removeProperty('--dvl-flow-rgb');
+            card.style.removeProperty('--dvl-card-ox');
             card.style.removeProperty('--dvl-energy');
           }
         }
-        syncStopTip(findStopBtn(), st);
+        syncStopTip(stopBtn, st);
       };
 
       sync();
@@ -324,6 +374,11 @@ function createLiveCallButton(React, el, icons, rt) {
       return function () {
         clearHold();
         removeStopTip();
+        syncStopAnchor(null);
+        if (btn.classList) btn.classList.remove('dvl-call-stop-capsule');
+        btn.style.removeProperty('--dvl-stop-size');
+        btn.style.removeProperty('--dvl-stop-pad');
+        btn.style.removeProperty('--dvl-stop-gap');
         trailing.removeEventListener('pointerdown', onPointerDown, true);
         trailing.removeEventListener('pointermove', onPointerMove, true);
         trailing.removeEventListener('pointerup', onPointerEnd, true);
@@ -396,5 +451,6 @@ function createLiveCallButton(React, el, icons, rt) {
 module.exports = {
   STOP_HOLD_MS: STOP_HOLD_MS,
   isStopActionButton: isStopActionButton,
+  shouldShowStopCapsule: shouldShowStopCapsule,
   createLiveCallButton: createLiveCallButton,
 };
