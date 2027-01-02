@@ -51,8 +51,10 @@ other chats, grid/aurora/hybrid/off and captions during playback.
 - Optional UX polish: mark `Edge TTS` as `(не установлен)` in the model selector when `edge_tts` is absent from Python.
 - Live DSH Desktop check needed for Edge TTS fallback, speech arbitration after restart, and switching DSH UI locale to verify dynamic `ru`/`en` switching.
 - Full UI i18n dictionary for older settings, dock, and sidebar screens (recent additions and host status/error strings are already localized for `ru`/`en`).
-- GitHub Code scanning (AI Scan) hardening (fixed locally; awaiting re-scan on `main`):
-  - `#4 High (CWE-427)` `packages/orchestrator/src/stt/local-status.js`: resolved `python`/`python3` only to absolute files in sanitized `PATH` entries, enforced `path.isAbsolute(py)` in `probePythonAsync`, and stripped `OPENAI_API_KEY` alongside Gemini/Cartesia keys.
-  - `#3 Medium (CWE-732)` `packages/orchestrator/src/calls/call-store.js`: enforced restrictive permissions (`0o700` on transcript dir, `0o600` on transcript files) with safe POSIX-only `chmodSync`.
-  - `#1 Medium (CWE-770)` `voice-link/core/wsio.js`: enforced cumulative `maxMessageLen` byte cap across fragmented WebSocket continuation frames (`this.fragment.size`).
-  - `#2 Low (CWE-494)` `voice-link/providers/tts/silero_tts_bridge.py`: pinned official SHA-256 digest for `v4_ru.pt` and failed closed for unpinned models (`v5_ru`) unless `DSH_SILERO_SHA256_<MODEL>` (or explicit `DSH_SILERO_ALLOW_UNVERIFIED=1`) is set.
+- GitHub Code scanning (AI Scan) hardening (all 6 open alerts addressed locally; awaiting AI Scan re-run on `main`):
+  - `#3 Medium (CWE-732)` `call-store.js` & `#2 Low (CWE-494)` `silero_tts_bridge.py`: **closed as fixed** on AI Scan #2 (`c41f4b1`).
+  - `#4 High (CWE-427)` `packages/orchestrator/src/stt/local-status.js`: resolved Python only from absolute `PATH` entries, stripped API keys + `PYTHONPATH`/`PYTHONHOME`, set `cwd: os.tmpdir()`, and dropped `""`/`"."` from `sys.path` before importing `json` / `importlib.util`.
+  - `#1 Medium (CWE-770)` `voice-link/core/wsio.js`: enforced both cumulative `maxMessageLen` byte cap and `maxFragments = 4096` fragment count cap on continuation frames.
+  - `#8 Medium (CWE-732)` `packages/orchestrator/src/transport/helper-process.js`: enforced `0o700` dir / `0o600` file permissions on `voice-diag.log` (create, rotate, append).
+  - `#7 / #6 Medium (CWE-200)` `voice-link/providers/stt/faster-whisper.js` & `voice-link/providers/tts/edge-tts.js` (reused by `silero-tts.js`): removed `OPENAI_API_KEY` inside `cleanPythonEnv()`.
+  - `#5 Medium (CWE-400)` `voice-link/core/bridge.js`: capped concurrent `ttsActive` utterances at `MAX_ACTIVE_TTS = 4`.

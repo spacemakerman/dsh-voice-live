@@ -583,3 +583,23 @@ test('TtsUtterance falls back Cartesia (402 billing) -> Gemini (429) -> Edge (10
     shutdownSileroDaemons();
   }
 });
+
+test('cleanPythonEnv strips Gemini, Cartesia, and OpenAI API keys', () => {
+  const { cleanPythonEnv } = require('../providers/tts/edge-tts.js');
+  const keys = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'CARTESIA_API_KEY', 'OPENAI_API_KEY'];
+  const prev = {};
+  for (const k of keys) {
+    prev[k] = process.env[k];
+    process.env[k] = `secret-${k}`;
+  }
+  try {
+    const cleaned = cleanPythonEnv({ PYTHONIOENCODING: 'utf-8' });
+    assert.equal(cleaned.PYTHONIOENCODING, 'utf-8');
+    for (const k of keys) assert.equal(cleaned[k], undefined, `${k} must be stripped`);
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+  }
+});
