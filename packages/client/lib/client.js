@@ -1648,7 +1648,7 @@ function createCallSession(rt) {
       case 'stt.backend':
         rt.store.set({
           sttBackend: {
-            active: (msg.backend === 'whisper' || msg.backend === 'tinyasr') ? msg.backend : 'gemini',
+            active: (msg.backend === 'whisper' || msg.backend === 'tinyasr' || msg.backend === 'openai') ? msg.backend : 'gemini',
             model: typeof msg.model === 'string' ? msg.model : '',
             fallback: msg.fallback === true,
             language: typeof msg.language === 'string' ? msg.language : '',
@@ -1752,7 +1752,7 @@ function createCallSession(rt) {
       case 'tts.backend':
         rt.store.set({
           ttsBackend: {
-            active: (msg.backend === 'cartesia' || msg.backend === 'edge' || msg.backend === 'silero') ? msg.backend : 'gemini',
+            active: (msg.backend === 'cartesia' || msg.backend === 'edge' || msg.backend === 'silero' || msg.backend === 'openai') ? msg.backend : 'gemini',
             model: typeof msg.model === 'string' ? msg.model : '',
             fallback: msg.fallback === true,
           },
@@ -3143,7 +3143,7 @@ function createInitialClientState() {
     glowBrightness: readInitialGlowBrightness(),
     seenHints: readSeenHints(),
     uiLocale: detectBrowserLocale(),
-    providers: { gemini: false, cartesia: false },
+    providers: { gemini: false, cartesia: false, openai: false },
     dockCount: 0,
   };
 }
@@ -4990,7 +4990,7 @@ module.exports = { createSpokenCaption: createSpokenCaption };
     fn: function (module, exports, require, __dirname) {
 'use strict';
 
-var { DEFAULT_GEMINI_STT_MODEL, isTinyAsrModel, normalizeVadSensitivity, normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
+var { DEFAULT_GEMINI_STT_MODEL, OPENAI_STT_MODELS, isTinyAsrModel, isOpenAiSttModel, normalizeVadSensitivity, normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
 var { rpc } = require('../transport/rpc.js');
 
 function renderSttSettingsSection(el, rt, s) {
@@ -5003,6 +5003,8 @@ function renderSttSettingsSection(el, rt, s) {
   var tinyAsrReady = !!(tinyAsrEnRuUk && tinyAsrEnRuUk.installed);
   var statusKnown = !!sttInfo;
   var selectedIsTinyAsr = isTinyAsrModel(currentStt);
+  var selectedIsOpenAi = isOpenAiSttModel(currentStt);
+  var openaiKeyReady = !!(s.providers && s.providers.openai);
 
   function modelStatus(name) {
     return (sttInfo && sttInfo.models && sttInfo.models[name]) || null;
@@ -5033,12 +5035,19 @@ function renderSttSettingsSection(el, rt, s) {
     var taName = String(activeBackend.model || 'tinyasr:en-ru-uk').replace(/^tinyasr:/i, '');
     var taLang = activeBackend.language ? ' · ' + String(activeBackend.language).toUpperCase() : '';
     backendLabel = 'Активно: tinyasr (' + taName + taLang + ') · встроенный Silero VAD';
+  } else if (activeBackend && activeBackend.active === 'openai') {
+    var oaName = String(activeBackend.model || 'openai:gpt-live-transcribe').replace(/^openai:/i, '');
+    backendLabel = 'Активно: OpenAI Realtime (' + oaName + ')';
   } else if (activeBackend && activeBackend.active === 'gemini') {
     backendLabel = 'Активно: Gemini Live';
   } else if (currentStt === 'auto') {
     if (statusKnown && !fwReady) backendLabel = 'Авто: сейчас только Gemini (локальный резерв не установлен)';
     else if (statusKnown && largeMs && !largeMs.installed) backendLabel = 'Авто: скачайте Large v3 для локального резерва';
     else backendLabel = 'Режим авто: при сбое Gemini переключится на Faster-Whisper Large v3';
+  } else if (selectedIsOpenAi) {
+    backendLabel = openaiKeyReady
+      ? 'OpenAI Realtime WS (отдельно, без автопереключения)'
+      : 'Добавьте OPENAI_API_KEY в ~/.dsh/.credentials.yaml';
   } else if (selectedIsTinyAsr) {
     var taSel = currentStt.slice('tinyasr:'.length);
     var taSelMs = tinyAsrInfo && tinyAsrInfo.models && tinyAsrInfo.models[taSel];
@@ -5085,7 +5094,10 @@ function renderSttSettingsSection(el, rt, s) {
         el('option', { value: 'faster-whisper:small', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Small (локально, быстрая)', 'small')),
         el('option', { value: 'faster-whisper:base', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Base (локально, лёгкая)', 'base')),
         el('option', { value: 'faster-whisper:tiny', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Tiny (локально, ультрабыстрая)', 'tiny')),
-        el('option', { value: 'tinyasr:en-ru-uk', disabled: statusKnown && !tinyAsrReady }, tinyAsrOptionLabel('tinyasr EN/RU/UK (локально, WASM, ~34 МБ)', 'en-ru-uk'))
+        el('option', { value: 'tinyasr:en-ru-uk', disabled: statusKnown && !tinyAsrReady }, tinyAsrOptionLabel('tinyasr EN/RU/UK (локально, WASM, ~34 МБ)', 'en-ru-uk')),
+        OPENAI_STT_MODELS.map(function (m) {
+          return el('option', { key: m.id, value: m.id, disabled: !openaiKeyReady }, openaiKeyReady ? m.label : (m.label + ' · нужен OPENAI_API_KEY'));
+        })
       ),
       el('button', {
         type: 'button',
@@ -5217,14 +5229,17 @@ var {
   CARTESIA_TTS_MODELS,
   EDGE_TTS_MODELS,
   SILERO_TTS_MODELS,
+  OPENAI_TTS_MODELS,
   GEMINI_VOICES,
   CARTESIA_FALLBACK_VOICES,
   EDGE_VOICES,
   SILERO_VOICES,
+  OPENAI_VOICES,
   normalizeTtsModel,
   isCartesiaModel,
   isEdgeModel,
   isSileroModel,
+  isOpenAiTtsModel,
 } = require('../../../shared/catalog.js');
 var { rpc } = require('../transport/rpc.js');
 var { languageLabel, collectAvailableLanguages } = require('../utils/format.js');
@@ -5325,12 +5340,13 @@ function buildCartesiaOptions(ttsVoices) {
 function renderTtsSettingsSection(el, rt, s) {
   var currentModel = normalizeTtsModel((s.models && s.models.tts) || GEMINI_TTS_MODELS[0].id);
   var isCartesia = isCartesiaModel(currentModel);
+  var isOpenAi = isOpenAiTtsModel(currentModel);
   var isEdge = isEdgeModel(currentModel);
   var isSilero = isSileroModel(currentModel);
   var cartesiaCatalogVoices = getCachedCartesiaOptions(s.ttsVoices);
   var voiceCatalogReady = cartesiaCatalogVoices.length > 0;
   var cartesiaVoices = voiceCatalogReady ? cartesiaCatalogVoices : CARTESIA_FALLBACK_VOICES;
-  var allVoices = isCartesia ? cartesiaVoices : (isSilero ? SILERO_VOICES : (isEdge ? EDGE_VOICES : GEMINI_VOICES));
+  var allVoices = isCartesia ? cartesiaVoices : (isOpenAi ? OPENAI_VOICES : (isSilero ? SILERO_VOICES : (isEdge ? EDGE_VOICES : GEMINI_VOICES)));
   var genderFilter = s.ttsGenderFilter || 'all';
   var languageFilter = (s.models && s.models.language) || 'ru';
   var filteredVoices = getCachedFilteredVoices(allVoices, genderFilter, languageFilter, isCartesia || isEdge, isCartesia ? voiceCatalogReady : true);
@@ -5339,8 +5355,9 @@ function renderTtsSettingsSection(el, rt, s) {
   var hasCurrent = filteredVoices.some(function (v) { return v.value === currentVoice; });
   var effectiveVoice = hasCurrent ? currentVoice : (filteredVoices[0] ? filteredVoices[0].value : '');
   var ttsBackendLabel = (s.ttsBackend && s.ttsBackend.active)
-    ? (s.ttsBackend.active === 'silero' ? 'Silero (локально)' : (s.ttsBackend.active === 'edge' ? 'Edge TTS' : (s.ttsBackend.active === 'cartesia' ? 'Cartesia' : 'Gemini')))
+    ? (s.ttsBackend.active === 'openai' ? 'OpenAI Realtime' : (s.ttsBackend.active === 'silero' ? 'Silero (локально)' : (s.ttsBackend.active === 'edge' ? 'Edge TTS' : (s.ttsBackend.active === 'cartesia' ? 'Cartesia' : 'Gemini'))))
     : '';
+  var openaiKeyReady = !!(s.providers && s.providers.openai);
   var edgeInstalled = !(s.sttStatus && s.sttStatus.edgeTtsInstalled === false);
   var sileroInstalled = !(s.sttStatus && s.sttStatus.sileroInstalled === false);
   var sileroInstallCmd = (s.sttStatus && s.sttStatus.sileroInstallCommand) || 'pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf';
@@ -5355,9 +5372,10 @@ function renderTtsSettingsSection(el, rt, s) {
           var val = e.target && e.target.value;
           if (!val) return;
           var nextIsCartesia = isCartesiaModel(val);
+          var nextIsOpenAi = isOpenAiTtsModel(val);
           var nextIsEdge = isEdgeModel(val);
           var nextIsSilero = isSileroModel(val);
-          var nextPool = nextIsCartesia ? cartesiaVoices : (nextIsSilero ? SILERO_VOICES : (nextIsEdge ? EDGE_VOICES : GEMINI_VOICES));
+          var nextPool = nextIsCartesia ? cartesiaVoices : (nextIsOpenAi ? OPENAI_VOICES : (nextIsSilero ? SILERO_VOICES : (nextIsEdge ? EDGE_VOICES : GEMINI_VOICES)));
           var stNow = rt.store.get();
           var g = stNow.ttsGenderFilter || 'all';
           var langNow = (stNow.models && stNow.models.language) || 'ru';
@@ -5381,6 +5399,10 @@ function renderTtsSettingsSection(el, rt, s) {
             ? CARTESIA_TTS_MODELS.map(function (m) { return el('option', { key: m.id, value: m.id }, m.label); })
             : []
         ).concat(
+          OPENAI_TTS_MODELS.map(function (m) {
+            return el('option', { key: m.id, value: m.id, disabled: !openaiKeyReady }, openaiKeyReady ? m.label : (m.label + ' — нужен OPENAI_API_KEY'));
+          })
+        ).concat(
           SILERO_TTS_MODELS.map(function (m) {
             return el('option', { key: m.id, value: m.id }, sileroInstalled ? m.label : (m.label + ' — нужен torch'));
           })
@@ -5392,7 +5414,10 @@ function renderTtsSettingsSection(el, rt, s) {
       )
     ),
     ttsBackendLabel ? el('div', { className: 'dvl-model-meta' },
-      'Активен: ' + ttsBackendLabel + (s.ttsBackend.fallback ? ' (резерв)' : '') + ' · цепочка: ' + (isCartesia ? 'Cartesia → Gemini → Edge TTS → Silero' : (isSilero ? 'Silero (локально)' : (isEdge ? 'Edge TTS → Silero' : 'Gemini → Edge TTS → Silero')))
+      'Активен: ' + ttsBackendLabel + (s.ttsBackend.fallback ? ' (резерв)' : '') + ' · цепочка: ' + (isOpenAi ? 'OpenAI (отдельно, без резерва)' : (isCartesia ? 'Cartesia → Gemini → Edge TTS → Silero' : (isSilero ? 'Silero (локально)' : (isEdge ? 'Edge TTS → Silero' : 'Gemini → Edge TTS → Silero'))))
+    ) : null,
+    (isOpenAi && !openaiKeyReady) ? el('div', { className: 'dvl-model-meta' },
+      'Для OpenAI добавьте OPENAI_API_KEY в ~/.dsh/.credentials.yaml'
     ) : null,
     (isSilero && !sileroInstalled) ? el('div', { className: 'dvl-model-meta' },
       'Для Silero TTS: ' + sileroInstallCmd
@@ -5834,12 +5859,13 @@ function isTransientSttResetMessage(code, rawMessage) {
 
 function inferVoiceErrorProvider(code, provider, lower) {
   var p = String(provider || '').trim().toLowerCase();
-  if (p === 'edge' || p === 'silero' || p === 'cartesia' || p === 'gemini') return p;
+  if (p === 'edge' || p === 'silero' || p === 'cartesia' || p === 'openai' || p === 'gemini') return p;
   if (String(code || '').toLowerCase().indexOf('stt') === 0) return 'stt';
   if (/silero|missing_silero|silero_load_failed/.test(lower)) return 'silero';
   if (/edge[-_ ]?tts|connectionclosedbeforeaudio|no audio chunks|wsserverhandshakeerror/.test(lower)) {
     return 'edge';
   }
+  if (/openai/.test(lower)) return 'openai';
   if (/cartesia/.test(lower)) return 'cartesia';
   return 'gemini';
 }
@@ -5870,6 +5896,9 @@ function formatVoiceError(code, rawMessage, provider) {
   }
 
   if (/429|resource_exhausted|quota|rate.?limit|too many requests|per.?day|per.?minute|exceeded.*limit/.test(lower)) {
+    if (resolvedProvider === 'openai') {
+      return 'Достигнут лимит запросов или квоты OpenAI. Подождите немного или смените модель в настройках.';
+    }
     if (resolvedProvider === 'cartesia') {
       return 'Достигнут лимит запросов или квоты Cartesia. Подождите немного или смените TTS-модель в настройках.';
     }
@@ -5879,7 +5908,10 @@ function formatVoiceError(code, rawMessage, provider) {
     return 'Закончились токены или квота аккаунта модели. Проверьте баланс/тариф API или выберите другую модель.';
   }
   if (/tts_auth|stt_auth|api[ _-]?key|unauthenticated|permission_denied|401|403/.test(lower)) {
-    return 'Ошибка доступа к API (проверьте GEMINI_API_KEY / GOOGLE_API_KEY / CARTESIA_API_KEY).';
+    if (resolvedProvider === 'openai') {
+      return 'Ошибка доступа к OpenAI API (проверьте OPENAI_API_KEY).';
+    }
+    return 'Ошибка доступа к API (проверьте GEMINI_API_KEY / GOOGLE_API_KEY / CARTESIA_API_KEY / OPENAI_API_KEY).';
   }
   if (isTransientSttReset(lower)) return STT_RECONNECT_NOTICE;
   return msg || 'Неизвестная ошибка голосового модуля';
@@ -5995,6 +6027,9 @@ var DEFAULT_EDGE_TTS_MODEL = 'edge:default';
 var DEFAULT_EDGE_VOICE = 'ru-RU-SvetlanaNeural';
 var DEFAULT_SILERO_TTS_MODEL = 'silero:v4_ru';
 var DEFAULT_SILERO_VOICE = 'xenia';
+var DEFAULT_OPENAI_TTS_MODEL = 'gpt-realtime-2.1-mini';
+var DEFAULT_OPENAI_STT_MODEL = 'gpt-live-transcribe';
+var DEFAULT_OPENAI_VOICE = 'marin';
 var DEFAULT_WHISPER_MODEL = 'large-v3';
 var DEFAULT_TINYASR_MODEL = 'en-ru-uk';
 var DEFAULT_VAD_SENSITIVITY = 0.85;
@@ -6023,6 +6058,27 @@ var EDGE_TTS_MODELS = Object.freeze([
 
 var SILERO_TTS_MODELS = Object.freeze([
   Object.freeze({ id: 'silero:v4_ru', label: 'Silero v4 RU (локально, офлайн)' }),
+]);
+
+var OPENAI_TTS_MODELS = Object.freeze([
+  Object.freeze({ id: 'openai:gpt-realtime-2.1-mini', label: 'OpenAI Realtime 2.1 Mini (облако, отдельно)' }),
+]);
+
+var OPENAI_STT_MODELS = Object.freeze([
+  Object.freeze({ id: 'openai:gpt-live-transcribe', label: 'OpenAI Live Transcribe (облако, Realtime WS)' }),
+]);
+
+var OPENAI_VOICES = Object.freeze([
+  Object.freeze({ value: 'marin', label: 'Marin (женский, рекомендован)', gender: 'female' }),
+  Object.freeze({ value: 'coral', label: 'Coral (женский)', gender: 'female' }),
+  Object.freeze({ value: 'sage', label: 'Sage (женский)', gender: 'female' }),
+  Object.freeze({ value: 'shimmer', label: 'Shimmer (женский)', gender: 'female' }),
+  Object.freeze({ value: 'alloy', label: 'Alloy (нейтральный)', gender: 'female' }),
+  Object.freeze({ value: 'cedar', label: 'Cedar (мужской, рекомендован)', gender: 'male' }),
+  Object.freeze({ value: 'ash', label: 'Ash (мужской)', gender: 'male' }),
+  Object.freeze({ value: 'ballad', label: 'Ballad (мужской)', gender: 'male' }),
+  Object.freeze({ value: 'echo', label: 'Echo (мужской)', gender: 'male' }),
+  Object.freeze({ value: 'verse', label: 'Verse (мужской)', gender: 'male' }),
 ]);
 
 var SILERO_VOICES = Object.freeze([
@@ -6098,8 +6154,35 @@ function isSileroModel(modelId) {
   return typeof modelId === 'string' && modelId.indexOf('silero:') === 0;
 }
 
+function isOpenAiTtsModel(modelId) {
+  return typeof modelId === 'string' && modelId.indexOf('openai:') === 0;
+}
+
+function parseOpenAiTtsModel(modelId, fallback) {
+  var fb = fallback || DEFAULT_OPENAI_TTS_MODEL;
+  var s = String(modelId || '').trim();
+  if (s.toLowerCase().indexOf('openai:') === 0) {
+    return s.slice('openai:'.length).trim() || fb;
+  }
+  return s || fb;
+}
+
+function isOpenAiSttModel(modelId) {
+  return typeof modelId === 'string' && modelId.trim().toLowerCase().indexOf('openai:') === 0;
+}
+
+function parseOpenAiSttModel(modelId, fallback) {
+  var fb = fallback || DEFAULT_OPENAI_STT_MODEL;
+  var s = String(modelId || '').trim();
+  if (s.toLowerCase().indexOf('openai:') === 0) {
+    return s.slice('openai:'.length).trim() || fb;
+  }
+  return s || fb;
+}
+
 function ttsProviderOf(modelId) {
   if (isCartesiaModel(modelId)) return 'cartesia';
+  if (isOpenAiTtsModel(modelId)) return 'openai';
   if (isSileroModel(modelId)) return 'silero';
   if (isEdgeModel(modelId)) return 'edge';
   return 'gemini';
@@ -6109,6 +6192,9 @@ function pickFallbackVoice(provider, language, genderFilter) {
   var lang = String(language || 'ru').trim().toLowerCase();
   if (lang.indexOf('-') > 0) lang = lang.split('-')[0];
   var g = (genderFilter === 'female' || genderFilter === 'male') ? genderFilter : '';
+  if (provider === 'openai') {
+    return g === 'male' ? 'cedar' : DEFAULT_OPENAI_VOICE;
+  }
   if (provider === 'gemini') {
     if (g === 'male') return 'Puck';
     return DEFAULT_GEMINI_VOICE;
@@ -6150,6 +6236,10 @@ function normalizeTtsModel(modelId) {
   }
   if (trimmed.indexOf('silero:') === 0) {
     return trimmed || DEFAULT_SILERO_TTS_MODEL;
+  }
+  if (trimmed.indexOf('openai:') === 0) {
+    var innerOa = trimmed.slice('openai:'.length).trim();
+    return 'openai:' + (innerOa || DEFAULT_OPENAI_TTS_MODEL);
   }
   return trimmed;
 }
@@ -6261,6 +6351,9 @@ module.exports = {
   DEFAULT_EDGE_VOICE: DEFAULT_EDGE_VOICE,
   DEFAULT_SILERO_TTS_MODEL: DEFAULT_SILERO_TTS_MODEL,
   DEFAULT_SILERO_VOICE: DEFAULT_SILERO_VOICE,
+  DEFAULT_OPENAI_TTS_MODEL: DEFAULT_OPENAI_TTS_MODEL,
+  DEFAULT_OPENAI_STT_MODEL: DEFAULT_OPENAI_STT_MODEL,
+  DEFAULT_OPENAI_VOICE: DEFAULT_OPENAI_VOICE,
   DEFAULT_WHISPER_MODEL: DEFAULT_WHISPER_MODEL,
   DEFAULT_TINYASR_MODEL: DEFAULT_TINYASR_MODEL,
   DEFAULT_VAD_SENSITIVITY: DEFAULT_VAD_SENSITIVITY,
@@ -6273,6 +6366,9 @@ module.exports = {
   EDGE_TTS_MODELS: EDGE_TTS_MODELS,
   EDGE_VOICES: EDGE_VOICES,
   SILERO_TTS_MODELS: SILERO_TTS_MODELS,
+  OPENAI_TTS_MODELS: OPENAI_TTS_MODELS,
+  OPENAI_STT_MODELS: OPENAI_STT_MODELS,
+  OPENAI_VOICES: OPENAI_VOICES,
   SILERO_VOICES: SILERO_VOICES,
   RETIRED_CARTESIA_MODELS: RETIRED_CARTESIA_MODELS,
   GEMINI_VOICES: GEMINI_VOICES,
@@ -6286,6 +6382,10 @@ module.exports = {
   isCartesiaModel: isCartesiaModel,
   isEdgeModel: isEdgeModel,
   isSileroModel: isSileroModel,
+  isOpenAiTtsModel: isOpenAiTtsModel,
+  parseOpenAiTtsModel: parseOpenAiTtsModel,
+  isOpenAiSttModel: isOpenAiSttModel,
+  parseOpenAiSttModel: parseOpenAiSttModel,
   ttsProviderOf: ttsProviderOf,
   pickFallbackVoice: pickFallbackVoice,
   normalizeCartesiaModelId: normalizeCartesiaModelId,
@@ -6460,6 +6560,7 @@ var LEGACY_WS_PATH = '/__dsh-voice/ws';
 var REF_KEY_PRIMARY = 'GEMINI_API_KEY';
 var REF_KEY_FALLBACK = 'GOOGLE_API_KEY';
 var REF_KEY_CARTESIA = 'CARTESIA_API_KEY';
+var REF_KEY_OPENAI = 'OPENAI_API_KEY';
 
 var ROUTER_REASONING_EFFORT = 'low';
 var VOICE_AGENT_REASONING_EFFORT = 'low';
@@ -6492,6 +6593,7 @@ module.exports = {
   REF_KEY_PRIMARY: REF_KEY_PRIMARY,
   REF_KEY_FALLBACK: REF_KEY_FALLBACK,
   REF_KEY_CARTESIA: REF_KEY_CARTESIA,
+  REF_KEY_OPENAI: REF_KEY_OPENAI,
   ROUTER_REASONING_EFFORT: ROUTER_REASONING_EFFORT,
   VOICE_AGENT_REASONING_EFFORT: VOICE_AGENT_REASONING_EFFORT,
   VERBS: VERBS,

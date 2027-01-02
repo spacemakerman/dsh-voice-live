@@ -16,6 +16,7 @@ const {
   isCartesiaModel,
   isEdgeModel,
   isSileroModel,
+  isOpenAiTtsModel,
   ttsProviderOf,
   pickFallbackVoice,
   normalizeCartesiaModelId,
@@ -33,6 +34,7 @@ const {
 const { synthesizeCartesia } = require('./cartesia-rest.js');
 const { synthesizeEdge, shutdownEdgeDaemons } = require('./edge-tts.js');
 const { synthesizeSilero, shutdownSileroDaemons } = require('./silero-tts.js');
+const { synthesizeOpenAI } = require('./openai-realtime.js');
 
 const FALLBACK_PROTO_RE = /\b(402|404|408|429|500|502|503|504)\b|quota|rate.?limit|exhausted|balance|credits|insufficient|payment|billing|subscription|unavailable|overloaded|retired|deprecated|limit/i;
 const EDGE_COOLDOWN_MS = 3 * 60 * 1000;
@@ -89,6 +91,10 @@ function buildFallbackChain(modelId, opts) {
   if (provider === 'edge') {
     return [primary, ...tail];
   }
+  if (provider === 'openai') {
+    // OpenAI is standalone/opt-in only: never falls through to another provider.
+    return [primary];
+  }
   if (provider === 'silero') {
     return [primary];
   }
@@ -100,6 +106,7 @@ function buildFallbackChain(modelId, opts) {
 
 function providerLabel(provider) {
   if (provider === 'cartesia') return 'Cartesia';
+  if (provider === 'openai') return 'OpenAI';
   if (provider === 'silero') return 'Silero';
   if (provider === 'edge') return 'Edge TTS';
   return 'Gemini';
@@ -269,6 +276,7 @@ class TtsUtterance {
 
     let run;
     if (isCartesiaModel(modelId)) run = synthesizeCartesia(adapterCtx, modelId);
+    else if (isOpenAiTtsModel(modelId)) run = synthesizeOpenAI(adapterCtx);
     else if (isSileroModel(modelId)) run = synthesizeSilero(adapterCtx, modelId);
     else if (isEdgeModel(modelId)) run = synthesizeEdge(adapterCtx, modelId);
     else run = synthesizeGemini(adapterCtx, modelId);

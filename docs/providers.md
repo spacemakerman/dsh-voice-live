@@ -12,6 +12,7 @@ Model lists, defaults, supported Gemini voices, voice genders, and retired-model
 | `auto` | `auto-failover.js` (Gemini Live → Faster-Whisper) | Gemini key optional; falls back immediately if missing/failing |
 | `faster-whisper:large-v3` / `small` / `base` / `tiny` | `faster-whisper.js` + `whisper_stt.py` | Python with `faster-whisper` (`DSH_WHISPER_PYTHON`, `~/.dsh/whisper-venv`, or `PATH`) |
 | `tinyasr:en-ru-uk` | `tinyasr.js` + `tinyasr-worker.js` (Node `worker_threads` WASM) | Prebuilt `tinyasr-relaxed.wasm` (or `tinyasr.wasm`), `en-ru-uk.tzf.gz` (~32 MiB), and `silero_vad.onnx.gz` (~1.9 MiB) from [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr/tree/main) placed in `~/.dsh/tinyasr/` (or `DSH_TINYASR_DIR`); no Python, Rust, or CUDA needed. Uses built-in Silero VAD + end-of-turn (`eou`); 1 language per session (`ru`, `en`, or `uk`). Apache 2.0 (models trained mainly on YODAS v3 CC BY 3.0; bundled VAD is Silero VAD MIT). |
+| `openai:gpt-live-transcribe` | `openai-realtime.js` (WebSocket `wss://api.openai.com/v1/realtime?intent=transcription`) | `OPENAI_API_KEY` (standalone, opt-in; no auto-failover). Replaces deprecated `whisper-1` / `gpt-4o-transcribe` (shutting down 2027-02-26). Uses `turn_detection: null` with automatic quiet-window commit + explicit `listen.commit`. |
 
 ### Live STT tuning settings
 
@@ -28,6 +29,7 @@ Live utterances run through an automatic fallback chain: **`Cartesia → Gemini 
 | `cartesia:sonic-3.6` (recommended), `cartesia:sonic-3.5`, `cartesia:sonic-3` | `cartesia-rest.js` | `CARTESIA_API_KEY` | Retired IDs (`sonic`, `sonic-2`, `sonic-turbo`, `sonic-latest`) auto-migrate to `sonic-3.6`. Live voice catalog fetched via paginated `GET /voices?limit=100` (5 min cache). |
 | `edge:default` | `edge-tts.js` + `edge_tts_bridge.py` | None (optional Python pkg) | Cross-platform free neural TTS fallback (MP3 `audio/mpeg`) via warm daemon. Requires `pip install "edge-tts>=7.3.0"`. Uses an **unofficial** Microsoft Edge endpoint. |
 | `silero:v4_ru` | `silero-tts.js` + `silero_tts_bridge.py` | None (optional Python pkg) | Local offline Russian TTS (WAV 24 kHz) via warm daemon. Requires `pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf`. Downloads **only** from official `models.silero.ai` (supports optional SHA-256 verification via `DSH_SILERO_SHA256_V4_RU`). Standard models are **CC BY-NC 4.0** (non-commercial). |
+| `openai:gpt-realtime-2.1-mini` | `openai-realtime.js` (WebSocket `wss://api.openai.com/v1/realtime?model=...`) | `OPENAI_API_KEY` | Standalone opt-in only (**not** in the automatic fallback chain). Uses GA Realtime API instead of deprecated `/v1/audio/speech` (`tts-1`, `gpt-4o-mini-tts` shut down 2027-01-06). Voices: `marin`, `cedar`, `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`. |
 
 ElevenLabs is intentionally omitted from the UI until a real adapter is implemented in `voice-link/providers/tts/`.
 

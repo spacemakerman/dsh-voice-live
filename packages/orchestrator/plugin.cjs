@@ -665,7 +665,7 @@ module.exports = {
 var fs = require('node:fs');
 var os = require('node:os');
 var path = require('node:path');
-var { REF_KEY_PRIMARY, REF_KEY_FALLBACK, REF_KEY_CARTESIA } = require('../../../shared/protocol.js');
+var { REF_KEY_PRIMARY, REF_KEY_FALLBACK, REF_KEY_CARTESIA, REF_KEY_OPENAI } = require('../../../shared/protocol.js');
 var { isNonEmptyString } = require('../../../shared/text-utils.js');
 
 function credentialsYamlPath() {
@@ -705,6 +705,15 @@ function readCartesiaApiKey(credSvc) {
   return readKeyFromYaml(readCredentialsYamlText(), REF_KEY_CARTESIA);
 }
 
+function readOpenAiApiKey(credSvc) {
+  var envKey = readEnvKey(REF_KEY_OPENAI);
+  if (envKey) return envKey;
+  if (credSvc && typeof credSvc.resolve === 'function') {
+    // Async resolve is handled separately where awaited; synchronous callers fall back to YAML.
+  }
+  return readKeyFromYaml(readCredentialsYamlText(), REF_KEY_OPENAI);
+}
+
 function resolveGeminiKey(credSvc, logger) {
   if (!credSvc || typeof credSvc.resolve !== 'function') {
     return Promise.resolve(undefined);
@@ -735,6 +744,7 @@ function detectProviders() {
   return {
     gemini: hasAny([REF_KEY_PRIMARY, REF_KEY_FALLBACK]),
     cartesia: hasAny([REF_KEY_CARTESIA]),
+    openai: hasAny([REF_KEY_OPENAI]),
     edge: true,
   };
 }
@@ -744,6 +754,7 @@ module.exports = {
   readCredentialsYamlText: readCredentialsYamlText,
   readKeyFromYaml: readKeyFromYaml,
   readCartesiaApiKey: readCartesiaApiKey,
+  readOpenAiApiKey: readOpenAiApiKey,
   resolveGeminiKey: resolveGeminiKey,
   detectProviders: detectProviders,
 };
@@ -5675,7 +5686,7 @@ var fs = require('node:fs');
 var path = require('node:path');
 var { TIMING, VOICE_DEFAULTS, ENV_KEYS } = require('../../../shared/defaults.js');
 var { normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
-var { CONN_NAME, REF_KEY_PRIMARY, REF_KEY_CARTESIA } = require('../../../shared/protocol.js');
+var { CONN_NAME, REF_KEY_PRIMARY, REF_KEY_CARTESIA, REF_KEY_OPENAI } = require('../../../shared/protocol.js');
 var {
   isNonEmptyString,
   isTransientSttReset,
@@ -5689,7 +5700,7 @@ var {
   blessYouText,
 } = require('../../../shared/text-utils.js');
 var { readVoice } = require('../config/settings.js');
-var { readCartesiaApiKey, resolveGeminiKey } = require('../config/credentials.js');
+var { readCartesiaApiKey, readOpenAiApiKey, resolveGeminiKey } = require('../config/credentials.js');
 var { StreamScanner, relayBytes, sendBrowserEvent } = require('../tunnel/framing.js');
 var { voiceCallsDir, recordCallEntry, finalizeCallSession } = require('../calls/call-store.js');
 
@@ -6177,7 +6188,7 @@ function peekWsFrame(state, ctx, payload, logger) {
   }
   if (type === 'stt.backend') {
     state.sttBackend = {
-      active: (obj.backend === 'whisper' || obj.backend === 'tinyasr') ? obj.backend : 'gemini',
+      active: (obj.backend === 'whisper' || obj.backend === 'tinyasr' || obj.backend === 'openai') ? obj.backend : 'gemini',
       model: typeof obj.model === 'string' ? obj.model : '',
       fallback: obj.fallback === true,
       language: typeof obj.language === 'string' ? obj.language : '',
@@ -6221,7 +6232,7 @@ function peekWsFrame(state, ctx, payload, logger) {
   if (type === 'tts.start') { state.fsm.transition('speaking', 'tts-start'); return; }
   if (type === 'tts.backend') {
     state.ttsBackend = {
-      active: (obj.backend === 'cartesia' || obj.backend === 'edge' || obj.backend === 'silero') ? obj.backend : 'gemini',
+      active: (obj.backend === 'cartesia' || obj.backend === 'edge' || obj.backend === 'silero' || obj.backend === 'openai') ? obj.backend : 'gemini',
       model: typeof obj.model === 'string' ? obj.model : '',
       fallback: obj.fallback === true,
     };
@@ -6319,6 +6330,8 @@ function startHelper(state, ctx, pkgDir, logger) {
     if (keyValue) helperEnv[REF_KEY_PRIMARY] = keyValue;
     var cartesiaKey = readCartesiaApiKey(state.svc.credentials);
     if (cartesiaKey) helperEnv[REF_KEY_CARTESIA] = cartesiaKey;
+    var openaiKey = readOpenAiApiKey(state.svc.credentials);
+    if (openaiKey) helperEnv[REF_KEY_OPENAI] = openaiKey;
     if (isNonEmptyString(state.voice.voiceName) && state.voice.voiceName !== VOICE_DEFAULTS.voiceName) {
       helperEnv[ENV_KEYS.VOICE_NAME] = state.voice.voiceName;
     }
@@ -7128,6 +7141,9 @@ var DEFAULT_EDGE_TTS_MODEL = 'edge:default';
 var DEFAULT_EDGE_VOICE = 'ru-RU-SvetlanaNeural';
 var DEFAULT_SILERO_TTS_MODEL = 'silero:v4_ru';
 var DEFAULT_SILERO_VOICE = 'xenia';
+var DEFAULT_OPENAI_TTS_MODEL = 'gpt-realtime-2.1-mini';
+var DEFAULT_OPENAI_STT_MODEL = 'gpt-live-transcribe';
+var DEFAULT_OPENAI_VOICE = 'marin';
 var DEFAULT_WHISPER_MODEL = 'large-v3';
 var DEFAULT_TINYASR_MODEL = 'en-ru-uk';
 var DEFAULT_VAD_SENSITIVITY = 0.85;
@@ -7156,6 +7172,27 @@ var EDGE_TTS_MODELS = Object.freeze([
 
 var SILERO_TTS_MODELS = Object.freeze([
   Object.freeze({ id: 'silero:v4_ru', label: 'Silero v4 RU (локально, офлайн)' }),
+]);
+
+var OPENAI_TTS_MODELS = Object.freeze([
+  Object.freeze({ id: 'openai:gpt-realtime-2.1-mini', label: 'OpenAI Realtime 2.1 Mini (облако, отдельно)' }),
+]);
+
+var OPENAI_STT_MODELS = Object.freeze([
+  Object.freeze({ id: 'openai:gpt-live-transcribe', label: 'OpenAI Live Transcribe (облако, Realtime WS)' }),
+]);
+
+var OPENAI_VOICES = Object.freeze([
+  Object.freeze({ value: 'marin', label: 'Marin (женский, рекомендован)', gender: 'female' }),
+  Object.freeze({ value: 'coral', label: 'Coral (женский)', gender: 'female' }),
+  Object.freeze({ value: 'sage', label: 'Sage (женский)', gender: 'female' }),
+  Object.freeze({ value: 'shimmer', label: 'Shimmer (женский)', gender: 'female' }),
+  Object.freeze({ value: 'alloy', label: 'Alloy (нейтральный)', gender: 'female' }),
+  Object.freeze({ value: 'cedar', label: 'Cedar (мужской, рекомендован)', gender: 'male' }),
+  Object.freeze({ value: 'ash', label: 'Ash (мужской)', gender: 'male' }),
+  Object.freeze({ value: 'ballad', label: 'Ballad (мужской)', gender: 'male' }),
+  Object.freeze({ value: 'echo', label: 'Echo (мужской)', gender: 'male' }),
+  Object.freeze({ value: 'verse', label: 'Verse (мужской)', gender: 'male' }),
 ]);
 
 var SILERO_VOICES = Object.freeze([
@@ -7231,8 +7268,35 @@ function isSileroModel(modelId) {
   return typeof modelId === 'string' && modelId.indexOf('silero:') === 0;
 }
 
+function isOpenAiTtsModel(modelId) {
+  return typeof modelId === 'string' && modelId.indexOf('openai:') === 0;
+}
+
+function parseOpenAiTtsModel(modelId, fallback) {
+  var fb = fallback || DEFAULT_OPENAI_TTS_MODEL;
+  var s = String(modelId || '').trim();
+  if (s.toLowerCase().indexOf('openai:') === 0) {
+    return s.slice('openai:'.length).trim() || fb;
+  }
+  return s || fb;
+}
+
+function isOpenAiSttModel(modelId) {
+  return typeof modelId === 'string' && modelId.trim().toLowerCase().indexOf('openai:') === 0;
+}
+
+function parseOpenAiSttModel(modelId, fallback) {
+  var fb = fallback || DEFAULT_OPENAI_STT_MODEL;
+  var s = String(modelId || '').trim();
+  if (s.toLowerCase().indexOf('openai:') === 0) {
+    return s.slice('openai:'.length).trim() || fb;
+  }
+  return s || fb;
+}
+
 function ttsProviderOf(modelId) {
   if (isCartesiaModel(modelId)) return 'cartesia';
+  if (isOpenAiTtsModel(modelId)) return 'openai';
   if (isSileroModel(modelId)) return 'silero';
   if (isEdgeModel(modelId)) return 'edge';
   return 'gemini';
@@ -7242,6 +7306,9 @@ function pickFallbackVoice(provider, language, genderFilter) {
   var lang = String(language || 'ru').trim().toLowerCase();
   if (lang.indexOf('-') > 0) lang = lang.split('-')[0];
   var g = (genderFilter === 'female' || genderFilter === 'male') ? genderFilter : '';
+  if (provider === 'openai') {
+    return g === 'male' ? 'cedar' : DEFAULT_OPENAI_VOICE;
+  }
   if (provider === 'gemini') {
     if (g === 'male') return 'Puck';
     return DEFAULT_GEMINI_VOICE;
@@ -7283,6 +7350,10 @@ function normalizeTtsModel(modelId) {
   }
   if (trimmed.indexOf('silero:') === 0) {
     return trimmed || DEFAULT_SILERO_TTS_MODEL;
+  }
+  if (trimmed.indexOf('openai:') === 0) {
+    var innerOa = trimmed.slice('openai:'.length).trim();
+    return 'openai:' + (innerOa || DEFAULT_OPENAI_TTS_MODEL);
   }
   return trimmed;
 }
@@ -7394,6 +7465,9 @@ module.exports = {
   DEFAULT_EDGE_VOICE: DEFAULT_EDGE_VOICE,
   DEFAULT_SILERO_TTS_MODEL: DEFAULT_SILERO_TTS_MODEL,
   DEFAULT_SILERO_VOICE: DEFAULT_SILERO_VOICE,
+  DEFAULT_OPENAI_TTS_MODEL: DEFAULT_OPENAI_TTS_MODEL,
+  DEFAULT_OPENAI_STT_MODEL: DEFAULT_OPENAI_STT_MODEL,
+  DEFAULT_OPENAI_VOICE: DEFAULT_OPENAI_VOICE,
   DEFAULT_WHISPER_MODEL: DEFAULT_WHISPER_MODEL,
   DEFAULT_TINYASR_MODEL: DEFAULT_TINYASR_MODEL,
   DEFAULT_VAD_SENSITIVITY: DEFAULT_VAD_SENSITIVITY,
@@ -7406,6 +7480,9 @@ module.exports = {
   EDGE_TTS_MODELS: EDGE_TTS_MODELS,
   EDGE_VOICES: EDGE_VOICES,
   SILERO_TTS_MODELS: SILERO_TTS_MODELS,
+  OPENAI_TTS_MODELS: OPENAI_TTS_MODELS,
+  OPENAI_STT_MODELS: OPENAI_STT_MODELS,
+  OPENAI_VOICES: OPENAI_VOICES,
   SILERO_VOICES: SILERO_VOICES,
   RETIRED_CARTESIA_MODELS: RETIRED_CARTESIA_MODELS,
   GEMINI_VOICES: GEMINI_VOICES,
@@ -7419,6 +7496,10 @@ module.exports = {
   isCartesiaModel: isCartesiaModel,
   isEdgeModel: isEdgeModel,
   isSileroModel: isSileroModel,
+  isOpenAiTtsModel: isOpenAiTtsModel,
+  parseOpenAiTtsModel: parseOpenAiTtsModel,
+  isOpenAiSttModel: isOpenAiSttModel,
+  parseOpenAiSttModel: parseOpenAiSttModel,
   ttsProviderOf: ttsProviderOf,
   pickFallbackVoice: pickFallbackVoice,
   normalizeCartesiaModelId: normalizeCartesiaModelId,
@@ -7593,6 +7674,7 @@ var LEGACY_WS_PATH = '/__dsh-voice/ws';
 var REF_KEY_PRIMARY = 'GEMINI_API_KEY';
 var REF_KEY_FALLBACK = 'GOOGLE_API_KEY';
 var REF_KEY_CARTESIA = 'CARTESIA_API_KEY';
+var REF_KEY_OPENAI = 'OPENAI_API_KEY';
 
 var ROUTER_REASONING_EFFORT = 'low';
 var VOICE_AGENT_REASONING_EFFORT = 'low';
@@ -7625,6 +7707,7 @@ module.exports = {
   REF_KEY_PRIMARY: REF_KEY_PRIMARY,
   REF_KEY_FALLBACK: REF_KEY_FALLBACK,
   REF_KEY_CARTESIA: REF_KEY_CARTESIA,
+  REF_KEY_OPENAI: REF_KEY_OPENAI,
   ROUTER_REASONING_EFFORT: ROUTER_REASONING_EFFORT,
   VOICE_AGENT_REASONING_EFFORT: VOICE_AGENT_REASONING_EFFORT,
   VERBS: VERBS,

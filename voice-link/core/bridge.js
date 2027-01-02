@@ -33,6 +33,8 @@ const {
 const { SttSession } = require('../providers/stt/gemini-live.js');
 const { WhisperSttSession, DEFAULT_WHISPER_MODEL } = require('../providers/stt/faster-whisper.js');
 const { TinyAsrSttSession, DEFAULT_TINYASR_MODEL } = require('../providers/stt/tinyasr.js');
+const { OpenAiRealtimeSttSession } = require('../providers/stt/openai-realtime.js');
+const { DEFAULT_OPENAI_STT_MODEL, parseOpenAiSttModel } = require('../../packages/shared/catalog.js');
 const { AutoSttSession } = require('../providers/stt/auto-failover.js');
 const { TtsUtterance, shutdownEdgeDaemons, shutdownSileroDaemons } = require('../providers/tts/registry.js');
 const { WS_PATH, LEGACY_WS_PATH } = require('../../packages/shared/protocol.js');
@@ -328,6 +330,7 @@ class BrowserSession {
     const lowerStt = rawSttModel.toLowerCase();
     const isWhisper = lowerStt.startsWith('faster-whisper:');
     const isTinyAsr = lowerStt.startsWith('tinyasr:');
+    const isOpenAi = lowerStt.startsWith('openai:');
     const isAuto = lowerStt === 'auto';
     const langHint = typeof obj.language === 'string'
       ? obj.language
@@ -338,12 +341,17 @@ class BrowserSession {
     const tinyAsrModel = isTinyAsr
       ? (rawSttModel.slice('tinyasr:'.length).trim() || DEFAULT_TINYASR_MODEL)
       : DEFAULT_TINYASR_MODEL;
+    const openAiSttModel = isOpenAi
+      ? parseOpenAiSttModel(rawSttModel, DEFAULT_OPENAI_STT_MODEL)
+      : DEFAULT_OPENAI_STT_MODEL;
     const commonHandlers = {
       onStarted: (info) => {
-        const backend = (info && info.backend) || (isTinyAsr ? 'tinyasr' : (isWhisper ? 'whisper' : 'gemini'));
-        const activeModel = (info && info.model) || (backend === 'tinyasr'
-          ? `tinyasr:${tinyAsrModel}`
-          : (backend === 'whisper' ? `faster-whisper:${whisperModel}` : (rawSttModel || 'gemini-transcribe-live-1')));
+        const backend = (info && info.backend) || (isOpenAi ? 'openai' : (isTinyAsr ? 'tinyasr' : (isWhisper ? 'whisper' : 'gemini')));
+        const activeModel = (info && info.model) || (backend === 'openai'
+          ? `openai:${openAiSttModel}`
+          : (backend === 'tinyasr'
+            ? `tinyasr:${tinyAsrModel}`
+            : (backend === 'whisper' ? `faster-whisper:${whisperModel}` : (rawSttModel || 'gemini-transcribe-live-1'))));
         const payload = { type: 'stt.backend', backend, model: activeModel, fallback: !!(info && info.fallback) };
         if (info && typeof info.language === 'string' && info.language) payload.language = info.language;
         this.sendText(payload);
@@ -376,7 +384,19 @@ class BrowserSession {
       log: (level, msg) => this.log(level, `[stt] ${msg}`),
     };
     this.listening = true;
-    if (isTinyAsr) {
+    if (isOpenAi) {
+      this.stt = new OpenAiRealtimeSttSession({
+        apiKey: this.cfg.openaiApiKey || '',
+        connect: this.connectStt,
+        handlers: commonHandlers,
+        opts: {
+          commitStrategy,
+          languageCode: langHint,
+          openAiModel: openAiSttModel,
+          sampleRate: this.cfg.sttSampleRate,
+        },
+      });
+    } else if (isTinyAsr) {
       this.stt = new TinyAsrSttSession({
         handlers: commonHandlers,
         opts: {
@@ -512,6 +532,8 @@ class BrowserSession {
         voiceName: this.cfg.voiceName,
         modelId: this.cfg.ttsModel,
         cartesiaApiKey: this.cfg.cartesiaApiKey,
+        openaiApiKey: this.cfg.openaiApiKey,
+        connectWs: this.connectStt,
         language: this.cfg.language,
         genderFilter: this.cfg.genderFilter,
         whisperPython: this.cfg.whisperPython,

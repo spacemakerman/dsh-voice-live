@@ -51,3 +51,8 @@ other chats, grid/aurora/hybrid/off and captions during playback.
 - Optional UX polish: mark `Edge TTS` as `(не установлен)` in the model selector when `edge_tts` is absent from Python.
 - Live DSH Desktop check needed for Edge TTS fallback, speech arbitration after restart, and switching DSH UI locale to verify dynamic `ru`/`en` switching.
 - Full UI i18n dictionary for older settings, dock, and sidebar screens (recent additions and host status/error strings are already localized for `ru`/`en`).
+- GitHub Code scanning (AI Scan) hardening backlog:
+  - `#4 High (CWE-427)` `packages/orchestrator/src/stt/local-status.js:116`: avoid bare `'python'` / `'python3'` `PATH` fallback in `probePythonAsync` (resolve explicit vetted executable path).
+  - `#3 Medium (CWE-732)` `packages/orchestrator/src/calls/call-store.js:140`: write call transcript directory/files with restrictive permissions (`0o700` / `0o600` on POSIX) instead of default umask.
+  - `#1 Medium (CWE-770)` `voice-link/core/wsio.js:353`: enforce a total accumulated byte limit across fragmented WebSocket continuation frames (`this.fragment.chunks`).
+  - `#2 Low (CWE-494)` `voice-link/providers/tts/silero_tts_bridge.py:38`: pin official SHA-256 digests in `MODEL_SHA256` for `v4_ru.pt` / `v5_ru.pt` instead of relying solely on optional env overrides.

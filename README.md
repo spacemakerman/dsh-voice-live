@@ -35,10 +35,12 @@ Talk naturally in a continuous live call while staying synced with your working 
   - **Cartesia Sonic** (`sonic-3.6` default, `sonic-3.5`, `sonic-3`) with live paginated `/voices` catalog (cached 5 min) and local language/gender filtering. Retired IDs auto-migrate to `sonic-3.6`.
   - **Edge TTS (optional free fallback):** cross-platform Python bridge (`edge-tts>=7.3.0`, MP3, no API key). *See unofficial API disclaimer below.*
   - **Silero TTS (optional local offline Russian fallback):** `silero:v4_ru` via warm Python daemon (`torch`, `omegaconf`, official `models.silero.ai` only). *See non-commercial license & pickle notice below.*
+  - **OpenAI Realtime TTS (standalone opt-in):** `openai:gpt-realtime-2.1-mini` via GA Realtime WebSocket (`OPENAI_API_KEY`, **not** included in the automatic fallback chain).
 - **Multi-backend STT with automatic failover:**
   - **Gemini Live API** (`gemini-transcribe-live-1`, streaming WebSocket transcription).
   - **Local Faster-Whisper** (`large-v3`, `small`, `base`, `tiny`) via Python worker (CUDA or CPU).
   - **Local `tinyasr` (`en-ru-uk`, WASM):** lightweight ~34 MiB INT4 Zipformer ([`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr/tree/main), Apache 2.0) running in Node `worker_threads` with built-in Silero VAD + end-of-turn detection — no Python, Rust, or CUDA needed (1 language per session: `ru`, `en`, or `uk`).
+  - **OpenAI Realtime STT (standalone opt-in):** `openai:gpt-live-transcribe` via `wss://api.openai.com/v1/realtime?intent=transcription` (`OPENAI_API_KEY`).
   - **Auto mode:** starts on Gemini Live and fails over to Faster-Whisper on auth/protocol/startup timeout, overload (`1011`), or repeated network errors.
   - **Optional Silero VAD** (`silero-vad` + `onnxruntime`) for local speech detection alongside energy VAD / off, plus live **barge-in threshold (`Порог`, default `85%`)** and **utterance pause (`Пауза`, default `1.8 s`, `1.0–5.0 s`)** sliders with live mic speech detection and phrase coalescing.
 - **Responsive live UX:** composer dock, trailing call button, **long-press (`550 ms`) on DSH's native square Stop button** to start/re-join voice chat without stopping a running task (short click stays native Stop), GPU-composited directional ambient glow & smooth halftone overlay (zero full-screen `filter: blur`, 4 modes + brightness slider, full `rAF` stop when off; automatically suspends on global panels, modals, blur, or hidden tabs), persistent spoken caption kept until user speaks, playback serialization queue (prevents overlapping double-voice replies), soft pause-and-verify barge-in (with `listen.commit` flushing and `tinyasr` leading/trailing silence padding for short words), non-speech filtering, speech rate (`0.5x–2.5x`, pitch-preserving), speaker mute, neutral model-switch bar, preserved task progress/resume across model rate limits, and auto-reconnect.
@@ -98,6 +100,7 @@ version: 1
 refs:
   GEMINI_API_KEY: <your-gemini-key>
   CARTESIA_API_KEY: <your-cartesia-key> # optional
+  OPENAI_API_KEY: <your-openai-key>     # optional (standalone OpenAI Realtime STT/TTS)
 ```
 
 *(If you already have `GOOGLE_API_KEY` configured for DSH, it is reused automatically for Gemini.)*

@@ -174,7 +174,7 @@ function createInitialClientState() {
     glowBrightness: readInitialGlowBrightness(),
     seenHints: readSeenHints(),
     uiLocale: detectBrowserLocale(),
-    providers: { gemini: false, cartesia: false },
+    providers: { gemini: false, cartesia: false, openai: false },
     dockCount: 0,
   };
 }
