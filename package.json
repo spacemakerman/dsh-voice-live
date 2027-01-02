@@ -2,7 +2,7 @@
   "name": "dsh-voice-live",
   "version": "1.0.0-alpha.1",
   "private": true,
-  "description": "Real-time live voice companion and orchestrator plugin for DeepSeek Harness (Gemini Live / OpenAI Realtime / Faster-Whisper / tinyasr STT; Cartesia / Gemini / OpenAI / Edge / Silero TTS)",
+  "description": "Real-time live voice companion and orchestrator plugin for DeepSeek Harness (Gemini Live / OpenAI Realtime / Faster-Whisper / tinyasr STT, Cartesia / Gemini / OpenAI / Edge / Silero TTS)",
   "license": "MIT",
   "author": "spacemakerman",
   "repository": {
