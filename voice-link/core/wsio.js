@@ -43,6 +43,7 @@ const OPCODES = new Set([0, 1, 2, 8, 9, 10]);
 
 const MAX_CONTROL_PAYLOAD = 125;
 const MAX_FRAME_LEN = 64 * 1024 * 1024; // 64 MiB guard against allocation bombs
+const MAX_FRAGMENTS = 4096; // guard against unbounded zero-byte continuation frames
 
 class WsProtocolError extends Error {
   constructor(message) {
@@ -279,9 +280,10 @@ const CONSUMED = Symbol('consumedNoFrame');
  * orphan continuations.
  */
 class FrameDecoder {
-  constructor({ requireMask = true, maxMessageLen = MAX_FRAME_LEN } = {}) {
+  constructor({ requireMask = true, maxMessageLen = MAX_FRAME_LEN, maxFragments = MAX_FRAGMENTS } = {}) {
     this.requireMask = requireMask;
     this.maxMessageLen = maxMessageLen;
+    this.maxFragments = maxFragments;
     this.buf = Buffer.alloc(0);
     this.fragment = null; // { opcode, chunks: [Buffer], size: number }
   }
@@ -351,6 +353,10 @@ class FrameDecoder {
 
     if (opcode === OP.CONTINUATION) {
       if (!this.fragment) throw new WsProtocolError('continuation frame without a started message');
+      if (this.fragment.chunks.length >= this.maxFragments) {
+        this.fragment = null;
+        throw new WsProtocolError(`too many fragmented frames (max ${this.maxFragments})`);
+      }
       const nextSize = this.fragment.size + payload.length;
       if (nextSize > this.maxMessageLen) {
         this.fragment = null;

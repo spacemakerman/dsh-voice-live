@@ -469,3 +469,18 @@ test('Bridge: stop() tears everything down silently', () => {
   assert.equal(chatter.length, 0, 'global stop must not emit socket.close');
   resetFakes();
 });
+
+test('BrowserSession rejects tts.speak beyond MAX_ACTIVE_TTS concurrent utterances', () => {
+  const { sess, bytesOut } = makeSession({ fetchTts: pendingAbortFetch() });
+  doHandshake(sess);
+  sayHello(sess);
+  for (let i = 1; i <= 5; i++) {
+    sess.feedBytes(makeMaskedFrame(TEXT, JSON.stringify({ type: 'tts.speak', id: `u${i}`, text: `hi ${i}` })));
+  }
+  const frames = outboundFrames(bytesOut);
+  const err = frames.find((f) => f && f.type === 'tts.error' && f.id === 'u5');
+  assert.ok(err, '5th concurrent tts.speak must emit tts.error');
+  assert.equal(err.code, 'tts_proto');
+  assert.equal(sess.ttsActive.size, 4);
+  sess.detach();
+});

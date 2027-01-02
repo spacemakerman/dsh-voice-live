@@ -178,6 +178,14 @@ test('fragmented message exceeding maxMessageLen throws WsProtocolError', () => 
   assert.throws(() => dec.feed(f2), WsProtocolError);
 });
 
+test('fragmented message exceeding maxFragments throws WsProtocolError', () => {
+  const dec = new FrameDecoder({ requireMask: false, maxFragments: 3 });
+  assert.equal(dec.feed(encodeFrame(OP.TEXT, Buffer.alloc(0), { fin: false })).length, 0);
+  assert.equal(dec.feed(encodeFrame(OP.CONTINUATION, Buffer.alloc(0), { fin: false })).length, 0);
+  assert.equal(dec.feed(encodeFrame(OP.CONTINUATION, Buffer.alloc(0), { fin: false })).length, 0);
+  assert.throws(() => dec.feed(encodeFrame(OP.CONTINUATION, Buffer.alloc(0), { fin: true })), WsProtocolError);
+});
+
 test('orphan continuation frame is a protocol error', () => {
   const dec = new FrameDecoder({ requireMask: false });
   assert.throws(

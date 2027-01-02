@@ -32,7 +32,8 @@ function diagLog(state, tag, data) {
       var st = fs.statSync(file);
       if (st.size > 65536) {
         var tail = fs.readFileSync(file, 'utf8').slice(-32768);
-        fs.writeFileSync(file, tail, 'utf8');
+        fs.writeFileSync(file, tail, { encoding: 'utf8', mode: 0o600 });
+        try { fs.chmodSync(file, 0o600); } catch (_) { /* ignore on filesystems without POSIX modes */ }
       }
     } catch (_) { /* file may not exist yet */ }
     var line = new Date().toISOString() + ' ' + tag +
@@ -44,8 +45,10 @@ function diagLog(state, tag, data) {
       ' cGen=' + (state && state.callGen || 0) +
       ' conn=' + (state && state.conn && !state.conn.closed ? 1 : 0) +
       (data ? (' ' + JSON.stringify(data).slice(0, 240)) : '') + '\n';
-    fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(file, line, 'utf8');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(dir, 0o700); } catch (_) { /* ignore on filesystems without POSIX modes */ }
+    fs.appendFileSync(file, line, { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(file, 0o600); } catch (_) { /* ignore on filesystems without POSIX modes */ }
   } catch (_) { /* diag must never break voice */ }
 }
 

@@ -41,6 +41,7 @@ const { WS_PATH, LEGACY_WS_PATH } = require('../../packages/shared/protocol.js')
 
 const HEARTBEAT_CHECK_MS = 5000;
 const HEARTBEAT_TIMEOUT_MS = 30000;
+const MAX_ACTIVE_TTS = 4;
 const VALID_PATH = WS_PATH;
 
 // W2 (orchestrator) convention, INTEGRATION.md §4.1: the v1 single connection
@@ -477,6 +478,11 @@ class BrowserSession {
     if (this.ttsActive.has(obj.id)) {
       this.log('debug', `tts.speak for active id '${obj.id}': canceling old first`);
       this.ttsActive.get(obj.id).cancel();
+    }
+    if (this.ttsActive.size >= MAX_ACTIVE_TTS) {
+      this.log('warn', `conn ${this.connId}: rejecting tts.speak '${obj.id}' (max ${MAX_ACTIVE_TTS} active)`);
+      this.sendText({ type: 'tts.error', id: obj.id, code: 'tts_proto', message: 'Too many concurrent TTS requests' });
+      return;
     }
     const utter = new TtsUtterance({
       id: obj.id,

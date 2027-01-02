@@ -18,6 +18,7 @@ function cleanPythonEnv(extra) {
   delete env.GEMINI_API_KEY;
   delete env.GOOGLE_API_KEY;
   delete env.CARTESIA_API_KEY;
+  delete env.OPENAI_API_KEY;
   return env;
 }
 

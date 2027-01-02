@@ -140,7 +140,10 @@ function probePythonAsync(execFileFn, py, probeCode) {
       delete probeEnv.GOOGLE_API_KEY;
       delete probeEnv.CARTESIA_API_KEY;
       delete probeEnv.OPENAI_API_KEY;
+      delete probeEnv.PYTHONPATH;
+      delete probeEnv.PYTHONHOME;
       execFileFn(py, ['-c', probeCode], {
+        cwd: os.tmpdir(),
         encoding: 'utf8',
         timeout: 8000,
         windowsHide: true,
@@ -189,6 +192,8 @@ function detectLocalSttStatus(state, refresh, deps) {
   var candidates = (deps && deps.candidates) || candidatePythonExecutables();
   var execFileFn = (deps && deps.execFile) || cp.execFile;
   var probeCode = [
+    'import sys',
+    'sys.path[:] = [p for p in sys.path if p not in ("", ".")]',
     'import importlib.util, json',
     'fw = importlib.util.find_spec("faster_whisper") is not None',
     'et = importlib.util.find_spec("edge_tts") is not None',
