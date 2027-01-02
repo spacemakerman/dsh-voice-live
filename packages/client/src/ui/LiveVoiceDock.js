@@ -260,8 +260,8 @@ function createLiveVoiceDock(React, el, icons, rt) {
             className: 'dvl-dock-dots-canvas',
             'aria-hidden': 'true',
           }) : null,
-          el('div', { className: 'dvl-aurora', 'aria-hidden': 'true' }),
-          el('div', { className: 'dvl-aurora-2', 'aria-hidden': 'true' })
+          (s.glowStyle === 'aurora' || s.glowStyle === 'hybrid') ? el('div', { className: 'dvl-aurora', 'aria-hidden': 'true' }) : null,
+          (s.glowStyle === 'aurora' || s.glowStyle === 'hybrid') ? el('div', { className: 'dvl-aurora-2', 'aria-hidden': 'true' }) : null
         ),
         el('div', { className: 'dvl-dock-head' },
           el('span', { className: 'dvl-onboard-anchor' },

@@ -122,9 +122,12 @@ SpeakQueue.prototype.push = function (text, priority, meta) {
   }
   if (this.count() >= TIMING.QUEUE_ABS_CAP) return false;
 
-  var deferred = source === 'task' && (this.isDialogActive() || this.pending.some(function (e) {
-    return e && (e.source === 'chat' || e.source === 'ack');
-  }));
+  var deferred = source === 'task' && (
+    this.isUserSpeaking() ||
+    (this.active && this.active.source === 'chat') ||
+    !!(st.voiceChat && st.voiceChat.pending) ||
+    this.pending.some(function (e) { return e && e.source === 'chat'; })
+  );
 
   // Never interrupt an active conversational reply (chat/ack) with a task or system announcement.
   var activeIsDialog = this.active && (this.active.source === 'chat' || this.active.source === 'ack');
@@ -206,7 +209,7 @@ SpeakQueue.prototype.pump = function () {
         nextIdx = i;
         break;
       }
-      if (cand.source === 'task' && (userSpeaking || inTaskGap)) cand.deferred = true;
+      if (cand.source === 'task' && (userSpeaking || inTaskGap || (this.active && this.active.source === 'chat'))) cand.deferred = true;
     }
     if (nextIdx < 0) {
       if (!chatThinking && !userSpeaking && inTaskGap) {
@@ -230,9 +233,9 @@ SpeakQueue.prototype.pump = function () {
 
 SpeakQueue.prototype.finish = function (id) {
   if (this.active && this.active.id === id) {
-    var wasDialog = this.active.source === 'chat' || this.active.source === 'ack';
+    var wasChat = this.active.source === 'chat';
     this.active = null;
-    if (wasDialog && this.taskGapMs > 0) {
+    if (wasChat && this.taskGapMs > 0) {
       this.taskCooldownUntil = Date.now() + this.taskGapMs;
     }
     var paused = !!(this.state.pendingTurns && typeof this.state.pendingTurns.hasActivePause === 'function' && this.state.pendingTurns.hasActivePause());

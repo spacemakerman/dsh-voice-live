@@ -148,4 +148,8 @@ test('goodbye and non-speech classifiers distinguish farewell, sneeze, noise, an
   assert.equal(textUtils.classifyNonSpeech('Привет'), null);
   assert.equal(textUtils.blessYouText('ru'), 'Будьте здоровы!');
   assert.equal(textUtils.blessYouText('en'), 'Bless you!');
+  assert.equal(textUtils.isSessionContextQuestion('Пожалуйста, выполни задачу, как в прошлый раз на 60 секунд.'), true);
+  assert.equal(textUtils.isSessionContextQuestion('Выполни аналогичную задачу'), true);
+  assert.equal(textUtils.isSessionContextQuestion('Повтори такую же задачу'), true);
+  assert.equal(textUtils.isSessionContextQuestion('Расскажи анекдот'), false);
 });

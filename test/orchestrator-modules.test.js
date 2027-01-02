@@ -229,6 +229,10 @@ test('VoiceChat loads bound session history on resume-and-confirm questions', as
   await vc.respond('На чём мы остановились?');
   assert.match(state.llmCalls[0].system, /Предыдущая переписка и задачи в текущем чате/);
   assert.match(state.llmCalls[0].system, /Проверь тесты/);
+
+  await vc.respond('Выполни такую же задачу, как в прошлый раз');
+  assert.match(state.llmCalls[1].system, /НЕ переспрашивай/);
+  assert.match(state.llmCalls[1].system, /Проверь тесты/);
 });
 
 test('ThreadManager prefers titled live thread and claims DSH v4 user/message shape', () => {
@@ -705,6 +709,36 @@ test('SpeakQueue defers task summaries while user is speaking and adds a breathi
   t.mock.timers.tick(1);
   assert.equal(sent.length, 2, 'deferred task plays after breathing gap');
   assert.match(sent[1].text, /Кстати, задача уже выполнена/);
+  q.cancelAll();
+});
+
+test('SpeakQueue plays task reply right after delegation ack without misleading taskLeadIn', () => {
+  const sent = [];
+  const state = {
+    voice: { enabled: true, language: 'ru' },
+    muted: false,
+    conn: { closed: false },
+    helper: { ready: true },
+    listening: true,
+    liveMode: true,
+    lastPartial: '',
+    voiceChat: { pending: null },
+    fsm: new Fsm(silentLogger),
+    captions: new Captions(),
+    tunnel: { sendJson: (obj) => sent.push(obj) },
+  };
+  state.fsm.transition('ready', 'open');
+  state.fsm.transition('listening', 'start');
+  const q = new SpeakQueue(state, { taskGapMs: 80 });
+
+  assert.equal(q.push('Хорошо, сейчас запущу задачу.', 0, { source: 'ack' }), true);
+  assert.equal(q.push('Сигналы проверены.', 1, { source: 'task', taskId: 't2' }), true);
+  assert.equal(sent.length, 1);
+
+  q.finish(sent[0].id);
+  assert.equal(sent.length, 2, 'task reply plays immediately after ack finishes');
+  assert.doesNotMatch(sent[1].text, /Кстати, задача уже выполнена/);
+  assert.equal(sent[1].text, 'Сигналы проверены.');
   q.cancelAll();
 });
 
