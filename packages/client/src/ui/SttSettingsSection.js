@@ -1,6 +1,6 @@
 'use strict';
 
-var { DEFAULT_GEMINI_STT_MODEL, isTinyAsrModel, normalizeVadSensitivity, normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
+var { DEFAULT_GEMINI_STT_MODEL, OPENAI_STT_MODELS, isTinyAsrModel, isOpenAiSttModel, normalizeVadSensitivity, normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
 var { rpc } = require('../transport/rpc.js');
 
 function renderSttSettingsSection(el, rt, s) {
@@ -13,6 +13,8 @@ function renderSttSettingsSection(el, rt, s) {
   var tinyAsrReady = !!(tinyAsrEnRuUk && tinyAsrEnRuUk.installed);
   var statusKnown = !!sttInfo;
   var selectedIsTinyAsr = isTinyAsrModel(currentStt);
+  var selectedIsOpenAi = isOpenAiSttModel(currentStt);
+  var openaiKeyReady = !!(s.providers && s.providers.openai);
 
   function modelStatus(name) {
     return (sttInfo && sttInfo.models && sttInfo.models[name]) || null;
@@ -43,12 +45,19 @@ function renderSttSettingsSection(el, rt, s) {
     var taName = String(activeBackend.model || 'tinyasr:en-ru-uk').replace(/^tinyasr:/i, '');
     var taLang = activeBackend.language ? ' · ' + String(activeBackend.language).toUpperCase() : '';
     backendLabel = 'Активно: tinyasr (' + taName + taLang + ') · встроенный Silero VAD';
+  } else if (activeBackend && activeBackend.active === 'openai') {
+    var oaName = String(activeBackend.model || 'openai:gpt-live-transcribe').replace(/^openai:/i, '');
+    backendLabel = 'Активно: OpenAI Realtime (' + oaName + ')';
   } else if (activeBackend && activeBackend.active === 'gemini') {
     backendLabel = 'Активно: Gemini Live';
   } else if (currentStt === 'auto') {
     if (statusKnown && !fwReady) backendLabel = 'Авто: сейчас только Gemini (локальный резерв не установлен)';
     else if (statusKnown && largeMs && !largeMs.installed) backendLabel = 'Авто: скачайте Large v3 для локального резерва';
     else backendLabel = 'Режим авто: при сбое Gemini переключится на Faster-Whisper Large v3';
+  } else if (selectedIsOpenAi) {
+    backendLabel = openaiKeyReady
+      ? 'OpenAI Realtime WS (отдельно, без автопереключения)'
+      : 'Добавьте OPENAI_API_KEY в ~/.dsh/.credentials.yaml';
   } else if (selectedIsTinyAsr) {
     var taSel = currentStt.slice('tinyasr:'.length);
     var taSelMs = tinyAsrInfo && tinyAsrInfo.models && tinyAsrInfo.models[taSel];
@@ -95,7 +104,10 @@ function renderSttSettingsSection(el, rt, s) {
         el('option', { value: 'faster-whisper:small', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Small (локально, быстрая)', 'small')),
         el('option', { value: 'faster-whisper:base', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Base (локально, лёгкая)', 'base')),
         el('option', { value: 'faster-whisper:tiny', disabled: statusKnown && !fwReady }, whisperOptionLabel('Faster-Whisper Tiny (локально, ультрабыстрая)', 'tiny')),
-        el('option', { value: 'tinyasr:en-ru-uk', disabled: statusKnown && !tinyAsrReady }, tinyAsrOptionLabel('tinyasr EN/RU/UK (локально, WASM, ~34 МБ)', 'en-ru-uk'))
+        el('option', { value: 'tinyasr:en-ru-uk', disabled: statusKnown && !tinyAsrReady }, tinyAsrOptionLabel('tinyasr EN/RU/UK (локально, WASM, ~34 МБ)', 'en-ru-uk')),
+        OPENAI_STT_MODELS.map(function (m) {
+          return el('option', { key: m.id, value: m.id, disabled: !openaiKeyReady }, openaiKeyReady ? m.label : (m.label + ' · нужен OPENAI_API_KEY'));
+        })
       ),
       el('button', {
         type: 'button',

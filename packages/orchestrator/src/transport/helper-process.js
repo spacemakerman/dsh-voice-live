@@ -4,7 +4,7 @@ var fs = require('node:fs');
 var path = require('node:path');
 var { TIMING, VOICE_DEFAULTS, ENV_KEYS } = require('../../../shared/defaults.js');
 var { normalizeUtterancePauseMs } = require('../../../shared/catalog.js');
-var { CONN_NAME, REF_KEY_PRIMARY, REF_KEY_CARTESIA } = require('../../../shared/protocol.js');
+var { CONN_NAME, REF_KEY_PRIMARY, REF_KEY_CARTESIA, REF_KEY_OPENAI } = require('../../../shared/protocol.js');
 var {
   isNonEmptyString,
   isTransientSttReset,
@@ -18,7 +18,7 @@ var {
   blessYouText,
 } = require('../../../shared/text-utils.js');
 var { readVoice } = require('../config/settings.js');
-var { readCartesiaApiKey, resolveGeminiKey } = require('../config/credentials.js');
+var { readCartesiaApiKey, readOpenAiApiKey, resolveGeminiKey } = require('../config/credentials.js');
 var { StreamScanner, relayBytes, sendBrowserEvent } = require('../tunnel/framing.js');
 var { voiceCallsDir, recordCallEntry, finalizeCallSession } = require('../calls/call-store.js');
 
@@ -506,7 +506,7 @@ function peekWsFrame(state, ctx, payload, logger) {
   }
   if (type === 'stt.backend') {
     state.sttBackend = {
-      active: (obj.backend === 'whisper' || obj.backend === 'tinyasr') ? obj.backend : 'gemini',
+      active: (obj.backend === 'whisper' || obj.backend === 'tinyasr' || obj.backend === 'openai') ? obj.backend : 'gemini',
       model: typeof obj.model === 'string' ? obj.model : '',
       fallback: obj.fallback === true,
       language: typeof obj.language === 'string' ? obj.language : '',
@@ -550,7 +550,7 @@ function peekWsFrame(state, ctx, payload, logger) {
   if (type === 'tts.start') { state.fsm.transition('speaking', 'tts-start'); return; }
   if (type === 'tts.backend') {
     state.ttsBackend = {
-      active: (obj.backend === 'cartesia' || obj.backend === 'edge' || obj.backend === 'silero') ? obj.backend : 'gemini',
+      active: (obj.backend === 'cartesia' || obj.backend === 'edge' || obj.backend === 'silero' || obj.backend === 'openai') ? obj.backend : 'gemini',
       model: typeof obj.model === 'string' ? obj.model : '',
       fallback: obj.fallback === true,
     };
@@ -648,6 +648,8 @@ function startHelper(state, ctx, pkgDir, logger) {
     if (keyValue) helperEnv[REF_KEY_PRIMARY] = keyValue;
     var cartesiaKey = readCartesiaApiKey(state.svc.credentials);
     if (cartesiaKey) helperEnv[REF_KEY_CARTESIA] = cartesiaKey;
+    var openaiKey = readOpenAiApiKey(state.svc.credentials);
+    if (openaiKey) helperEnv[REF_KEY_OPENAI] = openaiKey;
     if (isNonEmptyString(state.voice.voiceName) && state.voice.voiceName !== VOICE_DEFAULTS.voiceName) {
       helperEnv[ENV_KEYS.VOICE_NAME] = state.voice.voiceName;
     }

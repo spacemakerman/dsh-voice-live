@@ -3,7 +3,7 @@
 var fs = require('node:fs');
 var os = require('node:os');
 var path = require('node:path');
-var { REF_KEY_PRIMARY, REF_KEY_FALLBACK, REF_KEY_CARTESIA } = require('../../../shared/protocol.js');
+var { REF_KEY_PRIMARY, REF_KEY_FALLBACK, REF_KEY_CARTESIA, REF_KEY_OPENAI } = require('../../../shared/protocol.js');
 var { isNonEmptyString } = require('../../../shared/text-utils.js');
 
 function credentialsYamlPath() {
@@ -43,6 +43,15 @@ function readCartesiaApiKey(credSvc) {
   return readKeyFromYaml(readCredentialsYamlText(), REF_KEY_CARTESIA);
 }
 
+function readOpenAiApiKey(credSvc) {
+  var envKey = readEnvKey(REF_KEY_OPENAI);
+  if (envKey) return envKey;
+  if (credSvc && typeof credSvc.resolve === 'function') {
+    // Async resolve is handled separately where awaited; synchronous callers fall back to YAML.
+  }
+  return readKeyFromYaml(readCredentialsYamlText(), REF_KEY_OPENAI);
+}
+
 function resolveGeminiKey(credSvc, logger) {
   if (!credSvc || typeof credSvc.resolve !== 'function') {
     return Promise.resolve(undefined);
@@ -73,6 +82,7 @@ function detectProviders() {
   return {
     gemini: hasAny([REF_KEY_PRIMARY, REF_KEY_FALLBACK]),
     cartesia: hasAny([REF_KEY_CARTESIA]),
+    openai: hasAny([REF_KEY_OPENAI]),
     edge: true,
   };
 }
@@ -82,6 +92,7 @@ module.exports = {
   readCredentialsYamlText: readCredentialsYamlText,
   readKeyFromYaml: readKeyFromYaml,
   readCartesiaApiKey: readCartesiaApiKey,
+  readOpenAiApiKey: readOpenAiApiKey,
   resolveGeminiKey: resolveGeminiKey,
   detectProviders: detectProviders,
 };

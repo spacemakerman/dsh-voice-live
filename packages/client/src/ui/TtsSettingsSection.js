@@ -5,14 +5,17 @@ var {
   CARTESIA_TTS_MODELS,
   EDGE_TTS_MODELS,
   SILERO_TTS_MODELS,
+  OPENAI_TTS_MODELS,
   GEMINI_VOICES,
   CARTESIA_FALLBACK_VOICES,
   EDGE_VOICES,
   SILERO_VOICES,
+  OPENAI_VOICES,
   normalizeTtsModel,
   isCartesiaModel,
   isEdgeModel,
   isSileroModel,
+  isOpenAiTtsModel,
 } = require('../../../shared/catalog.js');
 var { rpc } = require('../transport/rpc.js');
 var { languageLabel, collectAvailableLanguages } = require('../utils/format.js');
@@ -113,12 +116,13 @@ function buildCartesiaOptions(ttsVoices) {
 function renderTtsSettingsSection(el, rt, s) {
   var currentModel = normalizeTtsModel((s.models && s.models.tts) || GEMINI_TTS_MODELS[0].id);
   var isCartesia = isCartesiaModel(currentModel);
+  var isOpenAi = isOpenAiTtsModel(currentModel);
   var isEdge = isEdgeModel(currentModel);
   var isSilero = isSileroModel(currentModel);
   var cartesiaCatalogVoices = getCachedCartesiaOptions(s.ttsVoices);
   var voiceCatalogReady = cartesiaCatalogVoices.length > 0;
   var cartesiaVoices = voiceCatalogReady ? cartesiaCatalogVoices : CARTESIA_FALLBACK_VOICES;
-  var allVoices = isCartesia ? cartesiaVoices : (isSilero ? SILERO_VOICES : (isEdge ? EDGE_VOICES : GEMINI_VOICES));
+  var allVoices = isCartesia ? cartesiaVoices : (isOpenAi ? OPENAI_VOICES : (isSilero ? SILERO_VOICES : (isEdge ? EDGE_VOICES : GEMINI_VOICES)));
   var genderFilter = s.ttsGenderFilter || 'all';
   var languageFilter = (s.models && s.models.language) || 'ru';
   var filteredVoices = getCachedFilteredVoices(allVoices, genderFilter, languageFilter, isCartesia || isEdge, isCartesia ? voiceCatalogReady : true);
@@ -127,8 +131,9 @@ function renderTtsSettingsSection(el, rt, s) {
   var hasCurrent = filteredVoices.some(function (v) { return v.value === currentVoice; });
   var effectiveVoice = hasCurrent ? currentVoice : (filteredVoices[0] ? filteredVoices[0].value : '');
   var ttsBackendLabel = (s.ttsBackend && s.ttsBackend.active)
-    ? (s.ttsBackend.active === 'silero' ? 'Silero (локально)' : (s.ttsBackend.active === 'edge' ? 'Edge TTS' : (s.ttsBackend.active === 'cartesia' ? 'Cartesia' : 'Gemini')))
+    ? (s.ttsBackend.active === 'openai' ? 'OpenAI Realtime' : (s.ttsBackend.active === 'silero' ? 'Silero (локально)' : (s.ttsBackend.active === 'edge' ? 'Edge TTS' : (s.ttsBackend.active === 'cartesia' ? 'Cartesia' : 'Gemini'))))
     : '';
+  var openaiKeyReady = !!(s.providers && s.providers.openai);
   var edgeInstalled = !(s.sttStatus && s.sttStatus.edgeTtsInstalled === false);
   var sileroInstalled = !(s.sttStatus && s.sttStatus.sileroInstalled === false);
   var sileroInstallCmd = (s.sttStatus && s.sttStatus.sileroInstallCommand) || 'pip install --index-url https://download.pytorch.org/whl/cpu torch omegaconf';
@@ -143,9 +148,10 @@ function renderTtsSettingsSection(el, rt, s) {
           var val = e.target && e.target.value;
           if (!val) return;
           var nextIsCartesia = isCartesiaModel(val);
+          var nextIsOpenAi = isOpenAiTtsModel(val);
           var nextIsEdge = isEdgeModel(val);
           var nextIsSilero = isSileroModel(val);
-          var nextPool = nextIsCartesia ? cartesiaVoices : (nextIsSilero ? SILERO_VOICES : (nextIsEdge ? EDGE_VOICES : GEMINI_VOICES));
+          var nextPool = nextIsCartesia ? cartesiaVoices : (nextIsOpenAi ? OPENAI_VOICES : (nextIsSilero ? SILERO_VOICES : (nextIsEdge ? EDGE_VOICES : GEMINI_VOICES)));
           var stNow = rt.store.get();
           var g = stNow.ttsGenderFilter || 'all';
           var langNow = (stNow.models && stNow.models.language) || 'ru';
@@ -169,6 +175,10 @@ function renderTtsSettingsSection(el, rt, s) {
             ? CARTESIA_TTS_MODELS.map(function (m) { return el('option', { key: m.id, value: m.id }, m.label); })
             : []
         ).concat(
+          OPENAI_TTS_MODELS.map(function (m) {
+            return el('option', { key: m.id, value: m.id, disabled: !openaiKeyReady }, openaiKeyReady ? m.label : (m.label + ' — нужен OPENAI_API_KEY'));
+          })
+        ).concat(
           SILERO_TTS_MODELS.map(function (m) {
             return el('option', { key: m.id, value: m.id }, sileroInstalled ? m.label : (m.label + ' — нужен torch'));
           })
@@ -180,7 +190,10 @@ function renderTtsSettingsSection(el, rt, s) {
       )
     ),
     ttsBackendLabel ? el('div', { className: 'dvl-model-meta' },
-      'Активен: ' + ttsBackendLabel + (s.ttsBackend.fallback ? ' (резерв)' : '') + ' · цепочка: ' + (isCartesia ? 'Cartesia → Gemini → Edge TTS → Silero' : (isSilero ? 'Silero (локально)' : (isEdge ? 'Edge TTS → Silero' : 'Gemini → Edge TTS → Silero')))
+      'Активен: ' + ttsBackendLabel + (s.ttsBackend.fallback ? ' (резерв)' : '') + ' · цепочка: ' + (isOpenAi ? 'OpenAI (отдельно, без резерва)' : (isCartesia ? 'Cartesia → Gemini → Edge TTS → Silero' : (isSilero ? 'Silero (локально)' : (isEdge ? 'Edge TTS → Silero' : 'Gemini → Edge TTS → Silero'))))
+    ) : null,
+    (isOpenAi && !openaiKeyReady) ? el('div', { className: 'dvl-model-meta' },
+      'Для OpenAI добавьте OPENAI_API_KEY в ~/.dsh/.credentials.yaml'
     ) : null,
     (isSilero && !sileroInstalled) ? el('div', { className: 'dvl-model-meta' },
       'Для Silero TTS: ' + sileroInstallCmd

@@ -69,6 +69,7 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Aoede', () =
   assert.deepEqual(defaultEnv({}), {
     apiKey: '',
     cartesiaApiKey: '',
+    openaiApiKey: '',
     voiceName: 'Aoede',
     ttsModel: undefined,
     sttModel: undefined,
@@ -83,6 +84,7 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Aoede', () =
   assert.deepEqual(defaultEnv({
     GEMINI_API_KEY: 'k',
     CARTESIA_API_KEY: 'cartesia-k',
+    OPENAI_API_KEY: 'openai-k',
     GEMINI_VOICE_NAME: 'Zephyr',
     GEMINI_TTS_MODEL: 'tts-x',
     GEMINI_STT_MODEL: 'stt-x',
@@ -94,6 +96,7 @@ test('defaultEnv reads GEMINI_* variables and defaults the voice to Aoede', () =
   }), {
     apiKey: 'k',
     cartesiaApiKey: 'cartesia-k',
+    openaiApiKey: 'openai-k',
     voiceName: 'Zephyr',
     ttsModel: 'tts-x',
     sttModel: 'stt-x',

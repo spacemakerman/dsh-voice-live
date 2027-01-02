@@ -50,6 +50,7 @@ function defaultEnv(env) {
   return {
     apiKey: env.GEMINI_API_KEY || env.GOOGLE_API_KEY || '',
     cartesiaApiKey: env.CARTESIA_API_KEY || '',
+    openaiApiKey: env.OPENAI_API_KEY || '',
     voiceName: env[ENV_KEYS.VOICE_NAME] || env[ENV_KEYS.LEGACY_VOICE_NAME] || DEFAULT_GEMINI_VOICE,
     ttsModel: env[ENV_KEYS.TTS_MODEL] || env[ENV_KEYS.LEGACY_TTS_MODEL] || undefined,
     sttModel: env[ENV_KEYS.STT_MODEL] || env[ENV_KEYS.LEGACY_STT_MODEL] || undefined,

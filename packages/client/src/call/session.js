@@ -808,7 +808,7 @@ function createCallSession(rt) {
       case 'stt.backend':
         rt.store.set({
           sttBackend: {
-            active: (msg.backend === 'whisper' || msg.backend === 'tinyasr') ? msg.backend : 'gemini',
+            active: (msg.backend === 'whisper' || msg.backend === 'tinyasr' || msg.backend === 'openai') ? msg.backend : 'gemini',
             model: typeof msg.model === 'string' ? msg.model : '',
             fallback: msg.fallback === true,
             language: typeof msg.language === 'string' ? msg.language : '',
@@ -912,7 +912,7 @@ function createCallSession(rt) {
       case 'tts.backend':
         rt.store.set({
           ttsBackend: {
-            active: (msg.backend === 'cartesia' || msg.backend === 'edge' || msg.backend === 'silero') ? msg.backend : 'gemini',
+            active: (msg.backend === 'cartesia' || msg.backend === 'edge' || msg.backend === 'silero' || msg.backend === 'openai') ? msg.backend : 'gemini',
             model: typeof msg.model === 'string' ? msg.model : '',
             fallback: msg.fallback === true,
           },

@@ -57,12 +57,13 @@ function isTransientSttResetMessage(code, rawMessage) {
 
 function inferVoiceErrorProvider(code, provider, lower) {
   var p = String(provider || '').trim().toLowerCase();
-  if (p === 'edge' || p === 'silero' || p === 'cartesia' || p === 'gemini') return p;
+  if (p === 'edge' || p === 'silero' || p === 'cartesia' || p === 'openai' || p === 'gemini') return p;
   if (String(code || '').toLowerCase().indexOf('stt') === 0) return 'stt';
   if (/silero|missing_silero|silero_load_failed/.test(lower)) return 'silero';
   if (/edge[-_ ]?tts|connectionclosedbeforeaudio|no audio chunks|wsserverhandshakeerror/.test(lower)) {
     return 'edge';
   }
+  if (/openai/.test(lower)) return 'openai';
   if (/cartesia/.test(lower)) return 'cartesia';
   return 'gemini';
 }
@@ -93,6 +94,9 @@ function formatVoiceError(code, rawMessage, provider) {
   }
 
   if (/429|resource_exhausted|quota|rate.?limit|too many requests|per.?day|per.?minute|exceeded.*limit/.test(lower)) {
+    if (resolvedProvider === 'openai') {
+      return 'Достигнут лимит запросов или квоты OpenAI. Подождите немного или смените модель в настройках.';
+    }
     if (resolvedProvider === 'cartesia') {
       return 'Достигнут лимит запросов или квоты Cartesia. Подождите немного или смените TTS-модель в настройках.';
     }
@@ -102,7 +106,10 @@ function formatVoiceError(code, rawMessage, provider) {
     return 'Закончились токены или квота аккаунта модели. Проверьте баланс/тариф API или выберите другую модель.';
   }
   if (/tts_auth|stt_auth|api[ _-]?key|unauthenticated|permission_denied|401|403/.test(lower)) {
-    return 'Ошибка доступа к API (проверьте GEMINI_API_KEY / GOOGLE_API_KEY / CARTESIA_API_KEY).';
+    if (resolvedProvider === 'openai') {
+      return 'Ошибка доступа к OpenAI API (проверьте OPENAI_API_KEY).';
+    }
+    return 'Ошибка доступа к API (проверьте GEMINI_API_KEY / GOOGLE_API_KEY / CARTESIA_API_KEY / OPENAI_API_KEY).';
   }
   if (isTransientSttReset(lower)) return STT_RECONNECT_NOTICE;
   return msg || 'Неизвестная ошибка голосового модуля';

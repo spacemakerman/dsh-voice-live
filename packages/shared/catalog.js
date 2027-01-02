@@ -8,6 +8,9 @@ var DEFAULT_EDGE_TTS_MODEL = 'edge:default';
 var DEFAULT_EDGE_VOICE = 'ru-RU-SvetlanaNeural';
 var DEFAULT_SILERO_TTS_MODEL = 'silero:v4_ru';
 var DEFAULT_SILERO_VOICE = 'xenia';
+var DEFAULT_OPENAI_TTS_MODEL = 'gpt-realtime-2.1-mini';
+var DEFAULT_OPENAI_STT_MODEL = 'gpt-live-transcribe';
+var DEFAULT_OPENAI_VOICE = 'marin';
 var DEFAULT_WHISPER_MODEL = 'large-v3';
 var DEFAULT_TINYASR_MODEL = 'en-ru-uk';
 var DEFAULT_VAD_SENSITIVITY = 0.85;
@@ -36,6 +39,27 @@ var EDGE_TTS_MODELS = Object.freeze([
 
 var SILERO_TTS_MODELS = Object.freeze([
   Object.freeze({ id: 'silero:v4_ru', label: 'Silero v4 RU (локально, офлайн)' }),
+]);
+
+var OPENAI_TTS_MODELS = Object.freeze([
+  Object.freeze({ id: 'openai:gpt-realtime-2.1-mini', label: 'OpenAI Realtime 2.1 Mini (облако, отдельно)' }),
+]);
+
+var OPENAI_STT_MODELS = Object.freeze([
+  Object.freeze({ id: 'openai:gpt-live-transcribe', label: 'OpenAI Live Transcribe (облако, Realtime WS)' }),
+]);
+
+var OPENAI_VOICES = Object.freeze([
+  Object.freeze({ value: 'marin', label: 'Marin (женский, рекомендован)', gender: 'female' }),
+  Object.freeze({ value: 'coral', label: 'Coral (женский)', gender: 'female' }),
+  Object.freeze({ value: 'sage', label: 'Sage (женский)', gender: 'female' }),
+  Object.freeze({ value: 'shimmer', label: 'Shimmer (женский)', gender: 'female' }),
+  Object.freeze({ value: 'alloy', label: 'Alloy (нейтральный)', gender: 'female' }),
+  Object.freeze({ value: 'cedar', label: 'Cedar (мужской, рекомендован)', gender: 'male' }),
+  Object.freeze({ value: 'ash', label: 'Ash (мужской)', gender: 'male' }),
+  Object.freeze({ value: 'ballad', label: 'Ballad (мужской)', gender: 'male' }),
+  Object.freeze({ value: 'echo', label: 'Echo (мужской)', gender: 'male' }),
+  Object.freeze({ value: 'verse', label: 'Verse (мужской)', gender: 'male' }),
 ]);
 
 var SILERO_VOICES = Object.freeze([
@@ -111,8 +135,35 @@ function isSileroModel(modelId) {
   return typeof modelId === 'string' && modelId.indexOf('silero:') === 0;
 }
 
+function isOpenAiTtsModel(modelId) {
+  return typeof modelId === 'string' && modelId.indexOf('openai:') === 0;
+}
+
+function parseOpenAiTtsModel(modelId, fallback) {
+  var fb = fallback || DEFAULT_OPENAI_TTS_MODEL;
+  var s = String(modelId || '').trim();
+  if (s.toLowerCase().indexOf('openai:') === 0) {
+    return s.slice('openai:'.length).trim() || fb;
+  }
+  return s || fb;
+}
+
+function isOpenAiSttModel(modelId) {
+  return typeof modelId === 'string' && modelId.trim().toLowerCase().indexOf('openai:') === 0;
+}
+
+function parseOpenAiSttModel(modelId, fallback) {
+  var fb = fallback || DEFAULT_OPENAI_STT_MODEL;
+  var s = String(modelId || '').trim();
+  if (s.toLowerCase().indexOf('openai:') === 0) {
+    return s.slice('openai:'.length).trim() || fb;
+  }
+  return s || fb;
+}
+
 function ttsProviderOf(modelId) {
   if (isCartesiaModel(modelId)) return 'cartesia';
+  if (isOpenAiTtsModel(modelId)) return 'openai';
   if (isSileroModel(modelId)) return 'silero';
   if (isEdgeModel(modelId)) return 'edge';
   return 'gemini';
@@ -122,6 +173,9 @@ function pickFallbackVoice(provider, language, genderFilter) {
   var lang = String(language || 'ru').trim().toLowerCase();
   if (lang.indexOf('-') > 0) lang = lang.split('-')[0];
   var g = (genderFilter === 'female' || genderFilter === 'male') ? genderFilter : '';
+  if (provider === 'openai') {
+    return g === 'male' ? 'cedar' : DEFAULT_OPENAI_VOICE;
+  }
   if (provider === 'gemini') {
     if (g === 'male') return 'Puck';
     return DEFAULT_GEMINI_VOICE;
@@ -163,6 +217,10 @@ function normalizeTtsModel(modelId) {
   }
   if (trimmed.indexOf('silero:') === 0) {
     return trimmed || DEFAULT_SILERO_TTS_MODEL;
+  }
+  if (trimmed.indexOf('openai:') === 0) {
+    var innerOa = trimmed.slice('openai:'.length).trim();
+    return 'openai:' + (innerOa || DEFAULT_OPENAI_TTS_MODEL);
   }
   return trimmed;
 }
@@ -274,6 +332,9 @@ module.exports = {
   DEFAULT_EDGE_VOICE: DEFAULT_EDGE_VOICE,
   DEFAULT_SILERO_TTS_MODEL: DEFAULT_SILERO_TTS_MODEL,
   DEFAULT_SILERO_VOICE: DEFAULT_SILERO_VOICE,
+  DEFAULT_OPENAI_TTS_MODEL: DEFAULT_OPENAI_TTS_MODEL,
+  DEFAULT_OPENAI_STT_MODEL: DEFAULT_OPENAI_STT_MODEL,
+  DEFAULT_OPENAI_VOICE: DEFAULT_OPENAI_VOICE,
   DEFAULT_WHISPER_MODEL: DEFAULT_WHISPER_MODEL,
   DEFAULT_TINYASR_MODEL: DEFAULT_TINYASR_MODEL,
   DEFAULT_VAD_SENSITIVITY: DEFAULT_VAD_SENSITIVITY,
@@ -286,6 +347,9 @@ module.exports = {
   EDGE_TTS_MODELS: EDGE_TTS_MODELS,
   EDGE_VOICES: EDGE_VOICES,
   SILERO_TTS_MODELS: SILERO_TTS_MODELS,
+  OPENAI_TTS_MODELS: OPENAI_TTS_MODELS,
+  OPENAI_STT_MODELS: OPENAI_STT_MODELS,
+  OPENAI_VOICES: OPENAI_VOICES,
   SILERO_VOICES: SILERO_VOICES,
   RETIRED_CARTESIA_MODELS: RETIRED_CARTESIA_MODELS,
   GEMINI_VOICES: GEMINI_VOICES,
@@ -299,6 +363,10 @@ module.exports = {
   isCartesiaModel: isCartesiaModel,
   isEdgeModel: isEdgeModel,
   isSileroModel: isSileroModel,
+  isOpenAiTtsModel: isOpenAiTtsModel,
+  parseOpenAiTtsModel: parseOpenAiTtsModel,
+  isOpenAiSttModel: isOpenAiSttModel,
+  parseOpenAiSttModel: parseOpenAiSttModel,
   ttsProviderOf: ttsProviderOf,
   pickFallbackVoice: pickFallbackVoice,
   normalizeCartesiaModelId: normalizeCartesiaModelId,
