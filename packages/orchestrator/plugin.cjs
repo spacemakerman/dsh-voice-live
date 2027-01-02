@@ -141,14 +141,16 @@ function formatCallMarkdown(record) {
 function writeCallMarkdown(record, logger) {
   try {
     var dir = voiceCallsDir();
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(dir, 0o700); } catch (_) { /* ignore on filesystems without POSIX modes */ }
     if (!record.filePath) {
       var shortId = String(record.id).slice(-5);
       record.fileName = 'call-' + formatCallStamp(record.endedAt) + '-' + shortId + '.md';
       record.filePath = path.join(dir, record.fileName);
     }
     var tmp = record.filePath + '.tmp';
-    fs.writeFileSync(tmp, formatCallMarkdown(record), 'utf8');
+    fs.writeFileSync(tmp, formatCallMarkdown(record), { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch (_) { /* ignore on filesystems without POSIX modes */ }
     fs.renameSync(tmp, record.filePath);
     return record.filePath;
   } catch (err) {
@@ -4982,26 +4984,53 @@ function findTinyAsrStatus(dirOverride) {
   };
 }
 
+function resolveExecutableOnPath(name) {
+  if (typeof process === 'undefined' || !process.env) return '';
+  var pathEnv = process.env.PATH || process.env.Path || '';
+  if (!pathEnv) return '';
+  var exts = process.platform === 'win32' ? ['.exe'] : [''];
+  var dirs = pathEnv.split(path.delimiter);
+  for (var i = 0; i < dirs.length; i++) {
+    var dir = String(dirs[i] || '').trim().replace(/^"(.*)"$/, '$1');
+    // Skip empty, dot, and relative PATH entries to avoid CWE-427 hijacking.
+    if (!dir || dir === '.' || !path.isAbsolute(dir)) continue;
+    for (var j = 0; j < exts.length; j++) {
+      var full = path.join(dir, name + exts[j]);
+      try {
+        if (fs.statSync(full).isFile()) return full;
+      } catch (_) { /* ignore */ }
+    }
+  }
+  return '';
+}
+
 function candidatePythonExecutables() {
   var candidates = [];
   if (typeof process !== 'undefined' && process.env && process.env[ENV_KEYS.WHISPER_PYTHON]) {
-    candidates.push(String(process.env[ENV_KEYS.WHISPER_PYTHON]));
+    var explicit = String(process.env[ENV_KEYS.WHISPER_PYTHON]).trim();
+    if (explicit && path.isAbsolute(explicit)) candidates.push(explicit);
   }
   var venvWin = path.join(os.homedir(), '.dsh', 'whisper-venv', 'Scripts', 'python.exe');
   var venvPosix = path.join(os.homedir(), '.dsh', 'whisper-venv', 'bin', 'python');
   if (fs.existsSync(venvWin)) candidates.push(venvWin);
   if (fs.existsSync(venvPosix)) candidates.push(venvPosix);
-  candidates.push('python', 'python3');
+  var names = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+  for (var i = 0; i < names.length; i++) {
+    var resolved = resolveExecutableOnPath(names[i]);
+    if (resolved && candidates.indexOf(resolved) < 0) candidates.push(resolved);
+  }
   return candidates;
 }
 
 function probePythonAsync(execFileFn, py, probeCode) {
   return new Promise(function (resolve) {
+    if (!py || typeof py !== 'string' || !path.isAbsolute(py)) { resolve(null); return; }
     try {
       var probeEnv = Object.assign({}, process.env, { KMP_DUPLICATE_LIB_OK: 'TRUE' });
       delete probeEnv.GEMINI_API_KEY;
       delete probeEnv.GOOGLE_API_KEY;
       delete probeEnv.CARTESIA_API_KEY;
+      delete probeEnv.OPENAI_API_KEY;
       execFileFn(py, ['-c', probeCode], {
         encoding: 'utf8',
         timeout: 8000,

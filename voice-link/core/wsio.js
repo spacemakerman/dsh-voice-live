@@ -279,10 +279,11 @@ const CONSUMED = Symbol('consumedNoFrame');
  * orphan continuations.
  */
 class FrameDecoder {
-  constructor({ requireMask = true } = {}) {
+  constructor({ requireMask = true, maxMessageLen = MAX_FRAME_LEN } = {}) {
     this.requireMask = requireMask;
+    this.maxMessageLen = maxMessageLen;
     this.buf = Buffer.alloc(0);
-    this.fragment = null; // { opcode, chunks: [Buffer] }
+    this.fragment = null; // { opcode, chunks: [Buffer], size: number }
   }
 
   feed(chunk) {
@@ -350,17 +351,26 @@ class FrameDecoder {
 
     if (opcode === OP.CONTINUATION) {
       if (!this.fragment) throw new WsProtocolError('continuation frame without a started message');
+      const nextSize = this.fragment.size + payload.length;
+      if (nextSize > this.maxMessageLen) {
+        this.fragment = null;
+        throw new WsProtocolError(`fragmented message too large: ${nextSize}`);
+      }
       this.fragment.chunks.push(payload);
+      this.fragment.size = nextSize;
       if (!fin) return CONSUMED;
       const f = this.fragment;
       this.fragment = null;
-      return { opcode: f.opcode, fin: true, payload: Buffer.concat(f.chunks) };
+      return { opcode: f.opcode, fin: true, payload: Buffer.concat(f.chunks, f.size) };
     }
     if (this.fragment) {
       throw new WsProtocolError('new data frame while a fragmented message is in progress');
     }
     if (!fin) {
-      this.fragment = { opcode, chunks: [payload] };
+      if (payload.length > this.maxMessageLen) {
+        throw new WsProtocolError(`fragmented message too large: ${payload.length}`);
+      }
+      this.fragment = { opcode, chunks: [payload], size: payload.length };
       return CONSUMED;
     }
     return { opcode, fin: true, payload };
