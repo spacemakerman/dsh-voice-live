@@ -1,6 +1,6 @@
 {
   "name": "dsh-voice-live-link",
-  "description": "Dependency-free Node >= 22 voice helper for dsh-voice-live: Gemini Live/Faster-Whisper STT, Gemini/Cartesia TTS, stdio NDJSON control + byte tunnel",
+  "description": "Dependency-free Node >= 22 voice helper for dsh-voice-live: Gemini Live/OpenAI Realtime/Faster-Whisper/tinyasr STT, Cartesia/Gemini/OpenAI/Edge/Silero TTS, stdio NDJSON control + byte tunnel",
   "version": "1.0.0-alpha.1",
   "private": true,
   "main": "entry.js",
