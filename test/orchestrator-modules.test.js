@@ -667,7 +667,8 @@ test('PendingTurns recovers silently inside reconnect grace timer and speaks onc
   pending.clear('test-end');
 });
 
-test('SpeakQueue defers task summaries while user is speaking and adds a breathing gap after dialog', async () => {
+test('SpeakQueue defers task summaries while user is speaking and adds a breathing gap after dialog', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const sent = [];
   const state = {
     voice: { enabled: true, language: 'ru' },
@@ -695,7 +696,9 @@ test('SpeakQueue defers task summaries while user is speaking and adds a breathi
   q.finish(sent[0].id);
   assert.equal(sent.length, 1, 'task must observe breathing gap right after chat ends');
 
-  await new Promise((r) => setTimeout(r, 120));
+  t.mock.timers.tick(79);
+  assert.equal(sent.length, 1, 'task must remain deferred until breathing gap elapses');
+  t.mock.timers.tick(1);
   assert.equal(sent.length, 2, 'deferred task plays after breathing gap');
   assert.match(sent[1].text, /Кстати, задача уже выполнена/);
   q.cancelAll();
