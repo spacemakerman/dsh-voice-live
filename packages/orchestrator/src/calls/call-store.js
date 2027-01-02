@@ -130,14 +130,16 @@ function formatCallMarkdown(record) {
 function writeCallMarkdown(record, logger) {
   try {
     var dir = voiceCallsDir();
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(dir, 0o700); } catch (_) { /* ignore on filesystems without POSIX modes */ }
     if (!record.filePath) {
       var shortId = String(record.id).slice(-5);
       record.fileName = 'call-' + formatCallStamp(record.endedAt) + '-' + shortId + '.md';
       record.filePath = path.join(dir, record.fileName);
     }
     var tmp = record.filePath + '.tmp';
-    fs.writeFileSync(tmp, formatCallMarkdown(record), 'utf8');
+    fs.writeFileSync(tmp, formatCallMarkdown(record), { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch (_) { /* ignore on filesystems without POSIX modes */ }
     fs.renameSync(tmp, record.filePath);
     return record.filePath;
   } catch (err) {

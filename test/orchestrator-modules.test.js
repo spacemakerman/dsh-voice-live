@@ -313,12 +313,16 @@ test('detectLocalSttStatus probes python asynchronously and caches result', asyn
     setImmediate(() => cb(null, '{"fw": true, "cuda": true}\n'));
   };
   const state = { sttStatusCache: null };
-  const first = await detectLocalSttStatus(state, false, { candidates: ['python'], execFile: fakeExec });
+  const py = process.execPath;
+  const rejected = await detectLocalSttStatus(state, false, { candidates: ['python'], execFile: fakeExec });
+  assert.equal(rejected.pythonFound, false);
+  assert.equal(calls, 0);
+  const first = await detectLocalSttStatus(state, true, { candidates: [py], execFile: fakeExec });
   assert.equal(first.fasterWhisperInstalled, true);
   assert.equal(first.cudaAvailable, true);
   assert.equal(calls, 1);
-  const second = await detectLocalSttStatus(state, false, { candidates: ['python'], execFile: fakeExec });
-  assert.equal(second.python, 'python');
+  const second = await detectLocalSttStatus(state, false, { candidates: [py], execFile: fakeExec });
+  assert.equal(second.python, py);
   assert.equal(calls, 1);
 });
 

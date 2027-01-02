@@ -35,8 +35,12 @@ MODEL_URLS = {
     ],
 }
 
-# Optional pinned SHA-256 digests (override via DSH_SILERO_SHA256_V4_RU / _V5_RU).
-MODEL_SHA256 = {}
+# Pinned official SHA-256 digests (override via DSH_SILERO_SHA256_V4_RU / _V5_RU).
+# v5_ru is intentionally unpinned until verified against the official artifact;
+# auto-downloading an unpinned model fails closed unless DSH_SILERO_SHA256_V5_RU is set.
+MODEL_SHA256 = {
+    "v4_ru": "896ab96347d5bd781ab97959d4fd6885620e5aab52405d3445626eb7c1414b00",
+}
 
 ALLOWED_RE = re.compile(r"[^а-яА-ЯёЁa-zA-Z0-9\s.,!?;:\-+'\"()]+")
 SPACE_RE = re.compile(r"\s+")
@@ -66,7 +70,12 @@ def _expected_sha256(safe_id: str) -> str:
 
 def _verify_sha256(path: str, expected: str) -> None:
     if not expected:
-        return
+        if os.environ.get("DSH_SILERO_ALLOW_UNVERIFIED", "").strip() == "1":
+            return
+        raise RuntimeError(
+            f"Refusing to load unverified model {os.path.basename(path)} without a pinned SHA-256 digest "
+            f"(set DSH_SILERO_SHA256_<MODEL> or DSH_SILERO_ALLOW_UNVERIFIED=1)"
+        )
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         while True:
@@ -88,6 +97,12 @@ def _ensure_model_file(model_id: str) -> str:
     if os.path.isfile(target) and os.path.getsize(target) > 1024 * 1024:
         _verify_sha256(target, expected_sha)
         return target
+
+    if not expected_sha and os.environ.get("DSH_SILERO_ALLOW_UNVERIFIED", "").strip() != "1":
+        raise RuntimeError(
+            f"Refusing to download Silero model {safe_id} without a pinned SHA-256 digest "
+            f"(set DSH_SILERO_SHA256_{safe_id.upper()} or DSH_SILERO_ALLOW_UNVERIFIED=1)"
+        )
 
     errors = []
     for url in MODEL_URLS[safe_id]:
